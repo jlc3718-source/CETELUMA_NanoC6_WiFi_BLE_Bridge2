@@ -1,1 +1,1 @@
-Build Anderson Home v3.1.102 — profile-screen PIN-free signed Remote Update shortcut, regression checks, automatic production OTA publication.
+Build Anderson Home v3.1.103 — Christmas interface theme, regression validation and automatic signed OTA publication.
