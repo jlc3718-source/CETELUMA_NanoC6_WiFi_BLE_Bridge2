@@ -110,7 +110,7 @@ static uint16_t parseTime(const String& s,uint16_t def){if(s.length()<5)return d
 static String fmtTime(uint16_t m){char b[6];snprintf(b,sizeof(b),"%02d:%02d",m/60,m%60);return b;}
 static String fmtDisplayTime(uint16_t m){uint8_t h=(uint8_t)((m/60U)%24U),min=(uint8_t)(m%60U);const bool pm=h>=12U;uint8_t h12=(uint8_t)(h%12U);if(!h12)h12=12U;char b[12];snprintf(b,sizeof(b),"%u:%02u %s",h12,min,pm?"PM":"AM");return String(b);}
 static bool timeValid(){return time(nullptr)>1700000000;}
-static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.101";
+static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.102";
 static bool bootFirmwareCheckPending=true,bootRecoveryMode=false,bootMarkedHealthy=false;
 static uint32_t bootHealthyAfter=0;
 static constexpr uint32_t BOOT_HEALTHY_GRACE_MS=120UL*1000UL;
@@ -745,7 +745,7 @@ static void maintainWiFiConnection(){
   }
 }
 void setupRoutes(){
-  const char* collectedHeaders[]={AUTH_HEADER,RECOVERY_PIN_HEADER};server.collectHeaders(collectedHeaders,2);
+  const char* collectedHeaders[]={AUTH_HEADER,RECOVERY_PIN_HEADER,"X-Anderson-Update"};server.collectHeaders(collectedHeaders,3);
   server.on("/",HTTP_GET,[]{
     server.sendHeader("Cache-Control","no-store, no-cache, must-revalidate");
     if(bootFirmwareCheckPending||bootRecoveryMode){
@@ -968,6 +968,30 @@ void setupRoutes(){
     if(!requireAdmin())return;if(firmwareOperationBusy()){server.send(409,"application/json","{\"ok\":false,\"error\":\"A firmware operation is already active\"}");return;}JsonDocument d;if(!body(d))return;String action=d["action"]|String("");bool ok=false;if(action=="restore")ok=restoreOriginalPaletteColors();else if(action=="apply")ok=reapplyCorrectedPaletteColors();else{server.send(400,"application/json","{\"ok\":false,\"error\":\"Use action restore or apply\"}");return;}if(!ok){server.send(500,"application/json","{\"ok\":false,\"error\":\"Palette migration operation failed verification\"}");return;}sendJson(paletteColorMigrationStatusJson());delay(250);ESP.restart();
   });
 
+  // Profile-screen shortcut: only the fixed, signed, forward-only OTA channel.
+  // No credentials, firmware URL, raw upload, rollback, or hold-reset inputs are accepted.
+  auto publicUpdateStatus=[](){
+    JsonDocument state;deserializeJson(state,remoteUpdateStatusJson(ANDERSON_FIRMWARE_VERSION));
+    JsonDocument out;out["currentVersion"]=ANDERSON_FIRMWARE_VERSION;out["runningCommit"]=ANDERSON_BUILD_COMMIT;
+    out["operationId"]=state["operationId"];out["operationComplete"]=state["operationComplete"];out["ok"]=state["ok"];
+    out["signatureValid"]=state["signatureValid"];out["installReady"]=state["installReady"];out["operationBusy"]=state["operationBusy"];
+    out["availableVersion"]=state["availableVersion"];out["availableCommit"]=state["commit"];
+    out["phase"]=state["phase"];out["message"]=state["message"];out["bytes"]=state["bytes"];out["downloadedBytes"]=state["downloadedBytes"];
+    String json;serializeJson(out,json);sendJson(json);
+  };
+  server.on("/api/public/remote-update",HTTP_GET,publicUpdateStatus);
+  server.on("/api/public/remote-update",HTTP_POST,[publicUpdateStatus](){
+    if(server.header("X-Anderson-Update")!="signed"){sendJson(R"JSON({"ok":false,"message":"Use the Remote Update button on Anderson Home"})JSON",403);return;}
+    if(firmwareOperationBusy()){
+      if(remoteUpdateOperationBusy()){publicUpdateStatus();return;}
+      sendJson(R"JSON({"ok":false,"message":"Another firmware operation is active."})JSON",409);return;
+    }
+    static bool requested=false;static uint32_t lastRequest=0;
+    const uint32_t now=millis();
+    if(requested&&(uint32_t)(now-lastRequest)<30000UL){sendJson(R"JSON({"ok":false,"message":"Please wait 30 seconds before checking again."})JSON",429);return;}
+    requested=true;lastRequest=now;
+    remoteUpdateInstallJson(ANDERSON_FIRMWARE_VERSION);publicUpdateStatus();
+  });
   server.on("/api/remote-update",HTTP_GET,[]{if(!requireAdmin())return;sendJson(remoteUpdateStatusJson(ANDERSON_FIRMWARE_VERSION));});
   server.on("/api/remote-update/check",HTTP_POST,[]{if(!requireAdmin())return;sendJson(remoteUpdateCheckJson(ANDERSON_FIRMWARE_VERSION));});
   server.on("/api/remote-update/install",HTTP_POST,[]{if(!requireAdmin())return;sendJson(remoteUpdateInstallJson(ANDERSON_FIRMWARE_VERSION));});
