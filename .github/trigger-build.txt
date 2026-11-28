@@ -1,1 +1,2 @@
 Build Anderson Home v3.1.101 — target ELK-BLEDDM 8F/E3, suppress healthy-link discovery, passive allowlisted scans, reduce unchanged-state reassert traffic, hide WLED setup; validate existing signed OTA safeguards.
+Production sync: rebuild exact merged revision before automatic signed OTA promotion.
