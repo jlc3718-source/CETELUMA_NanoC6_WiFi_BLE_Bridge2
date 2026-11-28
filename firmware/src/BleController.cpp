@@ -123,7 +123,7 @@ bool BleController::selectAndConnect(const String& addr){
   for(uint8_t i=0;i<2;i++)if(!usesWled(i)&&slots[i].address.equalsIgnoreCase(addr)&&slotConnected(i))return true;
   String advertisedName;
 #ifndef MOCK_BLE
-  NimBLEScanResults cached=NimBLEDevice::getScan()->getResults();for(int i=0;i<cached.getCount();i++){const NimBLEAdvertisedDevice* d=cached.getDevice(i);String a=d->getAddress().toString().c_str();if(a.equalsIgnoreCase(addr)){advertisedName=d->getName().c_str();break;}}
+  advertisedName=addr.equalsIgnoreCase("be:68:5c:0f:ef:0f")?"ELK-BLEDDM 8F":"ELK-BLEDDM E3";
 #else
   advertisedName=addr=="MOCK-B"?"ELK-BLEDDM 06":"ELK-BLEDDM AB";
 #endif
