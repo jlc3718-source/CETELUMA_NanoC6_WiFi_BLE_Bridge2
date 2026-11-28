@@ -1,6 +1,8 @@
 # Anderson Home NanoC6 Light Controller
 
-Current Anderson firmware source: **v3.1.101**. Restores all 16 original calibrated LED RGB values from v3.1.94; named colors now affect only browser swatches/previews. The firmware keeps the verified security and toolchain fixes from v3.1.95.
+Current Anderson firmware source: **v3.1.102**. Restores all 16 original calibrated LED RGB values from v3.1.94; named colors now affect only browser swatches/previews. The firmware keeps the verified security and toolchain fixes from v3.1.95.
+
+v3.1.102: Adds a PIN-free Remote Update button immediately below Recovery on the profile selection screen. Uses only the existing verified signed OTA channel and retains rollback, signature, digest and version protections. Displays progress and checks running identity after restart.
 
 v3.1.101: Restricts BLE discovery and selection to the two installed ELK-BLEDDM 8F/E3 MAC addresses; healthy connections skip discovery, passive scanning filters unrelated advertisements, unchanged control state reasserts every 120 seconds instead of 30, and the WLED setup card is hidden without removing support.
 
