@@ -114,6 +114,7 @@ assert 'sceneRequested' in control and 'else if(sceneRequested)power=true' in co
 assert '/api/night-calendar' not in main
 assert 'saveEventScheduleOverride' in main and 'clearEventScheduleOverride' in main
 assert 'eventEffectiveOccursInMonth' in main and 'eventEffectiveWhen' in main
+assert 'id="anderson-christmas-theme"' in html and 'name="theme-color" content="#091b13"' in html
 print('PASS: pre-BLE/UI boot ordering, minimal recovery/status routes, repeated-boot recovery, and single auth-expiry owner')
 
 args=argparse.ArgumentParser();args.add_argument('--javascript-only',action='store_true');opts=args.parse_args()
