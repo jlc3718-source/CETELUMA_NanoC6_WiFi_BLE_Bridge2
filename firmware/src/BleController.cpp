@@ -6,8 +6,11 @@
 static uint8_t r8(uint32_t c){return (c>>16)&0xFF;} static uint8_t g8(uint32_t c){return (c>>8)&0xFF;} static uint8_t b8(uint32_t c){return c&0xFF;}
 static uint32_t softwareEffectIntervalMs(uint8_t speedLevel){static constexpr uint32_t intervalsMs[5]={15000,8000,4000,2000,1000};return intervalsMs[constrain(speedLevel,1,5)-1];}
 static constexpr uint32_t RELIABLE_RETRY_DELAY_MS=100UL;
-static constexpr uint32_t STATIC_REASSERT_INTERVAL_MS=30000UL;
-static constexpr uint32_t CONTROL_REASSERT_INTERVAL_MS=30000UL;
+static constexpr uint32_t STATIC_REASSERT_INTERVAL_MS=120000UL;
+static constexpr uint32_t CONTROL_REASSERT_INTERVAL_MS=120000UL;
+#ifndef MOCK_BLE
+static bool andersonAllowedController(const String& address){return address.equalsIgnoreCase("be:68:5c:0f:ef:0f")||address.equalsIgnoreCase("be:68:b3:01:f0:19");}
+#endif
 static uint32_t failureRetryMs(uint8_t failures){uint8_t shift=failures>1?min((uint8_t)4,(uint8_t)(failures-1)):0;uint32_t wait=250UL<<shift;return min(wait,5000UL);}
 
 void BleController::begin(AppSettings* settings){
@@ -47,8 +50,8 @@ std::vector<BleFound> BleController::scan(uint32_t ms){std::vector<BleFound> out
 #ifdef MOCK_BLE
   out.push_back({"ELK-BLEDDM AB","MOCK-A",-42});out.push_back({"ELK-BLEDDM 06","MOCK-B",-47});return out;
 #else
-  NimBLEScan* sc=NimBLEDevice::getScan();sc->setActiveScan(true);sc->setInterval(80);sc->setWindow(80);NimBLEScanResults results=sc->getResults(ms,false);
-  for(int i=0;i<results.getCount();i++){const NimBLEAdvertisedDevice* d=results.getDevice(i);String n=d->getName().c_str();if(!n.length())n="Unnamed BLE";out.push_back({n,String(d->getAddress().toString().c_str()),d->getRSSI(),d->getAddress().getType(),d->isConnectable()});}
+  NimBLEScan* sc=NimBLEDevice::getScan();sc->setActiveScan(false);sc->setInterval(80);sc->setWindow(80);NimBLEScanResults results=sc->getResults(ms,false);
+  for(int i=0;i<results.getCount();i++){const NimBLEAdvertisedDevice* d=results.getDevice(i);String address=d->getAddress().toString().c_str();if(!andersonAllowedController(address))continue;String n=address.equalsIgnoreCase("be:68:5c:0f:ef:0f")?"ELK-BLEDDM 8F":"ELK-BLEDDM E3";out.push_back({n,address,d->getRSSI(),d->getAddress().getType(),d->isConnectable()});}
   std::sort(out.begin(),out.end(),[](const BleFound&a,const BleFound&b){return a.rssi>b.rssi;});return out;
 #endif
 }
@@ -113,7 +116,12 @@ void BleController::connectionWorker(void* context){auto* self=static_cast<BleCo
 bool BleController::requestConnection(uint8_t i){if(i>1||usesWled(i)||connectPending||asyncScanBusy||!connectTask||slots[i].address.length()!=17)return false;ConnectRequest request{};slots[i].address.toCharArray(request.address,sizeof(request.address));request.hasPreferredType=slots[i].hasObservedAddressType&&(slots[i].observedAddressType==BLE_ADDR_PUBLIC||slots[i].observedAddressType==BLE_ADDR_RANDOM);request.preferredType=slots[i].observedAddressType;disconnectSlot(i);pendingSlot=i;pendingGeneration=slots[i].generation;connectPending=xQueueSend(connectRequests,&request,0)==pdTRUE;if(connectPending){++slots[i].connectionAttempts;AndersonDiagnostics::record(4,(int8_t)i,(int32_t)slots[i].connectionAttempts,"ble-connect");}return connectPending;}
 #endif
 
-bool BleController::selectAndConnect(const String& addr){String advertisedName;
+bool BleController::selectAndConnect(const String& addr){
+#ifndef MOCK_BLE
+  if(!andersonAllowedController(addr))return false;
+#endif
+  for(uint8_t i=0;i<2;i++)if(!usesWled(i)&&slots[i].address.equalsIgnoreCase(addr)&&slotConnected(i))return true;
+  String advertisedName;
 #ifndef MOCK_BLE
   NimBLEScanResults cached=NimBLEDevice::getScan()->getResults();for(int i=0;i<cached.getCount();i++){const NimBLEAdvertisedDevice* d=cached.getDevice(i);String a=d->getAddress().toString().c_str();if(a.equalsIgnoreCase(addr)){advertisedName=d->getName().c_str();break;}}
 #else
@@ -176,7 +184,7 @@ void BleController::loop(){
   if(automaticScan&&!asyncScanBusy&&asyncScanReady){std::vector<BleFound> observed;consumeScanResults(observed);automaticScan=false;}
   if(connectTask&&!asyncScanBusy){ConnectResult result{};if(connectPending&&xQueueReceive(connectResults,&result,0)==pdTRUE){auto& slot=slots[pendingSlot];connectPending=false;if(slot.generation==pendingGeneration&&result.client){AndersonDiagnostics::record(5,(int8_t)pendingSlot,0,"ble-connected");slot.client=result.client;slot.chr=result.chr;slot.lastFailure=0;slot.lastLinkError=0;slot.lastServices="";clearPending(pendingSlot);activeValid=false;connectionChanged=true;}else{if(result.client)NimBLEDevice::deleteClient(result.client);if(slot.generation==pendingGeneration){++slot.connectionFailures;AndersonDiagnostics::record(6,(int8_t)pendingSlot,result.linkError,result.failureReason==2?"gatt-missing":"ble-link-failed");slot.lastFailure=result.failureReason;slot.lastLinkError=result.linkError;if(result.failureReason==2)slot.lastServices=result.serviceUuids;}}if(slot.generation==pendingGeneration){uint32_t n=millis();slot.nextConnectAt=n+((uint32_t)(n-startedAt)<60000UL?5000UL:12000UL);}}uint32_t n=millis();
     for(uint8_t i=0;i<2;i++)if(slotConnected(i))slots[i].nextConnectAt=n;
-    if(!connectPending&&scanQueued){scanQueued=false;startScan(asyncScanMs);}
+    if(!connectPending&&scanQueued){scanQueued=false;if(connectedCount()<2)startScan(asyncScanMs);}
     if(!connectPending&&!asyncScanBusy&&!scanQueued&&!asyncScanReady&&connectedCount()==0
        &&((!usesWled(0)&&slots[0].address.length())||(!usesWled(1)&&slots[1].address.length()))
        &&(slots[0].connectionFailures+slots[1].connectionFailures)>=3
