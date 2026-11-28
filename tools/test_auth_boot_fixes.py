@@ -48,6 +48,10 @@ const choose=id=>choices.find(node=>node.dataset.profile===id).fire('click');
 async function login(id,token){choose(id);get('profilePin').value='1234';const task=get('profilePinForm').fire('submit');const request=unlocks.shift();assert.equal(JSON.parse(request.options.body).profile,id);request.resolve(response({pinEnabled:true,token,role:id==='jason'?'admin':'user'}));await task;return task}
 (async()=>{
  vm.runInContext(GATE,context);document.ready();await flush();
+ const publicUpdate=get("profileRemoteUpdate").fire("click");await flush();const updateRequest=requests.shift();
+ assert.equal(updateRequest.url,"/api/public/remote-update");assert.equal(updateRequest.options.method,"POST");assert.equal(updateRequest.options.headers["X-Anderson-Update"],"signed");assert.equal(updateRequest.options.headers["X-Anderson-Session"],undefined);
+ updateRequest.resolve(response({operationId:1,operationComplete:true,ok:true,signatureValid:true,currentVersion:"3.1.102",availableVersion:"3.1.102",message:"Current firmware."}));await publicUpdate;
+ assert.equal(get("profileRemoteUpdateStatus").textContent,"Current firmware.");assert.equal(get("profileRemoteUpdate").disabled,false);
  choose('jason');get('profilePin').value='1234';const cancelledLogin=get('profilePinForm').fire('submit');
  const old=unlocks.shift();get('cancelProfilePin').fire('click');choose('shirley');
  old.resolve(response({pinEnabled:true,token:'cancelled-token',role:'admin'}));await cancelledLogin;await flush();
@@ -97,6 +101,13 @@ assert setup.index('remoteUpdateNoteBoot(')<setup.index('remoteUpdateBootCheck('
 assert setup.index('if(bootRecoveryMode)')<setup.index('eventStateBegin()')
 assert 'server.handleClient();feedControllerWatchdog();' in setup
 assert 'if(bootFirmwareCheckPending||bootRecoveryMode)' in main
+assert html.index('href="/recovery"') < html.index('id="profileRemoteUpdate"') < html.index('id="profileGateStatus"')
+public_route=between(main,'server.on("/api/public/remote-update",HTTP_POST','server.on("/api/remote-update",HTTP_GET')
+assert "requireAdmin" not in public_route and "requireUser" not in public_route
+assert 'remoteUpdateInstallJson(ANDERSON_FIRMWARE_VERSION)' in public_route and 'firmwareOperationBusy()' in public_route and '30000UL' in public_route
+assert 'server.header("X-Anderson-Update")!="signed"' in public_route
+assert 'remoteUpdateClearHold' not in public_route and 'Update.begin' not in public_route
+assert 'server.on("/api/remote-update/install",HTTP_POST,[]{if(!requireAdmin())return;' in main
 assert 'bootRecoveryMode=attempts>=3' in main and 'BOOT_HEALTHY_GRACE_MS=120UL*1000UL' in main
 control=between(main,'server.on("/api/control"','server.on("/api/events"')
 assert 'sceneRequested' in control and 'else if(sceneRequested)power=true' in control
