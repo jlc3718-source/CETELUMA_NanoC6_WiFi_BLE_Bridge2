@@ -110,7 +110,7 @@ static uint16_t parseTime(const String& s,uint16_t def){if(s.length()<5)return d
 static String fmtTime(uint16_t m){char b[6];snprintf(b,sizeof(b),"%02d:%02d",m/60,m%60);return b;}
 static String fmtDisplayTime(uint16_t m){uint8_t h=(uint8_t)((m/60U)%24U),min=(uint8_t)(m%60U);const bool pm=h>=12U;uint8_t h12=(uint8_t)(h%12U);if(!h12)h12=12U;char b[12];snprintf(b,sizeof(b),"%u:%02u %s",h12,min,pm?"PM":"AM");return String(b);}
 static bool timeValid(){return time(nullptr)>1700000000;}
-static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.100";
+static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.101";
 static bool bootFirmwareCheckPending=true,bootRecoveryMode=false,bootMarkedHealthy=false;
 static uint32_t bootHealthyAfter=0;
 static constexpr uint32_t BOOT_HEALTHY_GRACE_MS=120UL*1000UL;
@@ -1049,8 +1049,25 @@ void setupRoutes(){
   });
 
   server.on("/api/ble/scan",HTTP_GET,[]{
-    if(!requireAdmin())return;JsonDocument d;std::vector<BleFound> found;if(ble.consumeScanResults(found)){d["scanning"]=false;JsonArray a=d["devices"].to<JsonArray>();for(auto&f:found){JsonObject x=a.add<JsonObject>();x["name"]=f.name;x["address"]=f.address;x["rssi"]=f.rssi;x["addressType"]=f.addressType;x["connectable"]=f.connectable;}String out;serializeJson(d,out);sendJson(out);return;}if(ble.scanInProgress()){d["scanning"]=true;String out;serializeJson(d,out);sendJson(out);return;}if(!ble.startScan()){server.send(409,"text/plain","Bluetooth scan could not start. Try again shortly.");return;}d["scanning"]=true;String out;serializeJson(d,out);sendJson(out,202);
-  });
+    if(!requireAdmin())return;
+    JsonDocument d;std::vector<BleFound> found;
+    const bool completed=ble.consumeScanResults(found);
+    if(!completed&&ble.connectedCount()<2){
+      if(ble.scanInProgress()){d["scanning"]=true;String out;serializeJson(d,out);sendJson(out);return;}
+      if(!ble.startScan()){server.send(409,"text/plain","Bluetooth scan could not start. Try again shortly.");return;}
+      d["scanning"]=true;String out;serializeJson(d,out);sendJson(out,202);return;
+    }
+    d["scanning"]=false;d["radioScanPerformed"]=completed;
+    JsonArray a=d["devices"].to<JsonArray>();
+    const char* addresses[]={"be:68:5c:0f:ef:0f","be:68:b3:01:f0:19"};
+    const char* names[]={"ELK-BLEDDM 8F","ELK-BLEDDM E3"};
+    for(uint8_t i=0;i<2;i++){
+      JsonObject x=a.add<JsonObject>();x["name"]=names[i];x["address"]=addresses[i];x["connected"]=false;x["saved"]=false;x["seen"]=false;x["connectable"]=false;
+      for(uint8_t j=0;j<2;j++){auto si=ble.slotInfo(j);if(!ble.usesWled(j)&&si.address.equalsIgnoreCase(addresses[i])){x["saved"]=true;x["connected"]=si.connected;x["slot"]=j;break;}}
+      for(const auto& f:found)if(f.address.equalsIgnoreCase(addresses[i])){x["seen"]=true;x["rssi"]=f.rssi;x["addressType"]=f.addressType;x["connectable"]=f.connectable;break;}
+    }
+    String out;serializeJson(d,out);sendJson(out);
+  });;
   server.on("/api/ble/select",HTTP_POST,[]{
     if(!requireAdmin())return;JsonDocument d;if(!body(d))return;String addr=d["address"].as<String>();bool ok=ble.selectAndConnect(addr);if(ok){if(!store.saveBle()){server.send(500,"text/plain","Controller selected but its saved settings could not be verified");return;}ble.setTarget(0);applyRunning(true);}sendJson(stateJson(),ok?200:500);
   });
