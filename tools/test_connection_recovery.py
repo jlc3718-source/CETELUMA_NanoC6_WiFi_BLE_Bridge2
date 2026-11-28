@@ -12,7 +12,7 @@ assert 'if(serviced)nextServiceSlot=' in ble
 assert 'canWriteNoResponse()' in ble and 'const bool requestAck=!canNoResponse' in ble
 assert 'p->generation!=generation' in ble
 assert 'failureRetryMs' in ble
-# Recovery checks: a longer active scan, results retained despite simultaneous reconnect, and per-slot failure counters.
+# Recovery checks: a longer passive allowlisted scan, results retained despite simultaneous reconnect, and per-slot failure counters.
 assert 'scan(uint32_t ms=6500)' in hdr
 assert 'scanQueued' in hdr and 'asyncScanBusy||scanQueued' in hdr
 assert 'Date.now()+35e3' in (ROOT/'firmware/web/index.html').read_text()
@@ -34,7 +34,13 @@ assert 'sc->setWindow(80)' in ble and 'sc->getResults(ms,false)' in ble
 assert 'slot.seenLastScan' in ble and 'connectionFailures' in hdr
 assert 'result.failureReason' in ble and '?5000UL:12000UL' in ble
 assert 'ble.consumeScanResults(found)' in (ROOT/'firmware/src/main.cpp').read_text()
-assert 'STATIC_REASSERT_INTERVAL_MS=30000UL' in ble
+assert 'STATIC_REASSERT_INTERVAL_MS=120000UL' in ble
+assert 'CONTROL_REASSERT_INTERVAL_MS=120000UL' in ble
+assert 'sc->setActiveScan(false)' in ble and 'if(!andersonAllowedController(address))continue;' in ble
+assert 'be:68:5c:0f:ef:0f' in ble and 'be:68:b3:01:f0:19' in ble
+assert 'if(!completed&&ble.connectedCount()<2)' in (ROOT/'firmware/src/main.cpp').read_text()
+assert 'display:none!important;margin-top:10px' in (ROOT/'firmware/web/index.html').read_text()
+assert 'if(connectedCount()<2)startScan(asyncScanMs);' in ble
 assert 'syncTheme.effect==Effect::Jump&&count==1' in ble
 assert 'normalized.effect==Effect::Breath' not in ble
 assert 'if(syncTheme.effect==Effect::Breath)' in ble
