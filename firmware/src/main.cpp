@@ -1067,7 +1067,7 @@ void setupRoutes(){
       for(const auto& f:found)if(f.address.equalsIgnoreCase(addresses[i])){x["seen"]=true;x["rssi"]=f.rssi;x["addressType"]=f.addressType;x["connectable"]=f.connectable;break;}
     }
     String out;serializeJson(d,out);sendJson(out);
-  });;
+  });
   server.on("/api/ble/select",HTTP_POST,[]{
     if(!requireAdmin())return;JsonDocument d;if(!body(d))return;String addr=d["address"].as<String>();bool ok=ble.selectAndConnect(addr);if(ok){if(!store.saveBle()){server.send(500,"text/plain","Controller selected but its saved settings could not be verified");return;}ble.setTarget(0);applyRunning(true);}sendJson(stateJson(),ok?200:500);
   });
