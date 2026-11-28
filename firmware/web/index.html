@@ -33,6 +33,7 @@
       <button class="profileChoice" type="button" data-profile="jason" disabled><span class="profileAvatar">J</span><span class="profileName">Jason</span><span class="profileAccess">All controls</span></button>
     </div>
     <div class="profileRecoveryWrap"><a class="profileRecoveryButton" href="/recovery" aria-label="Open recovery page">Recovery</a></div>
+    <div class="profileRecoveryWrap" style="margin-top:6px"><button id="profileRemoteUpdate" type="button" class="profileRecoveryButton">Remote Update</button><div id="profileRemoteUpdateStatus" class="profileGateStatus" role="status" aria-live="polite" hidden></div></div>
     <div id="profileGateStatus" class="profileGateStatus" aria-live="polite">Checking PIN protection…</div>
     <form id="profilePinForm" class="pinPanel" hidden novalidate>
       <strong id="profilePinTitle">Enter four-digit PIN</strong>
@@ -114,7 +115,45 @@
     byId("profilePinTitle").textContent="Enter "+name+"’s four-digit PIN";byId("profilePin").value="";byId("profilePinError").textContent="";
     byId("submitProfilePin").disabled=false;byId("profilePinForm").hidden=false;setTimeout(()=>byId("profilePin").focus(),0);
   }
+  async function profileRemoteUpdate(){
+    const button=byId("profileRemoteUpdate"),note=byId("profileRemoteUpdateStatus");
+    if(button.disabled)return;
+    button.disabled=true;note.hidden=false;note.textContent="Checking for a signed firmware update…";
+    const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+    let expectedVersion="",expectedCommit="",operationId=0;
+    async function request(method="GET"){
+      const {response,text}=await controllerRequest("/api/public/remote-update",{method,cache:"no-store",headers:{"X-Anderson-Update":"signed"}},10000);
+      const result=JSON.parse(text);
+      if(!response.ok)throw new Error(result.message||result.error||"Update request failed");
+      return result;
+    }
+    try{
+      let state=await request("POST");operationId=state.operationId;
+      if(!operationId)throw new Error(state.message||"Unable to start update");
+      const deadline=Date.now()+300000;
+      while(Date.now()<deadline){
+        if(state.currentVersion===expectedVersion&&state.runningCommit===expectedCommit&&expectedVersion){
+          note.textContent="Update complete — running Anderson Home "+expectedVersion+".";return;
+        }
+        if(state.signatureValid&&state.availableVersion&&state.availableCommit&&state.availableVersion!==state.currentVersion){
+          expectedVersion=state.availableVersion;expectedCommit=state.availableCommit;
+        }
+        if(state.operationId===operationId){
+          if(state.operationComplete&&!state.ok)throw new Error(state.message||"Update failed");
+          if(state.installReady){note.textContent="Verified firmware staged. Waiting for NanoC6 to restart…";}
+          else if(state.operationComplete){note.textContent=state.message||"No newer verified firmware.";return;}
+          else{note.textContent=(state.message||state.phase||"Checking firmware…")+(state.bytes&&state.downloadedBytes?" ("+Math.min(100,Math.floor(100*state.downloadedBytes/state.bytes))+"%)":"");}
+        }else if(expectedVersion){note.textContent="Waiting for NanoC6 to confirm the new firmware…";}
+        else if(state.operationComplete){note.textContent="Update operation changed. Tap Remote Update to check again.";return;}
+        await pause(1500);
+        try{state=await request();}catch(error){note.textContent="Waiting for the NanoC6 to respond…";continue;}
+      }
+      note.textContent="Update status not yet confirmed. Check again after the NanoC6 reconnects.";
+    }catch(error){note.textContent=error.message||"Remote update could not be started.";}
+    finally{button.disabled=false;}
+  }
   document.addEventListener("DOMContentLoaded",()=>{
+    byId("profileRemoteUpdate").addEventListener("click",profileRemoteUpdate);
     document.querySelectorAll("[data-profile]").forEach(node=>node.addEventListener("click",()=>requestProfile(node.dataset.profile)));
     byId("profilePin").addEventListener("input",event=>event.target.value=event.target.value.replace(/\D/g,"").slice(0,4));
     byId("profilePinForm").addEventListener("submit",submitProfilePin);
