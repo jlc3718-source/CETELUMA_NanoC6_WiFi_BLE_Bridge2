@@ -1,6 +1,8 @@
 # Anderson Home NanoC6 Light Controller
 
-Current Anderson firmware source: **v3.1.104**. Restores all 16 original calibrated LED RGB values from v3.1.94; named colors now affect only browser swatches/previews. The firmware keeps the verified security and toolchain fixes from v3.1.95.
+Current Anderson firmware source: **v3.1.105**. Restores all 16 original calibrated LED RGB values from v3.1.94; named colors now affect only browser swatches/previews. The firmware keeps the verified security and toolchain fixes from v3.1.95.
+
+v3.1.105: Effect panels use the actual running, builder or event palette, show named color chips, and animate Jump, Breath, Strobe and Solid using scene colors and speed. No lighting control changes.
 
 v3.1.104: Full-area two-column Scene Favorites buttons, with a cranberry active scene and no misleading toggle or separate checkbox. Favorites remain manageable from Events and Custom Shows. Existing Christmas theme and lighting behavior are preserved.
 
