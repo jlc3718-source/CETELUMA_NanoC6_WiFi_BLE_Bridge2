@@ -19,7 +19,7 @@ assert 'intervalsMs[5]={15000,8000,4000,2000,1000}' in ble
 assert 'return[0,15000,8000,4000,2000,1000][+e]||4000' in web
 assert 'manualPendingSettings' in web and 'manualPendingSettings[key]' in web
 assert 'n.value=e,n.dispatchEvent(new Event("change",{bubbles:!0}))' in mock
-assert 'Math.floor(t/interval)' in mock
+assert 'Math.floor(phase)%count' in mock
 assert 'normalized.effect==Effect::Breath' not in ble
 assert 'case Effect::Breath: return "Breath";' in types
 assert 'if (s=="Breath" || s=="Pulse") return Effect::Breath;' in types
@@ -42,7 +42,7 @@ assert re.search(r'\.max=["\']2["\']', web) and 'id="eventsSpeed" type="range" m
 assert 'savedColorLabels' in web and re.search(r'\.name\|\|NAMED_COLOR_PALETTE\[[^\]]+\]\?\.name', web)
 
 assert web.index('let savedColors=[],savedColorLabels=[];') < web.index('function semanticColorName') < web.index('function renderColorBuilder')
-assert re.search(r'\._syncEffectButtons=\(\)=>sync\(', mock) and re.search(r'setAttribute\(["\']aria-pressed["\']', mock)
+assert re.search(r'\._syncEffectButtons=\(\)=>\{sync\(', mock) and re.search(r'setAttribute\(["\']aria-pressed["\']', mock)
 assert '$("effectSelect")._syncEffectButtons?.()' in web and '$("homeEffect")._syncEffectButtons?.()' in web
 assert re.search(r'\._addEventColor=addColor', web) and re.search(r'["\']function["\']==typeof [A-Za-z_$][\w$]*\._addEventColor', web)
 assert "customLightSummary" in web and re.search(r'\.className=["\']colorNamePill["\']', web)
@@ -105,9 +105,9 @@ assert "cp publish-input/latest.json ../anderson-ota/latest.json" in publisher
 assert 'git add latest.json remote-update' in publisher
 assert 'setInterval(()=>qa(\'select[data-v3-effect-preview="1"]\')' not in mock
 assert 'const paintPreview=' in mock and 'speedInterval(speed)' in mock and 'dataset.previewPhase' in mock
-assert '"Jump"===s' in mock and 'Math.floor(t/interval)%n.length' in mock
-assert '"Strobe"===s' in mock and 'Math.max(120,interval/2)' in mock and 'e%2==0' in mock
-assert '"Breath"===s' in mock and 'Math.sin(2*Math.PI*t/(interval*8))' in mock
+assert 'effect==="Jump"' in mock and 'colors[Math.floor(phase)%count]' in mock
+assert 'effect==="Strobe"' in mock and 'Math.max(45,interval/2)' in mock and 'step%2===0?0:1' in mock
+assert 'effect==="Breath"' in mock and 'Math.cos(2*Math.PI*cycle)' in mock and 'blendHex(colors[index],colors[(index+1)%count]' in mock
 assert "const active=Math.floor(now/360)%dots.length" not in mock
 assert "dot.style.background='#f3fbff'" not in mock
 assert 'v3HomeName">My Home' not in mock
@@ -193,3 +193,10 @@ assert 'colors.map(c=>namedHouseColor(c))' in mock
 assert 'function effectPreviewFrame(' in mock and 'v3EffectPaletteChip' in mock
 assert 'n=["#42d8ff","#ff4ebd"' not in mock
 assert 'anderson-preview-colors' in mock
+
+# Parse the complete source before release and execute deterministic pattern checks.
+import subprocess, json
+subprocess.run(['node','--check','firmware/web/v3_mockup.js'],check=True)
+frame=mock.split('function effectPreviewFrame(',1)[1].split('const previewSource=',1)[0]
+blend=web.split('function blendHex(',1)[1].split('function paint(',1)[0]
+subprocess.run(['node','-e','const assert=require("node:assert/strict");function blendHex('+blend+'\nfunction effectPreviewFrame('+frame+'''\nconst colors=["#FF0000","#00FF00"];const step=1000;\nassert.deepEqual(effectPreviewFrame("Solid",colors,9000,step),{color:colors[0],opacity:1});\nassert.equal(effectPreviewFrame("Jump",colors,1000,step).color,colors[1]);\nassert.equal(effectPreviewFrame("Strobe",colors,0,step).opacity,0);\nassert.equal(effectPreviewFrame("Strobe",colors,500,step).opacity,1);\nassert.equal(effectPreviewFrame("Strobe",colors,1500,step).color,colors[1]);\nassert.ok(effectPreviewFrame("Breath",colors,4000,step).opacity>.99);\nassert.equal(effectPreviewFrame("Breath",colors,2000,step).color,"rgb(128, 128, 0)");\n'''],check=True)
