@@ -185,3 +185,11 @@ assert 'function semanticColorVisual(e,t=""){const n=t||semanticColorName(e);ret
 assert 't.colors[c]=o.colors[c];applyModernEventColors(t);' in main
 assert 'presetIndexForDefault(c)' in t('firmware/src/EventColorThemes.cpp')
 assert 'if(savedColors.some(e=>normHex(e)===t))return t;' in web
+
+# Effect previews use real palettes, not demonstration colors (v3.1.105).
+assert 'select?.id==="homeEffect"?running.colors' in mock
+assert 'select?.id==="effectSelect"?builderColors' in mock
+assert 'colors.map(c=>namedHouseColor(c))' in mock
+assert 'function effectPreviewFrame(' in mock and 'v3EffectPaletteChip' in mock
+assert 'n=["#42d8ff","#ff4ebd"' not in mock
+assert 'anderson-preview-colors' in mock
