@@ -1,1 +1,1 @@
-Build Anderson Home v3.1.105 — corrected effect-preview JavaScript syntax, updated pattern regression checks, signed OTA publication retry.
+Build Anderson Home v3.1.105 — effect preview syntax fixed, RGB frame tests normalized, production signed OTA.
