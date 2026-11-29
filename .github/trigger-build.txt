@@ -1,1 +1,1 @@
-Build Anderson Home v3.1.105 — effect preview syntax fixed, RGB frame tests normalized, production signed OTA.
+Build Anderson Home v3.1.106 — visible accelerated effect animation, full per-button palette, signed OTA publication.
