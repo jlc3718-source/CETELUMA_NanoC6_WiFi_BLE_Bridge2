@@ -207,3 +207,12 @@ assert 't.colors[0]=0xE08700' in main
 assert 'Waiting for time sync before resuming schedule' in resume
 assert 'No active lighting scene; scheduled power OFF.' in html
 print('PASS: dark schedule OFF, master ON restores visible scene across both targets')
+
+# Full-area favorite scene buttons (v3.1.104).
+favorite_scene_renderer = html.split('async function loadFavorites(){', 1)[1].split('function customLightSummary(', 1)[0]
+assert 'document.createElement("button")' in favorite_scene_renderer
+assert 'grid.appendChild(button)' in favorite_scene_renderer and 'manual({name:event.name' in favorite_scene_renderer
+assert 'checkbox' not in favorite_scene_renderer and 'createElement("label")' not in favorite_scene_renderer
+assert 'syncFavoriteSceneButtons()' in favorite_scene_renderer
+assert '#favoriteGrid>.favoriteSceneButton.btn[aria-pressed="true"]' in html
+assert 'button.dataset.sceneName===running.name' in html
