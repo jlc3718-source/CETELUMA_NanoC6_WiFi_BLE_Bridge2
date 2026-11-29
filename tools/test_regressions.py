@@ -197,6 +197,15 @@ assert 'anderson-preview-colors' in mock
 # Parse the complete source before release and execute deterministic pattern checks.
 import subprocess, json
 subprocess.run(['node','--check','firmware/web/v3_mockup.js'],check=True)
-frame=mock.split('function effectPreviewFrame(',1)[1].split('const previewSource=',1)[0]
+frame=mock.split('function effectPreviewFrame(',1)[1].split('const miniatureEffectInterval=',1)[0]
 blend=web.split('function blendHex(',1)[1].split('function paint(',1)[0]
 subprocess.run(['node','-e','const assert=require("node:assert/strict");function blendHex('+blend+'\nfunction effectPreviewFrame('+frame+'''\nconst colors=["#FF0000","#00FF00"];const step=1000;\nassert.deepEqual(effectPreviewFrame("Solid",colors,9000,step),{color:colors[0],opacity:1});\nassert.equal(effectPreviewFrame("Jump",colors,1000,step).color,colors[1]);\nassert.equal(effectPreviewFrame("Strobe",colors,0,step).opacity,0);\nassert.equal(effectPreviewFrame("Strobe",colors,500,step).opacity,1);\nassert.equal(effectPreviewFrame("Strobe",colors,1500,step).color,colors[1]);\nassert.ok(effectPreviewFrame("Breath",colors,4000,step).opacity>.99);\nassert.equal(effectPreviewFrame("Breath",colors,2000,step).color.replace(/\s/g,""),"rgb(128,128,0)");\n'''],check=True)
+
+# Accelerated, always-live miniature previews; actual speed remains untouched.
+assert 'const miniatureEffectInterval=interval=>' in mock
+assert 'interval:miniatureEffectInterval(' in mock
+assert 'const e=performance.now();' in mock and 'raf=setTimeout(animate,70)' in mock
+assert 'reduce.matches' not in mock.split('function effectPreviews()',1)[1].split('function settingsSubTabs()',1)[0]
+assert 'v3EffectAllColors' in mock and 'for(const color of colors)' in mock
+mini=mock.split('const miniatureEffectInterval=',1)[1].split('const previewSource=',1)[0]
+subprocess.run(['node','-e','const assert=require("node:assert/strict");const miniatureEffectInterval='+mini+'\nassert.equal(miniatureEffectInterval(15000),1400);assert.equal(miniatureEffectInterval(1000),600);'],check=True)
