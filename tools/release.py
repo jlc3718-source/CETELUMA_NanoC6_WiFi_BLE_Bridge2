@@ -116,8 +116,10 @@ def minify_html(html):
     scripts = [m[3] for m in blocks if m[2].lower() == 'script']
     result = subprocess.run(
         ['node', str(ROOT / 'tools/minify_web.js')],
-        input=json.dumps(scripts), text=True, check=True, capture_output=True,
+        input=json.dumps(scripts), text=True, capture_output=True,
     )
+    if result.returncode:
+        raise RuntimeError('JavaScript minification failed: ' + result.stderr)
     minimized = json.loads(result.stdout)
     if len(minimized) != len(scripts):
         raise ValueError('Web minifier returned an unexpected script count')
