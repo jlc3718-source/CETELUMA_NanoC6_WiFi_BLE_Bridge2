@@ -1,1 +1,1 @@
-Build Anderson Home v3.1.103 — Christmas interface theme, regression validation and automatic signed OTA publication.
+Build Anderson Home v3.1.104 — full-area Favorites scene buttons, active scene indication, regression validation and automatic signed OTA publication.
