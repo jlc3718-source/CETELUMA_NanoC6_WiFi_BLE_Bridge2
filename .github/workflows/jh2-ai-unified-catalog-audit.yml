@@ -26,6 +26,14 @@ jobs:
             }
           }finally{db?.close()}}
           for(const f of ['server.mjs','curtain_bridge.mjs']){
+            const raw=fs.readFileSync('/app/'+f,'utf8');
+            if(f==='server.mjs'){
+              for(const needle of ['function factoryExamplesPage','function getFactoryGif','function factoryGifTiming']){
+                const i=raw.indexOf(needle);if(i>=0)console.log('CATALOG CODE',raw.slice(i,i+1200).split('\n').filter(l=>!/secret|token|credential|password|process.env/i.test(l)).join('\n'));
+              }
+              console.log('FACTORY MODULES',fs.readdirSync('/app').filter(n=>/factory|catalog/i.test(n)).join(','));
+              for(const line of raw.split('\n'))if(/import .*factory|import .*catalog|const .*FACTORY.*=|const .*factory.*Catalog/.test(line)&&!/secret|token|credential|password/i.test(line))console.log('CATALOG IMPORT',line.slice(0,300));
+            }
             const s=fs.readFileSync('/app/'+f,'utf8').split('\n');
             for(let i=0;i<s.length;i++)if(/function .*?(?:factory.*gif|factory.*example|funimada.*gif|funimada.*preview|factory.*motion|factory.*frame)/i.test(s[i])&&!/secret|token|credential|password/i.test(s[i]))console.log('HOOK',f,i+1,s[i].slice(0,300));
           }
