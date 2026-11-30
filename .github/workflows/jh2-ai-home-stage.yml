@@ -1,0 +1,153 @@
+name: Stage AI Home integration on Oracle
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-home-stage.yml']
+permissions:
+  contents: read
+jobs:
+  stage:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 8
+    steps:
+      - name: Stage exact live gateway source and AI Home code
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          STAGE="$(mktemp -d "$HOME/jh2-ai-home-stage.XXXXXXXX")"
+          export STAGE
+          mkdir "$STAGE/web" "$STAGE/test"
+          for f in server.mjs local_ai.mjs web/anderson_home.html; do
+            sudo -n docker cp "jason-home-2-web:/app/$f" "$STAGE/$f"
+          done
+          sudo -n chown -R "$(id -u):$(id -g)" "$STAGE"
+          chmod -R go-rwx "$STAGE"
+          (cd "$STAGE" && sha256sum server.mjs local_ai.mjs web/anderson_home.html > BASE-SHA256SUMS.txt)
+          cat > "$STAGE/ai_home.mjs" <<'NODE'
+          import {createLocalAI} from './local_ai.mjs';
+          import {readFile,writeFile,mkdir,rename} from 'node:fs/promises';
+          import {join} from 'node:path';
+          import {randomUUID} from 'node:crypto';
+          const err=(message,status=400)=>Object.assign(Error(message),{status});
+          const text=(x,n=1600)=>{if(typeof x!=='string'||!x.trim()||x.length>n)throw err('Invalid text');return x.trim()};
+          const clone=structuredClone;
+          export const initial=()=>({enabled:false,holdNight:null,plans:{},revision:0});
+          export function makeAuthority({host,planner,validate}){
+            for(const k of ['read','commit','apply','off'])if(typeof host?.[k]!=='function')throw err('Scheduler adapter incomplete',503);
+            if(typeof planner!=='function'||typeof validate!=='function')throw err('Planner incomplete',503);
+            let queue=Promise.resolve();
+            const serial=f=>{const next=queue.then(f);queue=next.catch(()=>{});return next};
+            const night=n=>{if(typeof n!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(n)||!Number.isFinite(Date.parse(n+'T00:00:00Z'))||new Date(n+'T00:00:00Z').toISOString().slice(0,10)!==n)throw err('Invalid night');return n};
+            const update=async f=>{const old=await host.read(),v=clone(old);await f(v);v.revision=old.revision+1;await host.commit(v,old.revision);return clone(v)};
+            return {
+              state:()=>serial(()=>host.read()),
+              enable:v=>serial(()=>{if(typeof v!=='boolean')throw err('Expected boolean');return update(s=>{s.enabled=v;if(!v)s.holdNight=null})}),
+              stop:n=>serial(async()=>{night(n);if(!(await host.read()).enabled)throw err('AI Home disabled',409);await update(s=>{s.holdNight=n});return host.off({night:n})}),
+              plan:(n,context)=>serial(async()=>{night(n);const s=await host.read();if(!s.enabled)return {skipped:'disabled'};if(s.plans[n])return clone(s.plans[n]);const {weather,...safe}=context||{};const p=await validate(await planner(n,safe),n,safe);if(!p)throw err('Invalid plan');await update(v=>{if(!v.enabled)throw err('AI disabled',409);v.plans[n]=clone(p);for(const k of Object.keys(v.plans).sort().slice(0,-14))delete v.plans[k]});return p}),
+              activate:n=>serial(async()=>{night(n);const s=await host.read();if(!s.enabled||s.holdNight===n||!s.plans[n])return {skipped:true};const p=await validate(clone(s.plans[n]),n,{execution:true});if(!p)throw err('Invalid plan');return host.apply({night:n,plan:p,expectedRevision:s.revision})})
+            }
+          }
+          export function createAiHome({model=createLocalAI(),dataDir,nightCandidates,authority=null}={}){
+            if(!dataDir||typeof nightCandidates!=='function')throw err('Host integration missing');
+            let busy=false;
+            const exclusive=async f=>{if(busy)throw err('Local model busy',429);busy=true;try{return await f()}finally{busy=false}};
+            const historyFile=join(dataDir,'history.json');
+            async function history(){try{return JSON.parse(await readFile(historyFile,'utf8'))}catch(e){if(e.code==='ENOENT')return [];throw e}}
+            async function save(h){await mkdir(dataDir,{recursive:true,mode:0o700});const tmp=historyFile+'.'+randomUUID();await writeFile(tmp,JSON.stringify(h.slice(-24)),{mode:0o600});await rename(tmp,historyFile)}
+            async function preview(){
+              const b=await nightCandidates(),c=(b?.candidates||[]).slice(0,60).map(x=>({id:String(x.id),name:String(x.name)}));
+              if(!c.length)throw err('No eligible existing events',409);
+              const r=await model.completion({messages:[{role:'system',content:'Choose one existing event for a coordinated lighting and curtain night. Return JSON with id and explanation. Do not use weather. Never invent an event or issue device commands.'},{role:'user',content:JSON.stringify(c)}],response_format:{type:'json_schema',json_schema:{schema:{type:'object',properties:{id:{type:'string'},explanation:{type:'string'}},required:['id','explanation'],additionalProperties:false}}},max_completion_tokens:160});
+              let p;try{p=JSON.parse(r.choices[0].message.content)}catch{throw err('Invalid local model plan',422)}
+              const chosen=c.find(x=>x.id===p.id);if(!chosen)throw err('Model chose an unavailable event',422);
+              return {night:b.night,choice:chosen,explanation:text(p.explanation,1000),previewOnly:true};
+            }
+            return async function dispatch(op,v={}){
+              switch(op){
+                case 'status':return {model:await model.status(),authorityReady:!!authority,authority:authority?await authority.state():initial(),voiceReady:false};
+                case 'history':return {messages:await history()};
+                case 'clear':return exclusive(async()=>{await save([]);return {ok:true}});
+                case 'chat':return exclusive(async()=>{const message=text(v.message),h=await history(),r=await model.chat({message,history:h});const reply=text(r.reply,40000);await save([...h,{role:'user',content:message},{role:'assistant',content:reply}]);return {reply}});
+                case 'art':return exclusive(async()=>model.art({prompt:text(v.prompt,400)}));
+                case 'preview':return exclusive(preview);
+                case 'enable':if(!authority)throw err('Scheduler authority not validated',503);return authority.enable(v.enabled);
+                case 'stop':if(!authority)throw err('Scheduler authority not validated',503);return authority.stop(v.night);
+                default:throw err('Unknown action',404);
+              }
+            }
+          }
+          NODE
+          cat > "$STAGE/web/ai-home.html" <<'HTML'
+          <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI Home — Jason Home 2</title><style>
+          :root{color-scheme:dark;font:16px system-ui;background:#101821;color:#eef5ff}body{margin:0}main{max-width:760px;margin:auto;padding:20px}section{background:#1c2836;border:1px solid #3a4d61;padding:16px;border-radius:14px;margin:14px 0}button,input,textarea{font:inherit;border-radius:9px;padding:10px;background:#26384b;color:inherit;border:1px solid #49627a}button:disabled{opacity:.45}button{cursor:pointer}textarea{box-sizing:border-box;width:100%;margin:8px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}a{color:#8dd0ff}img{image-rendering:pixelated;width:160px;height:160px}small{color:#b2c3d5}label{display:block;margin:8px 0}
+          </style></head><body><main><a href="./">← Jason Home 2</a><h1>AI Home</h1><section><h2>AI control</h2><label><input id="enable" type="checkbox" disabled> Enable AI Home</label><button id="stop" disabled>Stop tonight</button><p id="status">Checking local model…</p><small>Original settings remain separate. The master switch is unavailable until scheduler integration passes validation.</small></section><section><h2>Tonight's show</h2><button id="plan">Preview AI plan</button><pre id="planout"></pre></section><section><h2>Local assistant</h2><pre id="history"></pre><textarea id="message" placeholder="Ask AI Home"></textarea><button id="send">Send</button><button id="clear">Clear chat</button></section><section><h2>Curtain artwork</h2><textarea id="prompt" placeholder="Describe 40 × 40 artwork"></textarea><button id="art">Generate preview</button><p id="artinfo"></p><img id="image" alt="Generated artwork" hidden></section><p id="error" role="alert"></p></main><script src="./ai-home.js"></script></body></html>
+          HTML
+          cat > "$STAGE/web/ai-home.js" <<'JS'
+          'use strict';
+          const el=id=>document.getElementById(id);
+          async function api(op,input={}){const r=await fetch('./api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op,input})});const j=await r.json();if(!r.ok)throw Error(j.error||'AI Home request failed');return j}
+          const action=(id,f)=>el(id).addEventListener('click',async()=>{const b=el(id);b.disabled=true;el('error').textContent='';try{await f()}catch(e){el('error').textContent=e.message}finally{b.disabled=false}});
+          async function load(){const [s,h]=await Promise.all([api('status'),api('history')]);el('status').textContent=s.model.ok?'Local model ready: '+s.model.model:'Local model unavailable';el('enable').checked=s.authority.enabled;el('enable').disabled=!s.authorityReady;el('stop').disabled=!s.authorityReady||!s.authority.enabled;el('history').textContent=h.messages.map(x=>x.role+': '+x.content).join('\n\n')}
+          action('send',async()=>{await api('chat',{message:el('message').value});el('message').value='';await load()});
+          action('clear',async()=>{await api('clear');await load()});
+          action('plan',async()=>{const p=await api('preview');el('planout').textContent=p.choice.name+'\n'+p.explanation+'\nPreview only'});
+          action('art',async()=>{const a=await api('art',{prompt:el('prompt').value});if(!/^data:image\/png;base64,/.test(a.image))throw Error('Invalid image');el('image').src=a.image;el('image').hidden=false;el('artinfo').textContent=a.sourceKind==='model'?'Local model preview':'Template fallback preview'});
+          el('enable').addEventListener('change',async()=>{try{await api('enable',{enabled:el('enable').checked})}catch(e){el('error').textContent=e.message}finally{await load()}});
+          el('stop').addEventListener('click',async()=>{try{const p=await api('preview');await api('stop',{night:p.night});await load()}catch(e){el('error').textContent=e.message}});
+          load().catch(e=>el('error').textContent=e.message);
+          JS
+          python3 - <<'PY'
+          import os,re,pathlib
+          p=pathlib.Path(os.environ['STAGE'])
+          s=(p/'server.mjs').read_text()
+          anchor='if(!path.startsWith("/api/"))return authenticatedRead(req,res,path);'
+          if s.count(anchor)!=1:
+              raise SystemExit('Live authentication route anchor changed; no production changes made')
+          assert re.search(r'\b(?:async\s+)?function\s+tonightCandidateBundle\s*\(',s)
+          # Insert only after existing session and origin checks, before original static dispatch.
+          at=s.index(anchor)
+          prior=s[max(0,at-7000):at]
+          if not re.search(r'\bisSession\s*\(req\)',prior) or 'sec-fetch-site' not in prior:
+              raise SystemExit('Cannot prove auth and origin gate; stop staging')
+          extra="""if(path==="/ai-home"&&method==="GET"){const b=jh2AiHomeRead(new URL("./web/ai-home.html",import.meta.url));res.writeHead(200,{"content-type":"text/html; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff","content-security-policy":"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"});return res.end(b);}
+            if(path==="/ai-home.js"&&method==="GET"){const b=jh2AiHomeRead(new URL("./web/ai-home.js",import.meta.url));res.writeHead(200,{"content-type":"text/javascript; charset=utf-8","cache-control":"no-store","x-content-type-options":"nosniff"});return res.end(b);}
+            if(path==="/api/ai-home"&&method==="POST"){const body=await input(req);try{return send(res,200,await jh2AiHomeDispatch(body.op,body.input));}catch(e){return send(res,e.status||503,{error:e.status?e.message:"Local AI operation failed"});}}
+            """
+          # Lazy host dependency references avoid touching scheduler or hardware at import time.
+          prefix='import {createAiHome as jh2CreateAiHome} from "./ai_home.mjs";\nimport {readFileSync as jh2AiHomeRead} from "node:fs";\nconst jh2AiHomeDispatch=jh2CreateAiHome({dataDir:process.env.JH2_AI_HOME_DATA_DIR||"/app/data/ai-home",nightCandidates:()=>tonightCandidateBundle()});\n'
+          s=prefix+s.replace(anchor,extra+anchor,1)
+          (p/'server.mjs').write_text(s)
+          h=(p/'web/anderson_home.html').read_text()
+          if h.lower().count('</body>')!=1:raise SystemExit('Unexpected dashboard markup; no live edits')
+          h=re.sub(r'</body>', '<a id="jh2-ai-home-link" href="./ai-home" style="position:fixed;right:14px;top:14px;z-index:1000;background:#23476a;color:white;padding:9px 15px;border-radius:10px;text-decoration:none">AI Home</a></body>',h, count=1,flags=re.I)
+          (p/'web/anderson_home.html').write_text(h)
+          PY
+          cat > "$STAGE/test/authority.test.mjs" <<'NODE'
+          import {test} from 'node:test';
+          import assert from 'node:assert/strict';
+          import {makeAuthority,initial,createAiHome} from '../ai_home.mjs';
+          test('master authority preserves original, holds tonight, plans future and releases control',async()=>{
+            let s=initial(),applied=0,off=0;const original={brightness:31};
+            const a=makeAuthority({host:{read:async()=>structuredClone(s),commit:async(v,r)=>{assert.equal(r,s.revision);s=v},apply:async()=>++applied,off:async()=>++off},planner:async()=>({id:'a'}),validate:async p=>p});
+            await a.enable(true);await a.plan('2026-11-30',{});await a.stop('2026-11-30');await a.activate('2026-11-30');assert.equal(applied,0);assert.equal(off,1);
+            await a.plan('2026-12-01',{});await a.activate('2026-12-01');assert.equal(applied,1);await a.enable(false);await a.activate('2026-12-01');assert.equal(applied,1);assert.equal(original.brightness,31)
+          });
+          test('AI home without real scheduler refuses control',async()=>{const d=createAiHome({dataDir:'/nonexistent-ai-home-test',nightCandidates:async()=>({candidates:[]}),model:{status:async()=>({ok:true})}});await assert.rejects(d('enable',{enabled:true}),/not validated/);assert.equal((await d('status')).authorityReady,false)});
+          test('preview rejects invented event',async()=>{const d=createAiHome({dataDir:'/nonexistent-ai-home-test',nightCandidates:async()=>({night:'2026-11-30',candidates:[{id:'a',name:'A'}]}),model:{completion:async()=>({choices:[{message:{content:'{"id":"fake","explanation":"bad"}'}}]})}});await assert.rejects(d('preview'),/unavailable event/)});
+          NODE
+          NODEBIN="$(sudo -n docker exec jason-home-2-web sh -c 'command -v node')"
+          # Use the running container's exact Node runtime in isolated disposable execution, without network.
+          IMAGE="$(sudo -n docker inspect --format '{{.Image}}' jason-home-2-web)"
+          sudo -n docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" -v "$STAGE:/stage:ro" "$IMAGE" --check /stage/server.mjs
+          sudo -n docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" -v "$STAGE:/stage:ro" "$IMAGE" --check /stage/web/ai-home.js
+          sudo -n docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" -v "$STAGE:/stage:ro" "$IMAGE" --test /stage/test/authority.test.mjs
+          (cd "$STAGE" && sha256sum server.mjs ai_home.mjs web/anderson_home.html web/ai-home.html web/ai-home.js > STAGE-SHA256SUMS.txt)
+          echo "Private stage directory: $STAGE"
+          echo "Production untouched; scheduler authority and voice disabled until their real adapters are validated."
+      - name: Check local AI model status without device commands
+        shell: bash
+        run: |
+          sudo -n docker exec jason-home-2-web node --input-type=module -e 'import {createLocalAI} from "./local_ai.mjs"; const a=createLocalAI(); const s=await a.status(); console.log(JSON.stringify({ok:!!s.ok,model:s.model}));'
