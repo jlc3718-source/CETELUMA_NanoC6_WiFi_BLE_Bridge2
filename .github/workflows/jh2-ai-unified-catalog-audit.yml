@@ -16,6 +16,8 @@ jobs:
         run: |
           sudo -n docker exec -i jason-home-2-web node --input-type=module <<'NODE'
           import fs from 'node:fs';import {DatabaseSync} from 'node:sqlite';
+          const catalog=JSON.parse(fs.readFileSync('/app/catalog.json','utf8'));
+          console.log('FACTORY CATALOG',JSON.stringify({keys:Object.keys(catalog).slice(0,10),sample:(Array.isArray(catalog)?catalog.slice(0,5):Object.fromEntries(Object.entries(catalog).map(([k,v])=>[k,Array.isArray(v)?v.slice(0,5):typeof v])))}).slice(0,2500));
           const files=new Set();
           for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(db|sqlite|sqlite3)$/.test(p))files.add(p)}catch{}}catch{}
           for(const p of files){let db;try{db=new DatabaseSync(p,{readOnly:true});const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name);if(!tables.includes('curtain_factory_gifs'))continue;
