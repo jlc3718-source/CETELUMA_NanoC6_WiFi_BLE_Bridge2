@@ -18,6 +18,11 @@ jobs:
           import fs from 'node:fs';import {DatabaseSync} from 'node:sqlite';
           const catalog=JSON.parse(fs.readFileSync('/app/catalog.json','utf8'));
           console.log('FACTORY CATALOG',JSON.stringify({keys:Object.keys(catalog).slice(0,10),sample:(Array.isArray(catalog)?catalog.slice(0,5):Object.fromEntries(Object.entries(catalog).map(([k,v])=>[k,Array.isArray(v)?v.slice(0,5):typeof v])))}).slice(0,2500));
+          const bridge=fs.readFileSync('/app/curtain_bridge.mjs','utf8');
+          for(const needle of ['const catalog=','const catalog =','name:"','SmartDawn Factory','effectId:effect.id']){
+            const i=bridge.indexOf(needle);if(i>=0)console.log('FACTORY LABELS',bridge.slice(Math.max(0,i-100),i+800).split('\n').filter(l=>!/secret|token|credential|password|process.env/i.test(l)).join('\n'));
+          }
+          console.log('WEB FACTORY FILES',fs.readdirSync('/app/web').filter(n=>/curtain|factory|catalog/i.test(n)).join(','));
           const files=new Set();
           for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(db|sqlite|sqlite3)$/.test(p))files.add(p)}catch{}}catch{}
           for(const p of files){let db;try{db=new DatabaseSync(p,{readOnly:true});const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name);if(!tables.includes('curtain_factory_gifs'))continue;
