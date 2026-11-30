@@ -28,6 +28,7 @@ export function createGatewayAuthority({db,meta,put,config,location,relay,upstre
   if(op==='status')return status();
   if(op==='enable'){await director.enable(input?.enabled);return status()}
   if(op==='stop'){await director.stop();return status()}
+  if(op==='regenerate'){await director.regenerate(input?.night);return status()}
   throw Object.assign(Error('AI Home requires no manual creative inputs'),{status:400});
  }};
 }
