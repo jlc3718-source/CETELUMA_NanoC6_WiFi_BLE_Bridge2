@@ -190,7 +190,7 @@ export function createAutonomous({read,write,context,prepare,publish,model=creat
       const pending=state().regenerate||{};
       // Keep the earliest occurrence, automatically repair later duplicate animations.
       const seen=new Set(),duplicates=new Set();
-      for(const c of window){const p=state().plans.find(p=>same(p,c));if(!p)continue;if(seen.has(p.assetSha)||!pertinentPalette(p,p.colors))duplicates.add(c.night);seen.add(p.assetSha);}
+      for(const c of window){const p=state().plans.find(p=>same(p,c));if(!p)continue;if(seen.has(p.assetSha)||!pertinentPalette(p,p.colors)||p.catalogVersion!==3)duplicates.add(c.night);seen.add(p.assetSha);}
       const ctx=window.find(c=>pending[c.night]&&(retry.get(c.night)||0)<=clock())||window.find(c=>duplicates.has(c.night)&&(retry.get(c.night)||0)<=clock())||window.find(c=>!state().plans.some(p=>same(p,c))&&(retry.get(c.night)||0)<=clock());
       if(!ctx){const ready=window.every(c=>state().plans.some(p=>same(p,c))&&!pending[c.night]&&!duplicates.has(c.night));if(ready)update({status:'Seven-day shows ready',lastError:null});return}
       const generation=pending[ctx.night]||0,old=state().plans.find(p=>p.night===ctx.night),replacing=!!generation||duplicates.has(ctx.night);
@@ -199,6 +199,8 @@ export function createAutonomous({read,write,context,prepare,publish,model=creat
       const excludedShas=[...new Set(excluded.map(p=>p.assetSha).filter(Boolean))];
       const excludedIds=[...new Set(excluded.flatMap(p=>p.artworkIds||[p.artworkId]).filter(Boolean))];
       const excludedNames=[...new Set(excluded.flatMap(p=>(p.artwork||'').split(' / ')).filter(Boolean))];
+      const excludeSourceHashes=[...new Set(excluded.flatMap(p=>p.sourceHashes||[]))];
+      const sourceUsage={};for(const p of otherPlans)for(const source of new Set(p.libraries||[]))sourceUsage[source]=(sourceUsage[source]||0)+1;
       const still=()=> (state().regenerate?.[ctx.night]||0)===generation&&ctx.end>clock();
       update({status:'Preparing '+ctx.night,lastError:null});
       try{
@@ -206,7 +208,7 @@ export function createAutonomous({read,write,context,prepare,publish,model=creat
         const plan=await creativePlan(creativeContext,model);
         if(!still())return;
         if(generation&&old&&plan.subject===old.subject&&JSON.stringify(plan.colors)===JSON.stringify(old.colors))throw Error('AI repeated the rejected design; retrying');
-        const asset=await prepare({...plan,excludeArtworkId:replacing?old?.artworkId:null,excludeAssetSha:replacing?old?.assetSha:null,excludeArtworkIds:excludedIds,excludeArtworkNames:excludedNames,excludeAssetShas:excludedShas},still,model);
+        const asset=await prepare({...plan,excludeArtworkId:replacing?old?.artworkId:null,excludeAssetSha:replacing?old?.assetSha:null,excludeArtworkIds:excludedIds,excludeArtworkNames:excludedNames,excludeAssetShas:excludedShas,excludeSourceHashes,sourceUsage},still,model);
         if(!still())return;
         if(!/^[a-f0-9]{64}$/.test(asset?.sha256||'')||!Array.isArray(asset.animationPreview)||asset.animationPreview.length<2)throw fail('Validated animated curtain preview is not available',422);
         if(excludedShas.includes(asset.sha256))throw Error('AI selected a previously used curtain animation; retrying');
@@ -214,7 +216,7 @@ export function createAutonomous({read,write,context,prepare,publish,model=creat
           if(!still())return;
           const latest=state(),requests={...latest.regenerate};delete requests[ctx.night];
           const allowed=new Set(window.map(c=>c.night));
-          const plans=[...latest.plans.filter(p=>p.night!==ctx.night&&allowed.has(p.night)),{...plan,assetSha:asset.sha256,artwork:asset.name,artSource:asset.source,artworkId:asset.id||null,artworkIds:asset.ids||[asset.id].filter(Boolean),preview:asset.preview||null,animationPreview:asset.animationPreview,animationDelays:asset.animationDelays}].sort((a,b)=>a.start-b.start);
+          const plans=[...latest.plans.filter(p=>p.night!==ctx.night&&allowed.has(p.night)),{...plan,assetSha:asset.sha256,artwork:asset.name,artSource:asset.source,artworkId:asset.id||null,artworkIds:asset.ids||[asset.id].filter(Boolean),sourceHashes:asset.sourceHashes||[],libraries:asset.libraries||[],catalogVersion:asset.catalogVersion||3,preview:asset.preview||null,animationPreview:asset.animationPreview,animationDelays:asset.animationDelays}].sort((a,b)=>a.start-b.start);
           const n=update({plans,regenerate:requests,revision:latest.revision+1,status:'Prepared '+ctx.night,lastError:null});await deliver(n);
         });
         retry.delete(ctx.night);
