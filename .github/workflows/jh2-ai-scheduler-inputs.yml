@@ -1,0 +1,30 @@
+name: AI Home scheduler implementation inputs
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-scheduler-inputs.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 3
+    steps:
+      - name: Obtain only relevant nonsecret scheduling code
+        run: |
+          sudo -n docker exec -i jason-home-2-web node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          const red=l=>/pin|password|credential|authorization|secret|api.?key|cookie|token|process\.env|accountId/i.test(l)?'[redacted]':l.slice(0,900);
+          for(const [f,ranges] of [['server.mjs',[[1588,1607],[1346,1374],[5800,5813]]],['curtain_bridge.mjs',[[420,475],[1180,1260],[1260,1320]]]]){
+            const s=fs.readFileSync('/app/'+f,'utf8').split('\n');console.log('FILE',f);
+            for(const [a,b] of ranges)for(let i=a-1;i<b;i++)console.log((i+1)+': '+red(s[i]||''));
+          }
+          const s=fs.readFileSync('/app/web/v3_mockup.js','utf8');for(const needle of ['data-tab="settings"','data-tab="events"','data-tab','data-page','tabbar','nav-grid','Settings','System']){
+            const i=s.indexOf(needle);if(i>=0)console.log('NAV',needle,red(s.slice(Math.max(0,i-100),i+240)));
+          }
+          NODE
+          sudo -n docker exec -i jason-home node --input-type=module - <<'NODE'
+          import fs from 'node:fs';const s=fs.readFileSync('/app/dist/server.js','utf8').split('\n');
+          for(let i=0;i<s.length;i++)if(/path === "\/api\/(?:calendar|automation\/ownership|reconcile|resume)/.test(s[i]))console.log((i+1)+': '+s[i]);
+          NODE
