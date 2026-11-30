@@ -83,22 +83,25 @@ export async function commonsSearch(plan,still){
   }
   return null;
 }
-export function makeAssetPreparer({db,relay,importPack,packs}){
+export function makeAssetPreparer({db,relay,importPack,packs,vision=null}){
   db.exec("CREATE TABLE IF NOT EXISTS ai_home_imported_art (id TEXT PRIMARY KEY,name TEXT NOT NULL,source_url TEXT NOT NULL,license TEXT NOT NULL,author TEXT NOT NULL,gif BLOB NOT NULL,theme TEXT NOT NULL,created_at INTEGER NOT NULL)");
-  const stored=()=>db.prepare('SELECT id,name,theme holiday,license,author,source_url FROM ai_home_imported_art ORDER BY created_at DESC LIMIT 200').all().map(x=>({...x,kind:'gif',frame_count:2,source:'AI imported library',library:'Internet Art'}));
+  const stored=()=>db.prepare('SELECT id,name,theme holiday,license,author,source_url,gif FROM ai_home_imported_art ORDER BY created_at DESC LIMIT 200').all().map(x=>(({gif,...rest})=>({...rest,sha256:createHash('sha256').update(gif).digest('hex'),kind:'gif',frame_count:2,source:'AI imported library',library:'Internet Art'}))(x));
   return async (plan,still,model)=>{
     let parts=[],names=[],ids=[],sourceHashes=[],libraries=[],origin='Existing curtain library';
     const used=plan.sourceUsage||{},excludedSourceHashes=new Set(plan.excludeSourceHashes||[]);
     const excludedIds=new Set([plan.excludeArtworkId,...(plan.excludeArtworkIds||[])].filter(Boolean)),excludedNames=new Set(plan.excludeArtworkNames||[]),excludedShas=new Set([plan.excludeAssetSha,...(plan.excludeAssetShas||[])].filter(Boolean));
     const find=()=>{
       const allowed=a=>!excludedIds.has(a.id)&&!excludedNames.has(a.name)&&!excludedSourceHashes.has(a.sha256);
-      const ranked=rankSourceCandidates(plan,[...catalog(db),...stored()].filter(allowed),used);
+      const decorate=a=>{const v=vision?.lookup(a.sha256);if(v?.review==='rejected'||v?.review==='unreadable')return null;if(v&&(v.confirmed||v.confidence==='high'||v.confidence==='medium')){const known=v.holiday!=='Unclassified';return {...a,name:v.label,holiday:known?v.holiday:v.confirmed?'Unclassified':a.holiday,subject:v.label,tags:v.confirmed?[v.label,v.holiday]:[...(a.tags||[]),v.label],category:v.confirmed?'':a.category,visual:v};}return a;};
+      const factories=factoryCatalog(db).filter(allowed).map(decorate).filter(Boolean);
+      const ranked=rankSourceCandidates(plan,[...catalog(db),...stored(),...factories.filter(a=>a.visual&&(a.visual.confirmed||a.visual.confidence==='high'))].filter(allowed).map(decorate).filter(Boolean),used).sort((a,b)=>(b.rank+(b.visual?.confirmed?12:b.visual?.confidence==='high'?5:0))-(a.rank+(a.visual?.confirmed?12:a.visual?.confidence==='high'?5:0)));
+      const readBytes=a=>a.library==='SmartDawn'?db.prepare('SELECT gif FROM curtain_factory_gifs WHERE effect_id=?').get(a.effectId)?.gif:a.id.startsWith('ai-')?db.prepare('SELECT gif FROM ai_home_imported_art WHERE id=?').get(a.id)?.gif:db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?').get(a.id)?.gif;
       const selected=[],fingerprints=new Set(excludedSourceHashes);
       const add=(a,bytes,fitRequired=false)=>{
         if(!bytes||!still())return false;
         try{
           const hash=createHash('sha256').update(bytes).digest('hex');
-          if(fingerprints.has(hash))return false;
+          if(fingerprints.has(hash)||vision?.lookup(hash)?.review==='rejected')return false;
           const decoded=decodeGif40(bytes,8);
           if(new Set(decoded.frames.map(f=>f.toString('base64'))).size<2)return false;
           const fit=paletteFit(decoded.frames,holidayPalette(plan)?.allowed||plan.colors);
@@ -111,19 +114,18 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
       // numeric SmartDawn scenes cannot be assumed to depict a named holiday.
       for(const a of ranked){
         if(!still()||selected.length>=1)break;
-        const row=(a.id.startsWith('ai-')?db.prepare('SELECT gif FROM ai_home_imported_art WHERE id=?'):db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?')).get(a.id);
-        add(a,row?.gif);
+        add(a,readBytes(a));
       }
       // Search all unused factory patterns by the real frame palette. Use a
       // compatible pattern as a second segment, never an unrelated scene.
-      const factory=factoryCatalog(db).filter(allowed).filter(a=>a.category==='pattern'||!holidayPalette(plan));
+      const factory=factories.filter(a=>a.category==='pattern'||!holidayPalette(plan));
       const compatible=[];
       for(const a of factory){
         if(!still())break;
         try{
           const row=db.prepare('SELECT gif FROM curtain_factory_gifs WHERE effect_id=?').get(a.effectId);
           if(!row?.gif)continue;
-          const hash=createHash('sha256').update(row.gif).digest('hex');if(fingerprints.has(hash))continue;
+          const hash=createHash('sha256').update(row.gif).digest('hex');if(fingerprints.has(hash)||vision?.lookup(hash)?.review==='rejected')continue;
           const decoded=decodeGif40(row.gif,6);
           const fit=paletteFit(decoded.frames,holidayPalette(plan)?.allowed||plan.colors);
           if(fit>=.78&&new Set(decoded.frames.map(f=>f.toString('base64'))).size>1)compatible.push({a,decoded,hash,fit});
@@ -140,8 +142,7 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
         for(const a of [...ranked.filter(x=>x.library!==first),...ranked.filter(x=>x.library===first)]){
           if(!still()||selected.length>=2)break;
           if(selected.some(x=>x.a.id===a.id))continue;
-          const row=(a.id.startsWith('ai-')?db.prepare('SELECT gif FROM ai_home_imported_art WHERE id=?'):db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?')).get(a.id);
-          add(a,row?.gif);
+          add(a,readBytes(a));
         }
       }
       for(const {a,decoded,hash} of selected){parts.push(decoded);names.push(a.name);ids.push(a.id);sourceHashes.push(hash);libraries.push(a.library);}
