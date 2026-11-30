@@ -59,7 +59,7 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
     let parts=[],names=[],ids=[],origin='Existing curtain library';
     const excludedIds=new Set([plan.excludeArtworkId,...(plan.excludeArtworkIds||[])].filter(Boolean)),excludedNames=new Set(plan.excludeArtworkNames||[]),excludedShas=new Set([plan.excludeAssetSha,...(plan.excludeAssetShas||[])].filter(Boolean));
     const find=()=>{
-      for(const a of scoreArtwork(plan,[...catalog(db),...stored()]).filter(a=>!excludedIds.has(a.id)&&!excludedNames.has(a.name))){
+      for(const a of scoreArtwork(plan,[...catalog(db),...stored()].filter(a=>!excludedIds.has(a.id)&&!excludedNames.has(a.name)))){
         if(!still())break;
         try{
           const row=(a.id.startsWith('ai-')?db.prepare('SELECT gif FROM ai_home_imported_art WHERE id=?'):db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?')).get(a.id);
