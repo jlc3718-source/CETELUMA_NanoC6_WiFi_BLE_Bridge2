@@ -6,6 +6,9 @@ on:
     paths: ['.github/workflows/jh2-ai-home-live-check.yml']
 permissions:
   contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
 jobs:
   check:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
@@ -50,11 +53,16 @@ jobs:
                 const col=db.prepare('PRAGMA table_info(curtain_assets)').all().find(x=>x.pk===1)?.name; const row=col&&/^[a-zA-Z_]+$/.test(col)?db.prepare('SELECT count(*) AS n FROM curtain_assets WHERE '+col+'=?').get(plan.assetSha):{n:0};
                 console.log('Plan:',JSON.stringify({night:plan.night,theme:plan.theme,frames:plan.animationPreview?.length,colors:plan.colors,assetPresent:row.n===1,sha:plan.assetSha?.slice(0,12),artwork:plan.artwork?.slice(0,150)}));
               }
+              console.log('Excluded saved plans:',(a?.plans||[]).filter(p=>/SmartDawn\s+E-(?:5[1-9]|[6-9]\d)\b/i.test(p.artwork||'')||(p.artworkIds||[]).some(i=>/^factory-(?:5[1-9]|[6-9]\d)$/.test(i))).length);
               console.log('Relevant status keys:',db.prepare('SELECT key FROM meta').all().map(x=>x.key).filter(k=>/nano|heartbeat|lastseen|status|device|relay/i.test(k)).join(', '));
               const cols=db.prepare('PRAGMA table_info(curtain_meta)').all().map(x=>x.name);
               if(cols.includes('key')&&cols.includes('value')){
                 const get=k=>{try{return JSON.parse(db.prepare('SELECT value FROM curtain_meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
                 const seen=get('lastSeen'),st=get('status');
+                const summarize=x=>x?{action:x.action,source:x.source,effectId:x.payload?.id,sha:x.payload?.sha256?.slice(0,12)}:null;
+                console.log('Curtain manual state:',JSON.stringify({desired:summarize(get('desired')?.visual),last:summarize(get('curtainLastPlayableV1')),applied:get('aiHomeAppliedV2')?.key,sequenceCount:get('curtainShowSequenceV2')?.items?.length,manualHold:get('manualUntil')}));
+                if(tables.includes('curtain_commands'))console.log('Recent curtain visual command results:',JSON.stringify(db.prepare("SELECT id,action,source,state FROM curtain_commands WHERE action IN ('asset','effect','nativePlay','power') ORDER BY id DESC LIMIT 12").all()));
+                console.log('Original navigation labels:',[...html.matchAll(/data-tab="([a-zA-Z0-9_-]+)"/g)].map(x=>x[1]).join(', '));
                 console.log('Nano report:',JSON.stringify({lastSeen:seen,ageSeconds:typeof seen==='number'?Math.round((Date.now()-seen)/1000):null,connected:st?.curtain?.connected??st?.connected,firmware:st?.firmwareVersion??st?.version,controllerConnected:st?.controller?.connected,authorityEnabled:get('aiHomeAuthorityV2')?.enabled,authorityRevision:get('aiHomeAuthorityV2')?.revision}));
                 console.log('Curtain metadata keys:',db.prepare('SELECT key FROM curtain_meta').all().map(x=>x.key).filter(k=>/status|lastSeen|firmware|version|playback/i.test(k)).join(', '));
               }
@@ -64,4 +72,29 @@ jobs:
             }finally{db?.close()}
           }
           if(!found)console.log('Gateway database could not be identified from open files');
+          NODE
+          sudo -n docker exec -i jason-home node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const src=fs.readFileSync('/app/dist/server.js','utf8');
+          const keys=[...new Set([...src.matchAll(/(?:parsedMeta|meta|setMeta)\(["']([a-zA-Z0-9_-]{1,80})["']/g)].map(x=>x[1]))].filter(x=>/scene|override|automation|schedule|device|calendar|authority|master/i.test(x));
+          console.log('Core scheduler state key names:',keys.join(', '));
+          const paths=new Set();
+          for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}}catch{}
+          try {
+            const {DatabaseSync}=await import('node:sqlite');
+            for(const p of paths){let db;try{
+              db=new DatabaseSync(p,{readOnly:true});
+              const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name);
+              if(!tables.includes('meta'))continue;
+              const cols=db.prepare('PRAGMA table_info(meta)').all().map(x=>x.name);
+              if(!cols.includes('key')||!cols.includes('value'))continue;
+              const get=k=>{try{return JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
+              const a=get('ai_home_authority_v2'),o=get('override');
+              const scene=x=>x?{power:x.power,brightness:x.brightness,effect:x.effect,colors:Array.isArray(x.colors)?x.colors.filter(Number.isInteger).map(c=>'#'+c.toString(16).padStart(6,'0')):null}:null;
+              const plan=a?.plans?.find(p=>p.start<=Date.now()&&p.end>Date.now());
+              console.log('Core AI and override:',JSON.stringify({enabled:a?.enabled,revision:a?.revision,holdUntil:a?.holdUntil,active:scene(plan?.scene),override:o?{active:o.active,target:o.target,expiresAt:o.expiresAt,scene:scene(o.scenes?.Garage||o.scenes?.garage||o.scene)}:null}));
+              console.log('Core nonsecret status key names:',db.prepare('SELECT key FROM meta').all().map(x=>x.key).filter(k=>/scene|override|automation|schedule|device|calendar|authority|master/i.test(k)).join(', '));
+              console.log('Core table names:',tables.filter(k=>/device|scene|schedule|state|command/i.test(k)).join(', '));
+            }finally{db?.close()}}
+          }catch(e){console.log('Core SQLite read unavailable:',String(e.message).slice(0,100))}
           NODE
