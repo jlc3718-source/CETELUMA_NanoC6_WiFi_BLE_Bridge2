@@ -77,7 +77,7 @@ jobs:
                   s=s.replace(old,new)
               f.write_text(s)
           edit('web/curtain.js',[('length:87','length:51'),('id<88;id++','id<51;id++'),('id<0||id>87','id<0||id>50')])
-          edit('server.mjs',[('id<0||id>87','id<0||id>50'),('if(id>87||bytes.length','if(id>50)continue;\n    if(bytes.length'),('WHERE effect_type=?','WHERE effect_type=? AND effect_id BETWEEN 0 AND 50'),('[0-9]|[1-7][0-9]|8[0-6]','[0-9]|[1-4][0-9]|50'),('[0-9]|[1-7][0-9]|8[0-7]','[0-9]|[1-4][0-9]|50')])
+          edit('server.mjs',[('id<0||id>87','id<0||id>50'),('if(id>87||bytes.length','if(id>50)continue;\n    if(bytes.length'),('if(count!==88)throw Error("Expected 88 original screenshots; found "+count);','if(count!==51)throw Error("Expected 51 retained screenshots; found "+count);'),('WHERE effect_type=?','WHERE effect_type=? AND effect_id BETWEEN 0 AND 50'),('[0-9]|[1-7][0-9]|8[0-6]','[0-9]|[1-4][0-9]|50'),('[0-9]|[1-7][0-9]|8[0-7]','[0-9]|[1-4][0-9]|50')])
           edit('curtain_bridge.mjs',[("int(p.id,0,87)","int(p.id,0,50)"),("Only captured E-0 through E-87","Only captured E-0 through E-50"),('[0-9]|[1-7][0-9]|8[0-6]','[0-9]|[1-4][0-9]|50')])
           PY
           mkdir "$RELEASE/runtime"
