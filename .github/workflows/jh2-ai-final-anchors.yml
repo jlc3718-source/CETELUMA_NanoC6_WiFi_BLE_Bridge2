@@ -1,0 +1,28 @@
+name: AI Home final integration anchors
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-final-anchors.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 3
+    steps:
+      - name: Find exact curtain scheduler, library and navigation hooks
+        run: |
+          sudo -n docker exec -i jason-home-2-web node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          const s=fs.readFileSync('/app/server.mjs','utf8').split('\n');
+          const relevant=/function (?:.*Curtain.*(?:Schedule|Tick|Asset|Scene|Play|Command|Resume)|(?:curtain|internetArt|scan|import).*|authenticatedRead|jh2.*(?:Html|Nav)|nextEveningOn|masterOffPending)\(/i;
+          for(let i=0;i<s.length;i++)if(relevant.test(s[i])&&!/password|secret|token|credential|process.env/i.test(s[i]))console.log((i+1)+': '+s[i].trim().slice(0,280));
+          for(const needle of ['path==="/api/curtain/command"','path==="/api/curtain/resume"','path==="/api/curtain/internet-art/import"','path==="/api/curtain/internet-art/shows"','path==="/api/curtain/assets"','path==="/api/curtain/internet-art/scan-once"','function authenticatedRead','function scheduleOffGuardTick']){
+            const i=s.findIndex(l=>l.includes(needle));if(i<0)continue;
+            console.log('--- '+needle+' ---');
+            for(let j=i;j<Math.min(i+32,s.length);j++)console.log((j+1)+': '+(/password|secret|token|credential|cookie|authorization|process.env/i.test(s[j])?'[redacted]':s[j].slice(0,800)));
+          }
+          const h=fs.readFileSync('/app/web/anderson_home.html','utf8');
+          for(const m of h.matchAll(/.{0,100}(?:<nav|data-tab="settings"|data-tab="events"|\.tab\[data-tab|tab\.dataset|\.dataset\.tab|class="tabs"|jh2-ai-home-link).{0,200}/gi))if(!/secret|password|token|cookie/i.test(m[0]))console.log('HTML:',m[0]);
+          NODE
