@@ -2,7 +2,7 @@
 'use strict';
 const by=id=>document.getElementById(id),text=(el,s)=>{el.textContent=String(s??'')};
 const element=(tag,cls,value)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(value!==undefined)text(e,value);return e};
-let state=null,busy=false,loading=false;
+let state=null,busy=false,loading=false,previewTimers=[],lastPlansKey='';
 const page=()=>document.querySelector('.page[data-page="ai-home"]');
 async function api(op,input){
  const r=await fetch('./api/ai-home',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',cache:'no-store',body:JSON.stringify({op,input})});
@@ -14,22 +14,32 @@ function draw(s){
  state=s;
  text(by('aihState'),s.enabled?'AI ENABLED':'AI DISABLED');by('aihState').dataset.on=String(s.enabled);
  text(by('aihToggle'),s.enabled?'ON':'OFF');by('aihToggle').setAttribute('aria-checked',String(s.enabled));by('aihToggle').disabled=busy||!s.authorityReady&&!s.enabled;
- text(by('aihControlText'),s.enabled?'AI controls lights and curtain automatically.':'Original Jason Home 2 settings are in control.');
- text(by('aihProgress'),!s.authorityReady?'Waiting for the lighting scheduler':!s.authoritySynced?'Synchronizing AI authority':s.enabled?(s.lastError?'Automatically retrying: '+s.lastError:s.planning?'AI is preparing the nightly show…':s.status||'Ready'):'Enable AI Home to let the local model manage every show.');
+ text(by('aihControlText'),s.enabled?'AI controls lights and curtain automatically.':'Original settings control playback. AI continues preparing shows.');
+ text(by('aihProgress'),!s.authorityReady?'Waiting for the lighting scheduler':!s.authoritySynced?'Synchronizing AI authority':(s.lastError?'Automatically retrying: '+s.lastError:s.planning?'AI is preparing upcoming shows…':s.status||'Preparing shows'));
  text(by('aihModel'),s.modelReady?'Local AI online':'Local AI unavailable');
  by('aihStop').disabled=busy||!s.enabled||s.holdUntil>Date.now();
  text(by('aihStop'),s.holdUntil>Date.now()?'Tonight stopped':'Stop tonight');
- const box=by('aihPlans');box.replaceChildren();
- const plans=(s.plans||[]).filter(p=>p.end>Date.now());
- for(const [i,p] of plans.entries()){
-  const card=element('article','aihCard'),top=element('div','aihCardTop'),copy=element('div');
-  copy.append(element('div','aihDate',(i===0?'TONIGHT  ·  ':'NEXT  ·  ')+day(p.night)),element('h3','',p.theme),element('p','sub',p.event));top.append(copy);
-  if(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(p.preview||'')){const im=element('img','aihPreview');im.src=p.preview;im.alt='Curtain artwork preview';top.append(im)}
+ const box=by('aihPlans');
+ const days=(s.calendar||[]).slice(0,7);
+ const key=JSON.stringify([days,s.plans,s.regenerate,busy]);
+ if(key!==lastPlansKey){lastPlansKey=key;previewTimers.forEach(clearTimeout);previewTimers=[];box.replaceChildren();
+ for(const [i,date] of days.entries()){
+  const p=(s.plans||[]).find(x=>x.night===date.night),pending=!!s.regenerate?.[date.night];
+  const card=element('article','aihCard'),top=element('div','aihCardTop'),copy=element('div');card.dataset.pending=String(pending);
+  copy.append(element('div','aihDate',(i===0?'TONIGHT  ·  ':'')+day(date.night)),element('h3','',p?.theme||date.event||'Upcoming show'),element('p','sub',pending?'Regenerating — previous show retained':p?'Ready to play':'Preparing automatically'));top.append(copy);
+  const valid=x=>/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(x||'');
+  const frames=(p?.animationPreview||[]).filter(valid);
+  if(frames.length>1){const im=element('img','aihPreview');im.src=frames[0];im.alt='Actual planned curtain animation';top.append(im);let n=0;const advance=()=>{if(!im.isConnected)return;n=(n+1)%frames.length;im.src=frames[n];const timer=setTimeout(advance,Math.max(100,Number(p.animationDelays?.[n])||180));previewTimers.push(timer);if(previewTimers.length>100)previewTimers=previewTimers.filter((_,i)=>i>50)};previewTimers.push(setTimeout(advance,Math.max(100,Number(p.animationDelays?.[0])||180)))}
+  else if(valid(p?.preview)){const im=element('img','aihPreview');im.src=p.preview;im.alt='Curtain artwork still — animated preview being prepared';top.append(im)}
   card.append(top);
-  const colors=element('div','aihColors');for(const c of p.colors||[]){if(!/^#[0-9a-f]{6}$/i.test(c))continue;const sw=element('i');sw.style.background=c;sw.title=c;colors.append(sw)}
-  card.append(colors,element('div','aihMeta','Lighting · '+p.effect+' / '+p.pattern+' / speed '+p.speed),element('div','aihMeta','Curtain · '+p.artwork),element('div','aihMeta',p.artSource),element('div','aihMeta',fmt(p.start)+' – '+fmt(p.end)+' · existing schedule'),element('p','sub',p.explanation));box.append(card);
+  if(p){const colors=element('div','aihColors');colors.setAttribute('aria-label','Actual lighting color layout');for(const c of p.layout||p.colors||[]){if(!/^#[0-9a-f]{6}$/i.test(c))continue;const sw=element('i');sw.style.background=c;sw.title=c;colors.append(sw)}
+   card.append(colors,element('div','aihMeta','Lighting · '+p.effect+' / '+p.pattern+' / speed '+p.speed),element('div','aihMeta','Curtain · '+p.artwork),element('div','aihMeta',p.artSource),element('p','sub',p.explanation));
+   const regen=element('button','btn aihRegen',pending?'✓ Regeneration requested':'↻ Regenerate this night');regen.type='button';regen.disabled=busy||pending;regen.addEventListener('click',()=>action('regenerate',{night:p.night}));card.append(regen);
+  }
+  card.append(element('div','aihMeta',fmt(date.start)+' – '+fmt(date.end)+' · existing schedule'));box.append(card);
  }
- if(!plans.length)box.append(element('p','sub',s.enabled?'The AI is preparing a show automatically. No input needed.':'No AI plan while disabled.'));
+ if(!days.length)box.append(element('p','sub','Loading seven-day schedule…'));
+ }
  const c=s.curtain||{},core=s.core||{};
  const a=core.active?'Lighting: scheduled AI scene active':s.enabled?'Lighting: waiting for show window':'Lighting: original scheduler';
  const b=c.physicalPlaybackConfirmed?'Curtain: playback confirmed':c.bleTransmitted?'Curtain: Bluetooth delivery acknowledged':c.commandState?'Curtain: '+c.commandState:c.connected?'Curtain: connected':'Curtain: awaiting device connection';
@@ -41,7 +51,7 @@ async function refresh(){
 }
 async function action(op,input){
  if(busy)return;busy=true;by('aihToggle').disabled=true;by('aihStop').disabled=true;
- text(by('aihProgress'),op==='stop'?'Stopping tonight’s show…':input?.enabled?'Enabling autonomous control…':'Restoring original control…');
+ text(by('aihProgress'),op==='regenerate'?'Requesting a new show for '+input.night+'…':op==='stop'?'Stopping tonight’s show…':input?.enabled?'Enabling autonomous control…':'Restoring original control…');
  try{draw(await api(op,input))}catch(e){text(by('aihProgress'),e.message)}finally{busy=false;if(state)draw(state);void refresh()}
 }
 function init(){
