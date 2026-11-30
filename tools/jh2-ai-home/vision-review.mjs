@@ -1,9 +1,11 @@
 import {createHash} from 'node:crypto';
 import {deflateSync} from 'node:zlib';
+import {readFileSync} from 'node:fs';
 import {decodeGif40} from './ai_home_autonomous.mjs';
 import {encode40PNG} from './local_ai.mjs';
 
-const MODEL='moondream';
+const MODEL='moondream',CANDIDATE='qwen3-vl:2b';
+export function visionModel(){try{const x=JSON.parse(readFileSync('/app/ai_home_vision_model.json','utf8'));if(x.model===CANDIDATE&&x.qualified===true)return CANDIDATE}catch{}return MODEL}
 const ANALYSIS_VERSION=2;
 const SHA=/^[a-f0-9]{64}$/;
 const clean=(v,n=120)=>String(v??'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,n);
@@ -50,7 +52,7 @@ export function classifyAnimation(item,visual={}){
  const name=normalize(item.name),metadata=[item.holiday,item.subject,item.category,item.tags,name].filter(Boolean).map(normalize).join(' ');
  const explicit=holidayOf(item.holiday)||'Unclassified';
  const metaHoliday=explicit!=='Unclassified'?explicit:holidayOf(metadata);
- const metaSubject=subjectOf([item.subject,name,item.tags].filter(Boolean).join(' '));
+ const metaSubject=subjectOf([item.subject,name,item.tags].filter(Boolean).join(' '))||(!invalidCaption(normalize(item.subject))&&normalize(item.subject).length<=58&&normalize(item.subject).split(/\s+/).length<=7?normalize(item.subject):null);
  const visualHoliday=visual.holiday||'Unclassified',visualSubject=visual.label&&visual.label!=='Unidentified animation'?visual.label:null;
  const conflict=metaHoliday!=='Unclassified'&&visualHoliday!=='Unclassified'&&metaHoliday!==visualHoliday;
  const subjectConflict=!!(metaSubject&&visualSubject&&SUBJECTS.some(([n])=>n===visualSubject)&&metaSubject!==visualSubject);
@@ -98,9 +100,9 @@ export function singleFrameImage(frames){
  for(let y=0;y<w;y++)for(let x=0;x<w;x++){const j=(Math.floor(y/6)*40+Math.floor(x/6))*4,k=(y*w+x)*3;rgb[k]=f[j];rgb[k+1]=f[j+1];rgb[k+2]=f[j+2]}
  return png(w,w,rgb);
 }
-export async function seeAnimation(image,item={}){
- const r=await fetch('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:MODEL,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:0,options:{temperature:0,num_predict:24,num_thread:2}}),signal:AbortSignal.timeout(180000)});
- if(!r.ok)throw Error('Vision model HTTP '+r.status);const j=await r.json();return interpretCaption(j.response);
+export async function seeAnimation(image,item={},selected=visionModel()){
+ const r=await fetch('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:selected,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:0,options:{temperature:0,num_predict:32,num_thread:2,num_ctx:2048}}),signal:AbortSignal.timeout(180000)});
+ if(!r.ok)throw Error('Vision model HTTP '+r.status);const j=await r.json();return {...interpretCaption(j.response),visualModel:selected};
 }
 export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  db.exec("CREATE TABLE IF NOT EXISTS ai_home_vision_v1 (sha TEXT PRIMARY KEY,asset_id TEXT NOT NULL,source TEXT NOT NULL,analysis TEXT NOT NULL,review TEXT NOT NULL DEFAULT 'pending',user_label TEXT,user_holiday TEXT,updated INTEGER NOT NULL)");
@@ -138,7 +140,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   try{
    const all=inventory();refreshLegacy(all);
    const rows=db.prepare('SELECT sha,review,analysis FROM ai_home_vision_v1').all(),done=new Set(rows.map(x=>x.sha));
-   const redo=new Set(rows.filter(x=>{try{return ['pending','auto'].includes(x.review)&&JSON.parse(x.analysis).visualRecheck===true}catch{return false}}).map(x=>x.sha));
+   const redo=new Set(rows.filter(x=>{try{return ['pending','auto'].includes(x.review)&&(JSON.parse(x.analysis).visualRecheck===true||(visionModel()!==MODEL&&JSON.parse(x.analysis).model!==visionModel()))}catch{return false}}).map(x=>x.sha));
    item=all.find(x=>requested.has(x.sha))||all.find(x=>redo.has(x.sha))||all.find(x=>!done.has(x.sha));if(!item)return;
    const bytes=bytesFor(item);if(!bytes||hash(bytes)!==item.sha)throw Error('Source asset changed');
    const a=decodeGif40(bytes,8),metrics=frameMetrics(a.frames);
@@ -146,7 +148,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
    const result=classifyAnimation(item,visual);
    const previous=rowFor(item.sha);if(previous?.review==='confirmed'&&!requested.has(item.sha))return;
    const preview=a.frames.map(f=>'data:image/png;base64,'+encode40PNG(f).toString('base64'));
-   const analysis={...result,...metrics,preview,delays:a.delays,model:MODEL,originalName:item.name};
+   const analysis={...result,...metrics,preview,delays:a.delays,model:visual.visualModel||visionModel(),originalName:item.name};
    db.prepare("INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,review,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(sha) DO UPDATE SET analysis=excluded.analysis,review=excluded.review,updated=excluded.updated WHERE ai_home_vision_v1.review NOT IN ('confirmed','rejected')").run(item.sha,item.id,item.source,JSON.stringify(analysis),result.needsReview?'pending':'auto',clock());
    requested.delete(item.sha);
    lastError=null;next=clock()+60000;
@@ -173,7 +175,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  function status(){
   const all=inventory();refreshLegacy(all);const total=all.length,known=new Set(all.map(a=>a.sha)),rows=db.prepare("SELECT sha,review FROM ai_home_vision_v1 ORDER BY updated DESC").all().filter(x=>known.has(x.sha));
   const pending=rows.filter(x=>x.review==='pending');
-  return {total,analyzed:rows.length,confirmed:rows.filter(x=>x.review==='confirmed').length,automatic:rows.filter(x=>x.review==='auto').length,pending:pending.length,busy,lastError,model:MODEL,items:pending.slice(0,5).map(x=>({...lookup(x.sha),reanalyzing:requested.has(x.sha)}))};
+  return {total,analyzed:rows.length,confirmed:rows.filter(x=>x.review==='confirmed').length,automatic:rows.filter(x=>x.review==='auto').length,pending:pending.length,busy,lastError,model:visionModel(),items:pending.slice(0,5).map(x=>({...lookup(x.sha),reanalyzing:requested.has(x.sha)}))};
  }
  return {tick,lookup,review,status};
 }
