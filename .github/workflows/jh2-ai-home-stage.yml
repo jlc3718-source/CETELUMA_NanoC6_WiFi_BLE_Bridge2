@@ -138,12 +138,13 @@ jobs:
           test('AI home without real scheduler refuses control',async()=>{const d=createAiHome({dataDir:'/nonexistent-ai-home-test',nightCandidates:async()=>({candidates:[]}),model:{status:async()=>({ok:true})}});await assert.rejects(d('enable',{enabled:true}),/not validated/);assert.equal((await d('status')).authorityReady,false)});
           test('preview rejects invented event',async()=>{const d=createAiHome({dataDir:'/nonexistent-ai-home-test',nightCandidates:async()=>({night:'2026-11-30',candidates:[{id:'a',name:'A'}]}),model:{completion:async()=>({choices:[{message:{content:'{"id":"fake","explanation":"bad"}'}}]})}});await assert.rejects(d('preview'),/unavailable event/)});
           NODE
+          test -s "$STAGE/server.mjs"
           NODEBIN="$(sudo -n docker exec jason-home-2-web sh -c 'command -v node')"
           # Use the running container's exact Node runtime in isolated disposable execution, without network.
           IMAGE="$(sudo -n docker inspect --format '{{.Image}}' jason-home-2-web)"
-          sudo -n docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" -v "$STAGE:/stage:ro" "$IMAGE" --check /stage/server.mjs
-          sudo -n docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" -v "$STAGE:/stage:ro" "$IMAGE" --check /stage/web/ai-home.js
-          sudo -n docker run --rm --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" -v "$STAGE:/stage:ro" "$IMAGE" --test /stage/test/authority.test.mjs
+          sudo -n docker run --rm --user 0:0 --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" --mount "type=bind,source=$STAGE,target=/stage,readonly" "$IMAGE" --check /stage/server.mjs
+          sudo -n docker run --rm --user 0:0 --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" --mount "type=bind,source=$STAGE,target=/stage,readonly" "$IMAGE" --check /stage/web/ai-home.js
+          sudo -n docker run --rm --user 0:0 --network none --read-only --tmpfs /tmp:rw,nosuid,size=16m --entrypoint "$NODEBIN" --mount "type=bind,source=$STAGE,target=/stage,readonly" "$IMAGE" --test /stage/test/authority.test.mjs
           (cd "$STAGE" && sha256sum server.mjs ai_home.mjs web/anderson_home.html web/ai-home.html web/ai-home.js > STAGE-SHA256SUMS.txt)
           echo "Private stage directory: $STAGE"
           echo "Production untouched; scheduler authority and voice disabled until their real adapters are validated."
