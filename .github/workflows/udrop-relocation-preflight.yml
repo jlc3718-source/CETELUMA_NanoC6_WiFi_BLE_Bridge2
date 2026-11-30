@@ -1,0 +1,38 @@
+name: Nextcloud relocation preflight
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/udrop-relocation-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Inspect storage and service dependencies
+        shell: bash
+        run: |
+          set -eu
+          date -u
+          ps -C rclone -o pid,etime,comm || true
+          sudo -n grep -E '^[[:space:]]*(Transferred:|Errors:|Elapsed time:|Checks:)' /var/log/udrop-copy.log | tail -8
+          lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS
+          df -h / /srv/nextcloud
+          echo '=== Container storage ==='
+          sudo -n podman info --format '{{.Store.GraphRoot}} {{.Store.RunRoot}}'
+          sudo -n podman --root /srv/nextcloud/podman ps -a --format '{{.Names}} {{.Status}}' || true
+          sudo -n docker ps -a --format '{{.Names}} {{.Status}}' | grep -Ei 'nextcloud|jason-home|ollama' || true
+          echo '=== Relevant services ==='
+          systemctl list-units --all --type=service --no-pager --plain | grep -Ei 'nextcloud|podman|rclone|udrop|jason.home' || true
+          echo '=== Space required excluding personal files ==='
+          sudo -n du -sh --exclude='*/data/jason/files' /srv/nextcloud/podman /srv/nextcloud/setup
+          echo '=== File system and mount tooling ==='
+          rclone version | head -3
+          command -v fusermount3 || true
+          command -v rsync || true
+          command -v oci || true
+          echo '=== Remote listing totals only ==='
+          sudo -n timeout 45 rclone size udrop-compressed: --json 2>/dev/null || true
