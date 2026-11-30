@@ -20,14 +20,15 @@ jobs:
           for c in nextcloud-db nextcloud-redis nextcloud-app; do
             sudo -n podman --root /srv/nextcloud/podman inspect --format '{{.Name}} {{range .Mounts}}{{println .Source .Destination}}{{end}}' "$c"
           done
-          sudo -n podman --root /srv/nextcloud/podman exec nextcloud-app id www-data
+          sudo -n podman --root /srv/nextcloud/podman inspect --format 'Runtime={{.OCIRuntime}} Pid={{.State.Pid}}' nextcloud-app
+          sudo -n ps -eo pid,comm | grep -E "conmon|crun|runc" || true
           sudo -n stat -c 'Personal files uid=%u gid=%g permissions=%a' /srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files
           sudo -n find /srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files -type f -printf . | wc -c
           sudo -n du -sb /srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files | awk '{print "Source apparent bytes:",$1}'
           sudo -n awk '$2=="/srv/nextcloud"{print "Existing fstab mount:",$2,$3,$4}' /etc/fstab
           sudo -n grep -rlF '/srv/nextcloud' /etc/systemd/system /etc/containers /etc/rc.local 2>/dev/null | head -30 || true
           echo 'FUSE:'; test -c /dev/fuse
-          sudo -n rclone config show udrop-compressed | awk -F' = ' '$1=="type"{print "Remote type:",$2}'
+          sudo -n rclone config show udrop-compressed | awk -F' = ' '$1=="type"{print "Remote type:",$2}' || true
       - name: Test remote mount and disposable file from Oracle
         shell: bash
         run: |
