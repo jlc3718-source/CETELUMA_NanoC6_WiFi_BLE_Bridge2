@@ -1,0 +1,44 @@
+name: AI Home staged release verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-staged-release-verify.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Verify existing AI stage, release contract and storage
+        shell: bash
+        run: |
+          set -eu
+          df -h /
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php
+          sudo -n systemctl is-active nextcloud-udrop.service
+          sudo -n docker ps --format '{{.Names}} {{.Status}}' | grep -E 'jason-home|ollama|jh2-ai'
+          STAGE=/home/ubuntu/jh2-ai-home-stage.0Rxub21I
+          cd "$STAGE"
+          sha256sum -c STAGE-SHA256SUMS.txt
+          echo 'Stage file inventory:'
+          find . -maxdepth 3 -type f -printf '%P %s bytes\n' | head -40
+          echo 'Live source root:'
+          sudo -n find /opt/jason-home-2 -maxdepth 2 -type f \( -name server.mjs -o -name ai_home.mjs -o -name local_ai.mjs -o -name Dockerfile -o -name 'compose*.yml' -o -name 'docker-compose*.yml' \) -printf '%p\n'
+          echo 'AI stage API and interface summary:'
+          python3 - <<'PY'
+          import pathlib,re
+          for p in [pathlib.Path('ai_home.mjs'),pathlib.Path('server.mjs'),pathlib.Path('web/ai-home.js')]:
+              s=p.read_text()
+              print(p, 'AI routes:',sorted(set(re.findall(r'/api/ai-home[\w/.-]*',s))))
+              print('AI identifiers:',sorted(set(re.findall(r'\b(?:aiHome\w*|createAiHome\w*|createAIHome\w*)\b',s)))[:70])
+              if p.name=='ai_home.mjs':
+                  print('Functions:',re.findall(r'(?:async\s+)?function\s+(\w+)\s*\(',s))
+                  print('Model reference:',sorted(set(re.findall(r'qwen[\w.:+-]+',s))))
+                  print('Feature words:',{k:len(re.findall(k,s,re.I)) for k in ['night','schedule','library','import','search','voice','chat','enable','disable','hold','manual','curtain','lighting']})
+          PY
+          sudo -n docker inspect --format '{{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}} {{index .Config.Labels "com.docker.compose.project.config_files"}}' jason-home-2-web
+          echo 'Local model availability from gateway:'
+          sudo -n docker exec jason-home-2-web node -e 'fetch("http://127.0.0.1:11434/api/tags").then(r=>r.json()).then(x=>console.log(x.models.map(m=>m.name)))'
