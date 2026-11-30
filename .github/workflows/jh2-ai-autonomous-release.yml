@@ -139,3 +139,5 @@ jobs:
           success=1
           echo "AUTONOMOUS AI HOME RELEASE INSTALLED: $RELEASE"
           echo 'Device acceptance remains separate from server-side model and scheduler tests.'
+
+# Retry after patch syntax correction.
