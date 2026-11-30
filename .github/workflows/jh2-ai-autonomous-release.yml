@@ -1,0 +1,141 @@
+name: AI Home autonomous production release
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-autonomous-release.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stage, test and deploy native autonomous AI Home with rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          G=jason-home-2-web
+          C=jason-home
+          SOURCE="$GITHUB_WORKSPACE/tools/jh2-ai-home"
+          RELEASE="$(mktemp -d "$HOME/jh2-ai-autonomous-release.XXXXXXXX")"
+          B="$RELEASE/backup"
+          S="$RELEASE/staged"
+          mkdir -p "$B/web" "$B/core" "$S/web" "$S/core"
+          gateway=(server.mjs curtain_bridge.mjs night_resolver.mjs web/anderson_home.html web/v3_mockup.js web/ai-home.js)
+          new=(ai_home_autonomous.mjs ai_home_gateway_adapter.mjs ai_home_gateway_authority.mjs)
+          for f in "${gateway[@]}" local_ai.mjs; do sudo -n docker cp "$G:/app/$f" "$B/$f"; done
+          sudo -n docker cp "$C:/app/dist/server.js" "$B/core/server.js"
+          sudo -n chown -R "$(id -u):$(id -g)" "$B"
+          cp -a "$B/." "$S/"
+          cp "$SOURCE/autonomous.mjs" "$S/ai_home_autonomous.mjs"
+          cp "$SOURCE/gateway-adapter.mjs" "$S/ai_home_gateway_adapter.mjs"
+          cp "$SOURCE/gateway-authority.mjs" "$S/ai_home_gateway_authority.mjs"
+          cp "$SOURCE/autonomous.test.mjs" "$S/autonomous.test.mjs"
+          cp "$SOURCE/dashboard.js" "$S/web/ai-home.js"
+          python3 "$SOURCE/patch-live.py" "$S"
+          IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$G")"
+          CORE_IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$C")"
+          NODE="$(sudo -n docker exec "$G" sh -c 'command -v node')"
+          run_test(){ sudo -n docker run --rm --user 0:0 --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" "$@"; }
+          for f in "${gateway[@]}" "${new[@]}"; do
+            case "$f" in *.js|*.mjs) run_test --check "/stage/$f";; esac
+          done
+          sudo -n docker run --rm --user 0:0 --read-only --entrypoint node --mount "type=bind,source=$S/core/server.js,target=/app/dist/server.js,readonly" "$CORE_IMAGE" --check /app/dist/server.js
+          run_test --test /stage/autonomous.test.mjs
+          echo '=== Real model and actual Nano compiler qualification ==='
+          cat > "$S/live-model-test.mjs" <<'NODEJS'
+          import assert from 'node:assert/strict';
+          import {creativePlan,animateArt,closeLoop,calendarObservances} from './ai_home_autonomous.mjs';
+          import {createLocalAI} from './local_ai.mjs';
+          import {compileAssetAsync} from '/app/curtain_asset.mjs';
+          const model=createLocalAI({url:'http://127.0.0.1:11434'});
+          assert.equal((await model.status()).ok,true);
+          const day={year:2026,month:12,day:1};
+          const context={night:'2026-12-01',start:Date.UTC(2026,11,1,22),end:Date.UTC(2026,11,2,11),brightness:65,candidates:calendarObservances(day)};
+          const plan=await creativePlan(context,model);
+          assert.ok(plan.colors.length>=2);assert.ok(plan.subject);
+          console.log('Actual local model autonomously planned:',plan.event,plan.effect,plan.pattern,plan.colors.join(' '));
+          const art=await model.art({prompt:plan.subject+' centered 40x40 recognizable pixel artwork on black, '+plan.colors.join(' ')});
+          const animation=closeLoop([animateArt(art.scene,plan)]);
+          const encoded=await compileAssetAsync(animation);
+          assert.equal(encoded.format,'jh2-nano-seamless-delta-v1');assert.ok(encoded.frames<=24);assert.ok(encoded.bytes.length<=102400);
+          console.log('Actual Nano compiler accepted animation:',encoded.frames,'frames',encoded.bytes.length,'bytes');
+          NODEJS
+          run_test /stage/live-model-test.mjs
+          echo '=== Isolated curtain authority test with real bridge code ==='
+          cat > "$S/bridge-test.mjs" <<'NODEJS'
+          import assert from 'node:assert/strict';
+          import {DatabaseSync} from 'node:sqlite';
+          import {createCurtainBridge} from '/app/curtain_bridge.mjs';
+          import {animateArt,closeLoop} from '/stage/ai_home_autonomous.mjs';
+          const db=new DatabaseSync(':memory:');
+          db.exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);CREATE TABLE IF NOT EXISTS curtain_internet_shows(id TEXT PRIMARY KEY,name TEXT,items_json TEXT);');
+          const t=Date.UTC(2026,11,1,21),relay=createCurtainBridge({db,now:()=>t});
+          const original=relay.schedules();
+          const scene={background:'#000000',shapes:[{type:'ellipse',cx:20,cy:20,rx:7,ry:9,color:'#ff0000'}]};
+          const art=closeLoop([animateArt(scene,{motion:'glow',colors:['#ff0000','#00ff00']})]);
+          const file=await relay.stageAiAsset({...art,name:'Isolated AI test'},()=>true);
+          assert.match(file.sha256,/^[a-f0-9]{64}$/);
+          relay.setAiHomeAuthority({enabled:true,revision:1,holdUntil:0,plans:[{night:'2026-12-01',start:t+60000,end:t+3600000,assetSha:file.sha256}]});
+          assert.equal(relay.aiHomePlayback().enabled,true);
+          assert.throws(()=>relay.enqueue('effect',{id:1}),/AI Home controls/);
+          relay.setAiHomeAuthority({enabled:false,revision:2,holdUntil:0,plans:[]});
+          assert.equal(relay.aiHomePlayback().enabled,false);assert.deepEqual(relay.schedules(),original);
+          console.log('Real bridge: stage, enable, exclusive authority, disable, and untouched schedules passed.');
+          process.exit(0);
+          NODEJS
+          sudo -n docker run --rm --user 0:0 --network none --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" --mount "type=bind,source=$S/curtain_bridge.mjs,target=/app/curtain_bridge.mjs,readonly" "$IMAGE" /stage/bridge-test.mjs
+          echo '=== Verify production file hashes unchanged since staging ==='
+          for f in "${gateway[@]}"; do
+            sudo -n docker exec "$G" sha256sum "/app/$f" | awk '{print $1}' > "$RELEASE/current.sha"
+            test "$(cat "$RELEASE/current.sha")" = "$(sha256sum "$B/$f"|awk '{print $1}')"
+          done
+          test "$(sudo -n docker exec "$C" sha256sum /app/dist/server.js|awk '{print $1}')" = "$(sha256sum "$B/core/server.js"|awk '{print $1}')"
+          for f in "${new[@]}"; do if sudo -n docker exec "$G" test -e "/app/$f";then echo "Unexpected existing module $f";exit 1;fi;done
+          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
+          success=0
+          rollback(){
+            if [ "$success" = 1 ];then return;fi
+            set +e
+            echo 'Restoring previous production release.'
+            for f in "${gateway[@]}";do sudo -n docker cp "$B/$f" "$G:/app/$f";done
+            sudo -n docker exec --user 0 "$G" rm -f /app/ai_home_autonomous.mjs /app/ai_home_gateway_adapter.mjs /app/ai_home_gateway_authority.mjs
+            sudo -n docker cp "$B/core/server.js" "$C:/app/dist/server.js"
+            sudo -n docker restart "$C" >/dev/null
+            sudo -n docker restart "$G" >/dev/null
+          }
+          trap rollback EXIT
+          # Install both sides only after qualification. The authority defaults to OFF.
+          sudo -n docker cp "$S/core/server.js" "$C:/app/dist/server.js"
+          sudo -n docker exec --user 0 "$C" chmod 644 /app/dist/server.js
+          for f in "${gateway[@]}" "${new[@]}";do sudo -n docker cp "$S/$f" "$G:/app/$f";sudo -n docker exec --user 0 "$G" chmod 644 "/app/$f";done
+          sudo -n docker restart "$C" >/dev/null
+          sudo -n docker restart "$G" >/dev/null
+          for i in $(seq 1 45);do
+            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            if [ "$code" = "$before" ];then break;fi
+            sleep 2
+          done
+          test "$code" = "$before"
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}} restarts={{.RestartCount}}' "$C" "$G"
+          sleep 4
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' "$C")" = true
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
+          code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"op":"status"}' http://127.0.0.1:8081/api/ai-home)"
+          case "$code" in 401|403|302|303) echo 'AI endpoint retains authorization gate';; *) echo "Unexpected unauthenticated response $code";exit 1;;esac
+          for f in "${gateway[@]}" "${new[@]}";do test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$S/$f"|awk '{print $1}')";done
+          test "$(sudo -n docker exec "$C" sha256sum /app/dist/server.js|awk '{print $1}')" = "$(sha256sum "$S/core/server.js"|awk '{print $1}')"
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance");print("Nextcloud healthy")'
+          success=1
+          echo "AUTONOMOUS AI HOME RELEASE INSTALLED: $RELEASE"
+          echo 'Device acceptance remains separate from server-side model and scheduler tests.'
