@@ -143,3 +143,5 @@ jobs:
 # Retry after patch syntax correction.
 
 # Retry exact tick anchor.
+
+# Retry current master-control anchor.
