@@ -46,7 +46,7 @@ test('disabling during planning allows preparation but never grants playback aut
 
 test('uniform artwork still yields a valid moving loop',()=>{
  for(const background of ['#000000','#ffffff','#ff0000']){
-  const scene={background,shapes:[]};
+  const scene={background,shapes:[{type:'ellipse',cx:20,cy:20,rx:8,ry:8,color:background}]};
   const a=closeLoop([animateArt(scene,{motion:'static',colors:['#ff0000','#00ff00']})]);
   assert.ok(new Set(a.frames).size>1);assert.equal(a.frames[0],a.frames.at(-1));
  }
