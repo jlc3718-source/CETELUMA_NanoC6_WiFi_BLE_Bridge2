@@ -27,11 +27,16 @@ jobs:
           MNT="$SRC/$REL"
           UNIT=/etc/systemd/system/nextcloud-udrop.service
           USERUNIT=/home/ubuntu/.config/systemd/user/nextcloud-pod.service
-          test ! -e "$DST"; test ! -e "$UNIT"
-          test ! -e /etc/fstab.pre-nextcloud-cutover
+          test ! -e "$UNIT"
+          if sudo -n test -d "$DST"; then
+            test "$(findmnt -n -o SOURCE -T "$DST")" = /dev/sda1
+            test "$(sudo -n findmnt -R -n -o TARGET / | grep -c "^$DST/" || true)" = 0
+            sudo -n rm -rf --one-file-system -- "$DST"
+          fi
+          test ! -e /etc/fstab.pre-nextcloud-cutover-v2
           sudo -n mkdir -m 0755 "$DST"
-          sudo -n cp -a /etc/fstab /etc/fstab.pre-nextcloud-cutover
-          sudo -n cp -a "$USERUNIT" "$USERUNIT.pre-cutover"
+          sudo -n cp -a /etc/fstab /etc/fstab.pre-nextcloud-cutover-v2
+          sudo -n cp -a "$USERUNIT" "$USERUNIT.pre-cutover-v2"
           stopped=0; detached=0; bound=0; success=0
           rollback() {
             if [ "$success" = 1 ]; then return; fi
@@ -41,20 +46,23 @@ jobs:
               us stop nextcloud-cron.timer
               us stop nextcloud-pod.service
               sudo -n systemctl stop nextcloud-udrop.service
-              if mountpoint -q "$MNT"; then sudo -n fusermount3 -u "$MNT"; fi
-              if mountpoint -q "$SRC/podman/overlay"; then sudo -n umount "$SRC/podman/overlay"; fi
+              if sudo -n mountpoint -q "$MNT"; then sudo -n fusermount3 -u "$MNT"; fi
+              if sudo -n mountpoint -q "$SRC/podman/overlay"; then sudo -n umount "$SRC/podman/overlay"; fi
               if [ "$bound" = 1 ]; then sudo -n umount "$SRC"; fi
-              if ! mountpoint -q "$SRC"; then sudo -n mount /dev/sdb "$SRC"; fi
+              if ! sudo -n mountpoint -q "$SRC"; then sudo -n mount /dev/sdb "$SRC"; fi
             fi
-            sudo -n cp -a /etc/fstab.pre-nextcloud-cutover /etc/fstab
-            sudo -n cp -a "$USERUNIT.pre-cutover" "$USERUNIT"
+            sudo -n cp -a /etc/fstab.pre-nextcloud-cutover-v2 /etc/fstab
+            sudo -n cp -a "$USERUNIT.pre-cutover-v2" "$USERUNIT"
             sudo -n systemctl disable nextcloud-udrop.service >/dev/null 2>&1 || true
             if sudo -n test -f "$UNIT"; then sudo -n rm "$UNIT"; fi
             sudo -n systemctl daemon-reload
             us daemon-reload
             if [ "$stopped" = 1 ]; then
               us start nextcloud-pod.service
-              nc exec --user www-data nextcloud-app php occ maintenance:mode --off
+              for i in $(seq 1 30); do
+                if nc exec --user www-data nextcloud-app php occ maintenance:mode --off 2>/dev/null; then break; fi
+                sleep 2
+              done
               us start nextcloud-cron.timer
             fi
           }
@@ -65,7 +73,7 @@ jobs:
           us stop nextcloud-pod.service
           nc pod ps --format '{{.Name}} {{.Status}}'
           if nc ps --format '{{.Names}}' | grep -q .; then echo 'Containers still running; aborting'; exit 1; fi
-          if mountpoint -q "$SRC/podman/overlay"; then sudo -n umount "$SRC/podman/overlay"; fi
+          if sudo -n mountpoint -q "$SRC/podman/overlay"; then sudo -n umount "$SRC/podman/overlay"; fi
           test "$(findmnt -R -n -o TARGET "$SRC" | wc -l)" -eq 1
           echo 'Copying application, database and configuration locally; excluding personal files'
           sudo -n bash -c 'set -o pipefail; tar --acls --xattrs --xattrs-include="*" --numeric-owner --sparse --exclude="./$3/*" -C "$1" -cpf - . | tar --acls --xattrs --xattrs-include="*" --numeric-owner --same-owner --same-permissions -C "$2" -xpf -' sh "$SRC" "$DST" "$REL"
@@ -119,10 +127,19 @@ jobs:
           PY
           sudo -n systemctl daemon-reload
           sudo -n systemctl enable --now nextcloud-udrop.service
-          mountpoint -q "$MNT"
-          findmnt -T "$MNT" -o SOURCE,TARGET,FSTYPE
+          sudo -n systemctl is-active nextcloud-udrop.service
+          for i in $(seq 1 30); do
+            if sudo -n mountpoint -q "$MNT"; then break; fi
+            sleep 1
+          done
+          sudo -n mountpoint -q "$MNT"
+          sudo -n findmnt -T "$MNT" -o SOURCE,TARGET,FSTYPE
           us daemon-reload
           us start nextcloud-pod.service
+          for i in $(seq 1 30); do
+            if nc exec --user www-data nextcloud-app php occ status --output=json 2>/dev/null; then break; fi
+            sleep 2
+          done
           nc exec --user www-data nextcloud-app php occ status --output=json
           nc exec --user www-data nextcloud-app php -r '$p="/var/www/html/data/jason/files";if(!is_dir($p."/OneDrive"))exit(2);echo "Remote directory visible inside Nextcloud container\n";'
           PROBE="nextcloud-cutover-probe-$(cat /proc/sys/kernel/random/uuid).txt"
