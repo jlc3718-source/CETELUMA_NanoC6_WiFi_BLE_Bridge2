@@ -10,15 +10,47 @@ const copy=x=>structuredClone(x);
 const fail=(s,status=409)=>Object.assign(new Error(s),{status});
 const dateKey=d=>[d.year,String(d.month).padStart(2,'0'),String(d.day).padStart(2,'0')].join('-');
 export function initial(){return {enabled:false,revision:0,holdUntil:0,plans:[],calendar:[],regenerate:{},status:'Preparing shows',lastError:null,updatedAt:0};}
+
+export function holidayPalette(event){
+ const e=String((event?.id||event?.eventId||'')+' '+(event?.name||event?.event||'')).toLowerCase();
+ const red=['#ff0000','#b5121b','#dc143c'],green=['#00b83b','#00802b','#176b32'],white=['#ffffff','#fff4db'],gold=['#ffd700','#ffbf40'],pink=['#ff69b4','#ed2490','#ffc0cb'],blue=['#0033cc','#0055ff','#4da6ff'],purple=['#800080','#9933cc'],orange=['#ff6600','#ff9900','#d35400'];
+ if(/christmas/.test(e))return {allowed:[...red,...green,...white,...gold],required:[red,green]};
+ if(/breast.cancer/.test(e))return {allowed:[...pink,...white],required:[pink]};
+ if(/halloween/.test(e))return {allowed:[...orange,...purple,...green,'#000000'],required:[orange]};
+ if(/thanksgiving/.test(e))return {allowed:[...orange,...gold,'#a0522d','#8b4513','#b22222'],required:[orange]};
+ if(/valentine/.test(e))return {allowed:[...red,...pink,...white],required:[red,pink].slice(0,1)};
+ if(/patrick/.test(e))return {allowed:[...green,...white,...gold],required:[green]};
+ if(/independence|veterans|remembrance|memorial.day|flag.day/.test(e))return {allowed:[...red,...white,...blue],required:[red,white,blue]};
+ if(/new.year/.test(e))return {allowed:[...gold,...white,...blue,'#c0c0c0'],required:[gold]};
+ if(/easter/.test(e))return {allowed:['#ffc0cb','#add8e6','#e6b3ff','#fff4a3','#a8e6a3','#ffffff'],required:[]};
+ return null;
+}
+export function pertinentPalette(event,colors){
+ const rule=holidayPalette(event);if(!rule)return true;
+ if(!Array.isArray(colors)||colors.length<2)return false;
+ const cs=colors.map(c=>String(c).toLowerCase());
+ return cs.every(c=>rule.allowed.includes(c))&&rule.required.every(group=>group.some(c=>cs.includes(c)));
+}
+function coordinatedPalette(event,colors){
+ const rule=holidayPalette(event);if(!rule)return colors;
+ // Normalize to the holiday's approved colors, preserving the model's nearest choices.
+ const dist=(a,b)=>[1,3,5].reduce((v,i)=>v+(parseInt(a.slice(i,i+2),16)-parseInt(b.slice(i,i+2),16))**2,0);
+ let out=[...new Set(colors.map(c=>rule.allowed.reduce((a,b)=>dist(c,a)<=dist(c,b)?a:b)))];
+ for(const group of rule.required)if(!group.some(c=>out.includes(c)))out.push(group[0]);
+ if(out.length<2)out.push(rule.allowed.find(c=>!out.includes(c)));
+ while(out.length>6){const i=out.findIndex(c=>!rule.required.some(g=>g.includes(c)&&out.filter(x=>g.includes(x)).length===1));if(i<0)break;out.splice(i,1)}
+ return out;
+}
+
 export function validatedPlan(p,context){
   if(!p||typeof p!=='object'||!context.candidates.some(c=>c.id===p.eventId))throw fail('AI selected an unavailable calendar event',422);
   if(!Array.isArray(p.colors)||p.colors.length<2||p.colors.length>6||!p.colors.every(x=>typeof x==='string'&&HEX.test(x)))throw fail('Invalid AI lighting palette',422);
   if(!EFFECTS.includes(p.effect)||!PATTERNS.includes(p.pattern)||!Number.isInteger(p.speed)||p.speed<1||p.speed>5)throw fail('Invalid AI lighting effect',422);
-  const event=context.candidates.find(c=>c.id===p.eventId),palette=p.colors.map(x=>x.toLowerCase());
+  const event=context.candidates.find(c=>c.id===p.eventId),palette=coordinatedPalette(event,p.colors.map(x=>x.toLowerCase()));
   const colors=p.pattern==='Mirror'?[...palette,...palette.slice(0,-1).reverse()].slice(0,8):p.pattern==='Bands'?palette.flatMap(x=>[x,x]).slice(0,8):p.pattern==='Alternating'?[...palette,...palette].slice(0,8):palette;
   const subject=clean(p.subject,100),motion=clean(p.motion,100),reason=clean(p.explanation,250);
   if(!subject||!motion||!reason)throw fail('Incomplete AI creative plan',422);
-  return {night:context.night,start:context.start,end:context.end,eventId:event.id,event:event.name,theme:clean(p.theme,80)||event.name,colors:palette,pattern:p.pattern,effect:p.effect,speed:p.speed,subject,motion,explanation:reason,
+  return {night:context.night,start:context.start,end:context.end,eventId:event.id,event:event.name,theme:clean(p.theme,80)||event.name,colors:palette,pattern:p.pattern,effect:p.effect,speed:p.speed,subject,motion,explanation:holidayPalette(event)?'Holiday-coordinated palette: '+palette.join(', ')+'. '+motion+'.':reason,
     scene:{power:true,brightness:clamp(Math.round(Number(context.brightness)||70),1,100),effect:p.effect,speed:p.speed,colors:colors.map(x=>parseInt(x.slice(1),16))}};
 }
 export function calendarObservances(day){
@@ -43,9 +75,9 @@ export function calendarObservances(day){
 }
 export async function creativePlan(context,model=createLocalAI({url:'http://127.0.0.1:11434'})){
   const highest=Math.max(...context.candidates.map(x=>Number(x.priority)||0));
-  const candidates=context.candidates.filter(x=>(Number(x.priority)||0)===highest).slice(0,14).map(x=>({id:x.id,name:x.name,subject:x.subject,priority:x.priority}));
+  const candidates=context.candidates.filter(x=>(Number(x.priority)||0)===highest).slice(0,14).map(x=>({id:x.id,name:x.name,subject:x.subject,priority:x.priority,palette:holidayPalette(x)}));
   const schema={type:'object',properties:{eventId:{type:'string',enum:candidates.map(x=>x.id)},theme:{type:'string'},colors:{type:'array',items:{type:'string'},minItems:2,maxItems:6},effect:{type:'string',enum:EFFECTS},pattern:{type:'string',enum:PATTERNS},speed:{type:'integer',minimum:1,maximum:5},subject:{type:'string'},motion:{type:'string'},explanation:{type:'string'}},required:['eventId','theme','colors','effect','pattern','speed','subject','motion','explanation'],additionalProperties:false};
-  const prompt='You are the autonomous Jason Home 2 nightly show director. Select a real calendar event from the supplied IDs. Prefer exact-date events over month observances and seasons; choose the most appropriate event. Plan a tasteful coordinated Eufy lighting palette (2-6 hexadecimal colors), actual supported effect and color arrangement, and recognizable curtain subject and motion for a 40x40 LED matrix. No weather, no instructions to the owner, no questions, no URLs. Keep the show visually clear, smooth, and appropriate. Return the specified JSON.';
+  const prompt='You are the autonomous Jason Home 2 nightly show director. Select a real calendar event from the supplied IDs. Prefer exact-date events over month observances and seasons; choose the most appropriate event. Follow the supplied holiday palette and mandatory color groups. Plan a tasteful coordinated Eufy lighting palette (2-6 hexadecimal colors), actual supported effect and color arrangement, and recognizable curtain subject and motion for a 40x40 LED matrix. No weather, no instructions to the owner, no questions, no URLs. Keep the show visually clear, smooth, and appropriate. Return the specified JSON.';
   const contextText=JSON.stringify({date:context.night,candidates,previous:context.previous||null,rejected:context.rejected||null,instruction:context.rejected?'Make a distinctly different coordinated show; avoid the rejected subject, artwork and palette.':'Vary the show from adjacent nights.'}).slice(0,2400);
   const r=await model.completion({messages:[{role:'system',content:prompt},{role:'user',content:contextText}],response_format:{type:'json_schema',json_schema:{schema}},max_completion_tokens:380});
   return validatedPlan(JSON.parse(r.choices[0].message.content),{...context,candidates});
@@ -158,7 +190,7 @@ export function createAutonomous({read,write,context,prepare,publish,model=creat
       const pending=state().regenerate||{};
       // Keep the earliest occurrence, automatically repair later duplicate animations.
       const seen=new Set(),duplicates=new Set();
-      for(const c of window){const p=state().plans.find(p=>same(p,c));if(!p)continue;if(seen.has(p.assetSha))duplicates.add(c.night);seen.add(p.assetSha);}
+      for(const c of window){const p=state().plans.find(p=>same(p,c));if(!p)continue;if(seen.has(p.assetSha)||!pertinentPalette(p,p.colors))duplicates.add(c.night);seen.add(p.assetSha);}
       const ctx=window.find(c=>pending[c.night]&&(retry.get(c.night)||0)<=clock())||window.find(c=>duplicates.has(c.night)&&(retry.get(c.night)||0)<=clock())||window.find(c=>!state().plans.some(p=>same(p,c))&&(retry.get(c.night)||0)<=clock());
       if(!ctx){const ready=window.every(c=>state().plans.some(p=>same(p,c))&&!pending[c.night]&&!duplicates.has(c.night));if(ready)update({status:'Seven-day shows ready',lastError:null});return}
       const generation=pending[ctx.night]||0,old=state().plans.find(p=>p.night===ctx.night),replacing=!!generation||duplicates.has(ctx.night);
