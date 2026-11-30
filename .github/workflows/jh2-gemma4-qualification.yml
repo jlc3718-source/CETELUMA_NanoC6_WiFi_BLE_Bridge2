@@ -47,7 +47,22 @@ jobs:
           if ! sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null 2>&1;then timeout 1200 sudo -n docker exec jh2-ai-llm ollama pull gemma4:12b;fi
           sudo -n docker exec jh2-ai-llm ollama show gemma4:12b
           WATCH="$(mktemp)"
-          trap 'kill "$monitor" 2>/dev/null || true; rm -f "$WATCH"; sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true' EXIT
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          cleanup(){
+            rc=$?
+            kill "${monitor:-0}" 2>/dev/null || true
+            echo "Minimum available RAM MiB: $(sort -n "$WATCH" | head -1 || true)"
+            if [ "$rc" -ne 0 ];then
+              echo 'Gemma inference diagnostics:'
+              sudo -n docker logs --since "$started" jh2-ai-llm 2>&1 | grep -Ei 'error|failed|memory|oom|allocat|runner|panic|unsupported|signal|killed|500|context|buffer' | tail -70 | cut -c1-400 || true
+              sudo -n docker inspect --format 'Ollama OOMKilled={{.State.OOMKilled}} limit={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}' jh2-ai-llm || true
+              free -m
+            fi
+            rm -f "$WATCH" "$WATCH.failed"
+            sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true
+            return "$rc"
+          }
+          trap cleanup EXIT
           (
             while true; do
               m="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
@@ -100,6 +115,10 @@ jobs:
             }
             examples.push({expected,image:singleFrameImage([f]),source:'synthetic fixture'});
           }
+          // Capture the native Ollama error body without exposing the artwork.
+          const smoke=await gemmaRequest('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'gemma4:12b',prompt:'Reply with the word ready.',stream:false,keep_alive:0,options:{num_ctx:1024,num_predict:12}})});
+          if(!smoke.ok){const j=await smoke.json().catch(()=>({}));throw Error('Gemma text smoke test HTTP '+smoke.status+': '+String(j.error||'unknown').slice(0,500));}
+          console.log('Gemma text smoke test passed');
           let recognized=0;
           for(const e of examples){
             const start=Date.now(),v=await seeAnimation(e.image,{},'gemma4:12b');
