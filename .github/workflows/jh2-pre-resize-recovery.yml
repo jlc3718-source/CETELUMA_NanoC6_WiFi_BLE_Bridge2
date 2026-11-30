@@ -1,0 +1,75 @@
+name: Jason Home 2 pre-resize recovery backup
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/jh2-pre-resize-recovery.yml'
+permissions:
+  contents: read
+concurrency:
+  group: jh2-pre-resize-recovery
+  cancel-in-progress: false
+jobs:
+  backup:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Capture current live project and encrypted runtime without stopping services
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$GITHUB_WORKSPACE/.github/keys/jason-home-2-oracle-runtime-backup-public.pem"
+          openssl pkey -pubin -in "$KEY" -noout >/dev/null
+          test "$(df -Pm /home/ubuntu | awk 'NR==2 {print $4}')" -ge 4096
+          export OUT="/home/ubuntu/jh2-pre-resize-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          test ! -e "$OUT"
+          mkdir -m 700 "$OUT"
+          export SNAP_SCRIPT="$(mktemp)"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          s=Path('.github/scripts/jason-home-2-oracle-private-snapshot.sh').read_text()
+          old='mkdir -p "$HOME/jh2-private-snapshot"\nOUT="/home/ubuntu/jh2-private-snapshot"'
+          assert s.count(old)==1
+          s=s.replace(old,'OUT="${OUT:?}"')
+          marker='sudo chown -R "$(id -u):$(id -g)" "$WORK/stage"'
+          assert s.count(marker)==1
+          add=r'''mkdir -p "$WORK/stage/source"
+          sudo tar -C /home/ubuntu/repo -czf "$WORK/stage/source/controller-source.tar.gz" --exclude=JasonHomeServer/data --exclude=JasonHomeServer/node_modules --exclude=JasonHomeServer/.env --exclude=JasonHomeServer/backups JasonHomeServer
+          sudo tar -C /opt -czf "$WORK/stage/source/gateway-install.tar.gz" --exclude=jason-home-2/data --exclude=jason-home-2/private.env jason-home-2
+          sudo docker inspect jason-home > "$WORK/stage/info/controller-container.json"
+          sudo docker exec jason-home-2-web sh -c 'pwd' > "$WORK/stage/info/gateway-working-directory.txt"
+          APPDIR="$(cat "$WORK/stage/info/gateway-working-directory.txt")"
+          case "$APPDIR" in /app|/app/*|/srv/app|/usr/src/app) ;; *) echo 'Unexpected gateway application location; backup must be reviewed.'; exit 1;; esac
+          sudo docker exec jason-home-2-web tar --exclude=node_modules -czf - -C "$APPDIR" . > "$WORK/stage/source/live-gateway-app.tar.gz"
+          tar -tzf "$WORK/stage/source/live-gateway-app.tar.gz" >/dev/null
+          tar -tzf "$WORK/stage/source/controller-source.tar.gz" >/dev/null
+          tar -tzf "$WORK/stage/source/gateway-install.tar.gz" >/dev/null
+          '''
+          s=s.replace(marker,add+'\n'+marker)
+          s=s.replace("--exclude='*.sqlite3' --exclude='*.sqlite-wal'", "--exclude='*.sqlite3' --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' --exclude='*.sqlite3-wal' --exclude='*.sqlite3-shm' --exclude='*.sqlite-wal'")
+          Path(os.environ['SNAP_SCRIPT']).write_text(s)
+          PY
+          bash -n "$SNAP_SCRIPT"
+          bash "$SNAP_SCRIPT" "$KEY"
+          rm -f "$SNAP_SCRIPT"
+          (cd "$OUT" && sha256sum -c SHA256SUMS.txt >/dev/null)
+          echo "Verified encrypted pre-resize backup: $OUT"
+          echo "BACKUP_DIR=$OUT" >> "$GITHUB_ENV"
+      - name: Upload encrypted archive for private Google Drive handoff
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jason-Home-2-Pre-Resize-Recovery
+          path: |
+            ${{ env.BACKUP_DIR }}/oracle-recovery.tar.gz.aes
+            ${{ env.BACKUP_DIR }}/password.rsa-oaep-sha256.enc
+            ${{ env.BACKUP_DIR }}/SHA256SUMS.txt
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
