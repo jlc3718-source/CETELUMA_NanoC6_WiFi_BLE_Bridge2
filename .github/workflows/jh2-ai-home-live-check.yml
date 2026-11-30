@@ -1,0 +1,55 @@
+name: AI Home live verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-home-live-check.yml']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Read-only production health and show audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}} restarts={{.RestartCount}}' jason-home jason-home-2-web
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance");print("Nextcloud healthy")'
+          sudo -n docker exec -i jason-home-2-web node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import {DatabaseSync} from 'node:sqlite';
+          import {createLocalAI} from '/app/local_ai.mjs';
+          const html=fs.readFileSync('/app/web/anderson_home.html','utf8'),js=fs.readFileSync('/app/web/ai-home.js','utf8');
+          console.log('Native AI tab:',html.includes('data-tab="ai-home"'),'seven-night heading:',html.includes('Next seven nights'),'animated preview:',js.includes('animationPreview'),'regenerate:',js.includes("action('regenerate'"));
+          console.log('Model ready:',(await createLocalAI({url:'http://127.0.0.1:11434'}).status()).ok===true);
+          const paths=new Set();
+          for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
+            try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd')){
+              try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}
+            }}catch{}
+          }
+          let found=false;
+          for(const p of paths){
+            let db;try{
+              db=new DatabaseSync(p,{readOnly:true});
+              const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name);
+              if(!tables.includes('curtain_assets')||!tables.includes('meta'))continue;
+              found=true;
+              const meta=k=>{try{return JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
+              const a=meta('aiHomeAuthorityV2');
+              console.log('AI state:',JSON.stringify({enabled:a?.enabled,revision:a?.revision,publishedRevision:a?.publishedRevision,calendarDays:a?.calendar?.length,preparedNights:a?.plans?.length,planningStatus:a?.status,lastError:a?.lastError?.slice(0,120)}));
+              for(const plan of a?.plans||[]){
+                const row=db.prepare('SELECT count(*) AS n FROM curtain_assets WHERE sha256=?').get(plan.assetSha);
+                console.log('Plan:',JSON.stringify({night:plan.night,theme:plan.theme,frames:plan.animationPreview?.length,colors:plan.colors,assetPresent:row.n===1}));
+              }
+              console.log('Relevant status keys:',db.prepare('SELECT key FROM meta').all().map(x=>x.key).filter(k=>/nano|heartbeat|lastseen|status|device|relay/i.test(k)).join(', '));
+              const bridge=fs.readFileSync('/app/curtain_bridge.mjs','utf8');
+              const i=bridge.indexOf('function status(');
+              if(i>=0)console.log('Bridge status references:',[...bridge.slice(i,i+5000).matchAll(/get\(['"]([^'"]+)['"]/g)].map(m=>m[1]).slice(0,35).join(', '));
+            }finally{db?.close()}
+          }
+          if(!found)console.log('Gateway database could not be identified from open files');
+          NODE
