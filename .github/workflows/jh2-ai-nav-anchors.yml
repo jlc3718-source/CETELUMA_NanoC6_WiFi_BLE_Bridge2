@@ -1,0 +1,27 @@
+name: AI Home navigation and runtime anchors
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-nav-anchors.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 3
+    steps:
+      - name: Verify UI grid and bridge metadata anchors only
+        run: |
+          sudo -n docker exec -i jason-home-2-web node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          const safe=l=>/pin|password|credential|authorization|secret|api.?key|cookie|token|process\.env|accountId/i.test(l)?'[redacted]':l;
+          for(const f of ['server.mjs','web/anderson_home.html','web/v3_mockup.js','web/curtain.js','curtain_bridge.mjs']){
+            const s=fs.readFileSync('/app/'+f,'utf8');
+            for(const needle of ['Create Eufy Light Effects','Create Eufy','function composeHome','v3QuickGrid','const curtainRelay=createCurtainBridge','function releaseMasterOffCurtain','const get=','const put=','function white2PolicyTick','function whiteWindowGateTick','function orphanWhiteTick','function whiteOverrideAudit','function stopShowSequence','function tickShowSequence','function expireStaging','function localDay']){
+              const i=s.indexOf(needle);if(i<0)continue;
+              const part=s.slice(Math.max(0,i-100),i+600).split('\n').map(safe).join('\n');console.log(f,needle,part)
+            }
+          }
+          NODE
+          sudo -n docker inspect --format '{{.Name}} {{.Config.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}} {{index .Config.Labels "com.docker.compose.project.config_files"}}' jason-home jason-home-2-web
