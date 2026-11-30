@@ -63,6 +63,7 @@ function draw(s){
   card.append(top);
   if(p){const colors=element('div','aihColors');colors.setAttribute('aria-label','Actual lighting color layout');for(const c of p.layout||p.colors||[]){if(!/^#[0-9a-f]{6}$/i.test(c))continue;const sw=element('i');sw.style.background=c;sw.title=c;colors.append(sw)}
    card.append(colors,element('div','aihMeta','Lighting · '+p.effect+' / '+p.pattern+' / speed '+p.speed),element('div','aihMeta','Curtain · '+p.artwork),element('div','aihMeta',p.artSource),element('p','sub',p.explanation));
+   if(p.visionLabels?.length)card.append(element('div','aihMeta',p.visionLabels.map(v=>v.label+' · '+(v.confirmed?'Confirmed':v.confidence+' confidence')).join(' / ')));
    const regen=element('button','btn aihRegen',pending?'✓ Regeneration requested':'↻ Regenerate this night');regen.type='button';regen.disabled=busy||pending;regen.addEventListener('click',()=>action('regenerate',{night:p.night}));card.append(regen);
   }
   card.append(element('div','aihMeta',fmt(date.start)+' – '+fmt(date.end)+' · existing schedule'));box.append(card);
