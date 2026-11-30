@@ -124,18 +124,26 @@ jobs:
           cat > "$S/vision-test.mjs" <<'NODEJS'
           import assert from 'node:assert/strict';
           import {DatabaseSync} from 'node:sqlite';
-          import {frameMetrics,contactSheet,interpretCaption,createVisionReview} from '/runtime/ai_home_vision_review.mjs';
+          import {frameMetrics,contactSheet,singleFrameImage,interpretCaption,classifyAnimation,createVisionReview} from '/runtime/ai_home_vision_review.mjs';
           const a=Buffer.alloc(6400),b=Buffer.alloc(6400);
           for(let i=0;i<a.length;i+=4){a[i]=255;a[i+3]=255;b[i+1]=255;b[i+3]=255}
           assert.equal(frameMetrics([a,b]).motion,'High motion');
           assert.deepEqual(frameMetrics([a,b]).colors,['red','green']);
           assert.equal(contactSheet([a,b]).readUInt32BE(16),328);
           assert.equal(interpretCaption('A Christmas tree with ornaments').holiday,'Christmas');
+          assert.equal(singleFrameImage([a,b]).readUInt32BE(16),240);
+          assert.equal(interpretCaption('[0.17, 0.39, 0.83, 0.81]').visualValid,false);
+          const pot=classifyAnimation({name:"St. Patrick's Day · pot of gold animated · 2018 pot gold animated"},interpretCaption('[0.17, 0.39, 0.83, 0.81]'));
+          assert.equal(pot.label,'Pot of gold');assert.equal(pot.holiday,'St. Patrick');assert.equal(pot.needsReview,false);
+          const clover=classifyAnimation({name:"St. Patrick's Day · animated clover"},interpretCaption('The image shows four identical green shamrocks arranged in a square.'));
+          assert.equal(clover.label,'Shamrock');assert.equal(clover.holiday,'St. Patrick');assert.equal(clover.needsReview,false);
+          assert.equal(classifyAnimation({name:"St. Patrick's Day · animated clover"},interpretCaption('Christmas tree')).needsReview,true);
+          assert.equal(classifyAnimation({name:'SmartDawn E-12'},interpretCaption('[0.17, 0.39, 0.83, 0.81]')).needsReview,true);
           const db=new DatabaseSync(':memory:');
           db.exec("CREATE TABLE curtain_factory_gifs(effect_id INTEGER,frame_count INTEGER,sha256 TEXT,gif BLOB);CREATE TABLE curtain_internet_art(id TEXT,sha256 TEXT,source TEXT,name TEXT,kind TEXT,frame_count INTEGER,parent_sequence TEXT);CREATE TABLE curtain_funimada_optimization(id TEXT);CREATE TABLE curtain_internet_hidden_gallery(id TEXT);CREATE TABLE curtain_internet_to_import(id TEXT,state TEXT)");
           const v=createVisionReview({db});const sha='a'.repeat(64),testSha='b'.repeat(64);
           db.prepare('INSERT INTO curtain_factory_gifs VALUES(?,?,?,?)').run(50,3,sha,Buffer.alloc(1));db.prepare('INSERT INTO curtain_factory_gifs VALUES(?,?,?,?)').run(51,3,testSha,Buffer.alloc(1));
-          const analysis={label:'AI tree',holiday:'Christmas',confidence:'medium'};
+          const analysis={label:'AI tree',holiday:'Christmas',confidence:'medium',analysisVersion:2};
           db.prepare('INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,updated) VALUES(?,?,?,?,?)').run(sha,'factory-50','SmartDawn',JSON.stringify(analysis),1);
           assert.equal(v.status().total,1);assert.equal(v.status().pending,1);
           v.review({sha,action:'correct',label:'Confirmed tree',holiday:'Christmas'});

@@ -15,14 +15,14 @@ let reviewKey='',reviewTimers=[],reviewBusy=false;
 function drawReview(v){
  const panel=by('aihReview');if(!panel||!v)return;
  const info=by('aihReviewStatus');
- text(info,v.analyzed+' / '+v.total+' analyzed · '+v.confirmed+' confirmed · '+v.pending+' awaiting review'+(v.busy?' · Analyzing animation…':'')+(v.lastError?' · '+v.lastError:''));
+ text(info,v.analyzed+' / '+v.total+' analyzed · '+(v.automatic||0)+' auto-classified · '+v.confirmed+' confirmed · '+v.pending+' need review'+(v.busy?' · Analyzing animation…':'')+(v.lastError?' · '+v.lastError:''));
  const key=JSON.stringify(v.items);if(key===reviewKey)return;reviewKey=key;
  reviewTimers.forEach(clearTimeout);reviewTimers=[];
  const list=by('aihReviewItems');list.replaceChildren();
  if(!v.items?.length){list.append(element('p','sub','No labels waiting for review. New animations are analyzed automatically.'));return}
  for(const a of v.items){
   const card=element('article','aihCard'),row=element('div','aihCardTop'),details=element('div');
-  details.append(element('div','aihDate',a.source+' · '+a.originalName),element('h3','',a.label),element('p','sub','Holiday: '+a.holiday+' · Confidence: '+a.confidence),element('p','sub',(a.colors||[]).join(', ')+' · '+(a.motion||'')));
+  details.append(element('div','aihDate',a.source+' · '+a.originalName),element('h3','',a.label),element('p','sub','Holiday: '+a.holiday+' · Confidence: '+a.confidence+(a.classification?' · '+a.classification:'')),element('p','sub',(a.colors||[]).join(', ')+' · '+(a.motion||'')));
   row.append(details);
   const frames=(a.preview||[]).filter(x=>/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(x));
   if(frames.length){const img=element('img','aihPreview');img.src=frames[0];img.alt='Actual animation under review';row.append(img);let i=0;const advance=()=>{if(!img.isConnected)return;i=(i+1)%frames.length;img.src=frames[i];reviewTimers.push(setTimeout(advance,Math.max(100,Number(a.delays?.[i])||180)));if(reviewTimers.length>80)reviewTimers=reviewTimers.slice(-40)};reviewTimers.push(setTimeout(advance,180))}
@@ -86,7 +86,7 @@ async function action(op,input){
 }
 function init(){
  if(!by('aihToggle'))return;
- if(!by('aihReview')){const section=element('section','aihCard');section.id='aihReview';const status=element('p','sub','Checking local vision…');status.id='aihReviewStatus';const items=element('div','aihPlans');items.id='aihReviewItems';section.append(element('h3','','AI Animation Review'),element('p','sub','Optional: confirm or correct labels. Your corrections override AI suggestions.'),status,items);by('aiHomeDashboard').append(section);}
+ if(!by('aihReview')){const section=element('section','aihCard');section.id='aihReview';const status=element('p','sub','Checking local vision…');status.id='aihReviewStatus';const items=element('div','aihPlans');items.id='aihReviewItems';section.append(element('h3','','AI Animation Review'),element('p','sub','Only uncertain or conflicting classifications need review. Clear filename/catalog matches are classified automatically; visual recognition runs independently.'),status,items);by('aiHomeDashboard').append(section);}
  by('aihToggle').addEventListener('click',()=>action('enable',{enabled:!state?.enabled}));
  by('aihStop').addEventListener('click',()=>action('stop',{}));
  const p=page();new MutationObserver(()=>{if(p.classList.contains('active'))void refresh()}).observe(p,{attributes:true,attributeFilter:['class']});
