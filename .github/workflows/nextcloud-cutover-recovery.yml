@@ -1,0 +1,51 @@
+name: Nextcloud rollback health and mount diagnosis
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/nextcloud-cutover-recovery.yml']
+permissions:
+  contents: read
+jobs:
+  recovery:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Verify rollback and restore normal operation if necessary
+        shell: bash
+        run: |
+          set -eu
+          nc() { sudo -n -u ubuntu env HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus /srv/nextcloud/setup/podman "$@"; }
+          us() { sudo -n -u ubuntu env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus systemctl --user "$@"; }
+          findmnt -T /srv/nextcloud -o SOURCE,TARGET,FSTYPE
+          test "$(findmnt -n -o SOURCE -T /srv/nextcloud)" = /dev/sdb
+          us daemon-reload
+          us start nextcloud-pod.service
+          nc ps --format '{{.Names}} {{.Status}}'
+          for i in $(seq 1 30); do
+            if nc exec --user www-data nextcloud-app php occ status --output=json 2>/dev/null; then break; fi
+            sleep 2
+          done
+          nc exec --user www-data nextcloud-app php occ maintenance:mode --off
+          us start nextcloud-cron.timer
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php
+          echo '=== Failure categories from mount log ==='
+          sudo -n python3 - <<'PY'
+          from pathlib import Path
+          from collections import Counter
+          p=Path('/var/log/nextcloud-udrop-mount.log')
+          if p.exists():
+              s=p.read_text(errors='replace').lower()
+              for k in ['permission denied','mountpoint','allow_other','fusermount','failed to','fatal','not found','not empty','invalid','read-only','daemon','operation not permitted']:
+                  if k in s: print(k,s.count(k))
+              for l in s.splitlines()[-10:]:
+                  if 'fatal' in l or 'failed to mount' in l:
+                      print(l[:300])
+          PY
+          echo '=== service diagnostic ==='
+          sudo -n journalctl -u nextcloud-udrop.service -n 15 --no-pager -o cat | sed -E 's/(token|password|secret|authorization)=[^ ]+/\1=[redacted]/Ig' || true
+          sudo -n stat -c '%n %u:%g %a' /srv/nextcloud-local /srv/nextcloud-local/podman/volumes/nextcloud-html/_data/data/jason/files
+          echo '=== Current mount state ==='
+          findmnt -R /srv/nextcloud -o SOURCE,TARGET,FSTYPE
+          df -h /
