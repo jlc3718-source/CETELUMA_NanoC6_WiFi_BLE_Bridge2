@@ -40,6 +40,11 @@ jobs:
               found=true;
               const meta=k=>{try{return JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
               const a=meta('aiHomeAuthorityV2');
+              const server=fs.readFileSync('/app/server.mjs','utf8'),ui=fs.readFileSync('/app/web/curtain.js','utf8'),adapter=fs.readFileSync('/app/ai_home_gateway_adapter.mjs','utf8'),vision=fs.readFileSync('/app/ai_home_vision_review.mjs','utf8');
+              console.log('Screen-test guards:',JSON.stringify({manual:ui.includes('length:51'),server:server.includes('id<0||id>50'),ai:adapter.includes('effect_id BETWEEN 0 AND 50'),review:vision.includes('effect_id BETWEEN 0 AND 50'),reviewUI:js.includes('aihReview')}));
+              if(tables.includes('ai_home_vision_v1'))console.log('Vision review counts:',JSON.stringify(db.prepare('SELECT review,count(*) n FROM ai_home_vision_v1 GROUP BY review').all()));
+              if(tables.includes('curtain_factory_gifs'))console.log('Eligible SmartDawn GIFs:',db.prepare('SELECT count(*) n FROM curtain_factory_gifs WHERE frame_count>1 AND effect_id BETWEEN 0 AND 50').get().n);
+              if(tables.includes('curtain_internet_art'))console.log('Internet art GIFs:',db.prepare("SELECT count(*) n FROM curtain_internet_art WHERE kind='gif' AND frame_count>1").get().n);
               console.log('AI state:',JSON.stringify({enabled:a?.enabled,revision:a?.revision,publishedRevision:a?.publishedRevision,calendarDays:a?.calendar?.length,preparedNights:a?.plans?.length,planningStatus:a?.status,regenerationPending:Object.keys(a?.regenerate||{}),lastError:a?.lastError?.slice(0,120)}));
               for(const plan of a?.plans||[]){
                 const col=db.prepare('PRAGMA table_info(curtain_assets)').all().find(x=>x.pk===1)?.name; const row=col&&/^[a-zA-Z_]+$/.test(col)?db.prepare('SELECT count(*) AS n FROM curtain_assets WHERE '+col+'=?').get(plan.assetSha):{n:0};
