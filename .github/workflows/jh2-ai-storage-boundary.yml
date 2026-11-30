@@ -1,0 +1,23 @@
+name: AI Home isolated storage and scheduler boundary
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-storage-boundary.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 3
+    steps:
+      - name: Resolve exact asset storage insertion and scheduler hook
+        run: |
+          sudo -n docker exec -i jason-home-2-web node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          const safe=l=>/pin|password|credential|authorization|secret|api.?key|cookie|token|process\.env|accountId/i.test(l)?'[redacted]':l.slice(0,700);
+          const b=fs.readFileSync('/app/curtain_bridge.mjs','utf8').split('\n');
+          for(const [a,z] of [[617,660],[1320,1346],[985,1027]])for(let i=a-1;i<z;i++)console.log((i+1)+': '+safe(b[i]||''));
+          const s=fs.readFileSync('/app/server.mjs','utf8').split('\n');
+          for(let i=0;i<s.length;i++)if(/function (?:white.*Tick|masterOffPending|meta|put)\(|const (?:meta|put)=|setInterval\([^;]*(?:white|scheduleOffGuard)|function localDay\(/i.test(s[i]))console.log((i+1)+': '+safe(s[i]));
+          NODE
