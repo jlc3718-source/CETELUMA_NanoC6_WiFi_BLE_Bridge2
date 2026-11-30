@@ -63,7 +63,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  db.exec("CREATE TABLE IF NOT EXISTS ai_home_vision_v1 (sha TEXT PRIMARY KEY,asset_id TEXT NOT NULL,source TEXT NOT NULL,analysis TEXT NOT NULL,review TEXT NOT NULL DEFAULT 'pending',user_label TEXT,user_holiday TEXT,updated INTEGER NOT NULL)");
  let busy=false,next=0,lastError=null;const requested=new Set();
  function inventory(){
-  const f=db.prepare("SELECT 'factory-'||effect_id id,sha256 sha,'SmartDawn' source, 'SmartDawn E-'||effect_id name FROM curtain_factory_gifs WHERE frame_count>1").all();
+  const f=db.prepare("SELECT 'factory-'||effect_id id,sha256 sha,'SmartDawn' source, 'SmartDawn E-'||effect_id name FROM curtain_factory_gifs WHERE frame_count>1 AND effect_id BETWEEN 0 AND 50").all();
   const i=db.prepare("SELECT a.id,a.sha256 sha,CASE WHEN f.id IS NOT NULL OR lower(a.source||' '||a.name) LIKE '%funimada%' THEN 'Funimada' ELSE 'Internet Art' END source,a.name FROM curtain_internet_art a LEFT JOIN curtain_funimada_optimization f ON f.id=a.id WHERE a.kind='gif' AND a.frame_count>1 AND a.parent_sequence IS NULL AND a.id NOT IN (SELECT id FROM curtain_internet_hidden_gallery) AND a.id NOT IN (SELECT id FROM curtain_internet_to_import WHERE state='pending')").all();
   const a=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ai_home_imported_art'").get()?db.prepare("SELECT id,name,gif FROM ai_home_imported_art LIMIT 200").all().map(x=>({id:x.id,name:x.name,source:'Internet Art',sha:hash(x.gif)})):[];
   return [...new Map([...f,...i,...a].filter(x=>SHA.test(x.sha||'')).map(x=>[x.sha,x])).values()];
