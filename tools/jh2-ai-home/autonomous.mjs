@@ -42,7 +42,8 @@ export function calendarObservances(day){
   return out;
 }
 export async function creativePlan(context,model=createLocalAI({url:'http://127.0.0.1:11434'})){
-  const candidates=context.candidates.slice(0,14).map(x=>({id:x.id,name:x.name,subject:x.subject,priority:x.priority}));
+  const highest=Math.max(...context.candidates.map(x=>Number(x.priority)||0));
+  const candidates=context.candidates.filter(x=>(Number(x.priority)||0)===highest).slice(0,14).map(x=>({id:x.id,name:x.name,subject:x.subject,priority:x.priority}));
   const schema={type:'object',properties:{eventId:{type:'string',enum:candidates.map(x=>x.id)},theme:{type:'string'},colors:{type:'array',items:{type:'string'},minItems:2,maxItems:6},effect:{type:'string',enum:EFFECTS},pattern:{type:'string',enum:PATTERNS},speed:{type:'integer',minimum:1,maximum:5},subject:{type:'string'},motion:{type:'string'},explanation:{type:'string'}},required:['eventId','theme','colors','effect','pattern','speed','subject','motion','explanation'],additionalProperties:false};
   const prompt='You are the autonomous Jason Home 2 nightly show director. Select a real calendar event from the supplied IDs. Prefer exact-date events over month observances and seasons; choose the most appropriate event. Plan a tasteful coordinated Eufy lighting palette (2-6 hexadecimal colors), actual supported effect and color arrangement, and recognizable curtain subject and motion for a 40x40 LED matrix. No weather, no instructions to the owner, no questions, no URLs. Keep the show visually clear, smooth, and appropriate. Return the specified JSON.';
   const contextText=JSON.stringify({date:context.night,candidates,previous:context.previous||null,rejected:context.rejected||null,instruction:context.rejected?'Make a distinctly different coordinated show; avoid the rejected subject, artwork and palette.':'Vary the show from adjacent nights.'}).slice(0,2400);
@@ -117,11 +118,14 @@ export function animateArt(scene,plan){
   const base=Buffer.from(render40(scene)),frames=[],delays=[];
   const motion=plan.motion.toLowerCase(),pulse=/pulse|breathe|glow|shimmer/.test(motion);
   for(let i=0;i<8;i++){
-    const f=Buffer.from(base),k=pulse?0.85+0.15*Math.cos(i*Math.PI/4):1;
+    const f=Buffer.from(base),k=pulse?0.82+0.18*Math.cos(i*Math.PI/4):0.92+0.08*Math.cos(i*Math.PI/4);
     for(let y=0;y<40;y++)for(let x=0;x<40;x++){
       const j=(y*40+x)*4;for(let c=0;c<3;c++)f[j+c]=Math.round(f[j+c]*k);
       if(Math.max(f[j],f[j+1],f[j+2])<18&&((x*11+y*7+i*13)%89===0)){const col=plan.colors[(x+y+i)%plan.colors.length];for(let c=0;c<3;c++)f[j+c]=Math.round(parseInt(col.slice(1+c*2,3+c*2),16)*.55);}
     }
+    // A small moving accent guarantees real motion even when the model renders black or a uniform field.
+    const x=2+i*5%36,y=2+i*3%36,col=plan.colors[i%plan.colors.length];
+    for(let dy=0;dy<2;dy++)for(let dx=0;dx<2;dx++){const j=((y+dy)*40+x+dx)*4;for(let c=0;c<3;c++){const v=parseInt(col.slice(1+c*2,3+c*2),16);f[j+c]=Math.abs(f[j+c]-v)<64?255-f[j+c]:v;}f[j+3]=255;}
     frames.push(f);delays.push(180);
   }
   return {frames,delays};
