@@ -9,7 +9,7 @@ const clean=(x,n)=>String(x??'').trim().slice(0,n);
 const copy=x=>structuredClone(x);
 const fail=(s,status=409)=>Object.assign(new Error(s),{status});
 const dateKey=d=>[d.year,String(d.month).padStart(2,'0'),String(d.day).padStart(2,'0')].join('-');
-export function initial(){return {enabled:false,revision:0,holdUntil:0,plans:[],status:'Disabled',lastError:null,updatedAt:0};}
+export function initial(){return {enabled:false,revision:0,holdUntil:0,plans:[],calendar:[],regenerate:{},status:'Preparing shows',lastError:null,updatedAt:0};}
 export function validatedPlan(p,context){
   if(!p||typeof p!=='object'||!context.candidates.some(c=>c.id===p.eventId))throw fail('AI selected an unavailable calendar event',422);
   if(!Array.isArray(p.colors)||p.colors.length<2||p.colors.length>6||!p.colors.every(x=>typeof x==='string'&&HEX.test(x)))throw fail('Invalid AI lighting palette',422);
@@ -45,7 +45,7 @@ export async function creativePlan(context,model=createLocalAI({url:'http://127.
   const candidates=context.candidates.slice(0,14).map(x=>({id:x.id,name:x.name,subject:x.subject,priority:x.priority}));
   const schema={type:'object',properties:{eventId:{type:'string',enum:candidates.map(x=>x.id)},theme:{type:'string'},colors:{type:'array',items:{type:'string'},minItems:2,maxItems:6},effect:{type:'string',enum:EFFECTS},pattern:{type:'string',enum:PATTERNS},speed:{type:'integer',minimum:1,maximum:5},subject:{type:'string'},motion:{type:'string'},explanation:{type:'string'}},required:['eventId','theme','colors','effect','pattern','speed','subject','motion','explanation'],additionalProperties:false};
   const prompt='You are the autonomous Jason Home 2 nightly show director. Select a real calendar event from the supplied IDs. Prefer exact-date events over month observances and seasons; choose the most appropriate event. Plan a tasteful coordinated Eufy lighting palette (2-6 hexadecimal colors), actual supported effect and color arrangement, and recognizable curtain subject and motion for a 40x40 LED matrix. No weather, no instructions to the owner, no questions, no URLs. Keep the show visually clear, smooth, and appropriate. Return the specified JSON.';
-  const contextText=JSON.stringify({date:context.night,candidates,previous:context.previous||null}).slice(0,2400);
+  const contextText=JSON.stringify({date:context.night,candidates,previous:context.previous||null,rejected:context.rejected||null,instruction:context.rejected?'Make a distinctly different coordinated show; avoid the rejected subject, artwork and palette.':'Vary the show from adjacent nights.'}).slice(0,2400);
   const r=await model.completion({messages:[{role:'system',content:prompt},{role:'user',content:contextText}],response_format:{type:'json_schema',json_schema:{schema}},max_completion_tokens:380});
   return validatedPlan(JSON.parse(r.choices[0].message.content),{...context,candidates});
 }
@@ -134,55 +134,64 @@ export function closeLoop(parts){
   return {frames,delays,loop:true,seamlessAnimation:true};
 }
 export function createAutonomous({read,write,context,prepare,publish,model=createLocalAI({url:'http://127.0.0.1:11434'}),clock=Date.now}){
-  let busy=false,nextAttempt=0,chain=Promise.resolve();
+  let busy=false,chain=Promise.resolve();const retry=new Map();
   const state=()=>({...initial(),...(read()||{})});
   const update=patch=>{const s={...state(),...patch,updatedAt:clock()};write(s);return s};
   const serial=f=>{const p=chain.then(f);chain=p.catch(()=>{});return p};
   const deliver=async s=>{await publish(s);if(state().revision===s.revision)update({publishedRevision:s.revision})};
-  const publicState=()=>{const s=state();return {...s,planning:busy,model:model.model||'qwen2.5:1.5b-instruct',plans:s.plans.map(({scene,...p})=>p)}};
+  const publicState=()=>{const s=state();return {...s,planning:busy,model:model.model||'qwen2.5:1.5b-instruct',plans:s.plans.map(({scene,...p})=>({...p,layout:scene?.colors?.map(c=>'#'+c.toString(16).padStart(6,'0'))||p.colors}))}};
+  const contextsFor=async()=> (await context()).filter(c=>DATE.test(c.night)&&c.end>clock()).slice(0,30);
+  const calendarFor=cs=>cs.map(c=>({night:c.night,start:c.start,end:c.end,event:c.candidates?.[0]?.name||''}));
+  const same=(p,c)=>p.night===c.night&&p.start===c.start&&p.end===c.end&&p.assetSha&&p.animationPreview?.length>1;
   const tick=async()=>{
-    if(busy)return;const s=state();if(!s.enabled){if(s.publishedRevision!==s.revision&&s.revision>0)await serial(()=>deliver(state()));return;}
-    busy=true;
+    if(busy)return;busy=true;
     try{
-      if(s.publishedRevision!==s.revision)await serial(()=>deliver(state()));
-      if(clock()<nextAttempt)return;
-      const contexts=await context();
-      const current=state();if(!current.enabled||current.revision!==s.revision)return;
-      const ctx=contexts.find(c=>DATE.test(c.night)&&!current.plans.some(p=>p.night===c.night&&p.start===c.start&&p.end===c.end&&p.assetSha));
-      if(!ctx){update({status:current.holdUntil>clock()?'Stopped tonight':'Ready',lastError:null});return;}
-      update({status:'Planning '+ctx.night,lastError:null});
-      const plan=await creativePlan(ctx,model);
-      if(!state().enabled||state().revision!==s.revision)return;
-      const asset=await prepare(plan,()=>state().enabled&&state().revision===s.revision,model);
-      if(!state().enabled||state().revision!==s.revision)return;
-      if(!/^[a-f0-9]{64}$/.test(asset?.sha256||''))throw fail('Validated curtain animation is not available',422);
-      await serial(async()=>{
-        const latest=state();if(!latest.enabled||latest.revision!==s.revision)return;
-        const plans=[...latest.plans.filter(p=>p.night!==ctx.night&&p.end>clock()-86400000),{...plan,assetSha:asset.sha256,artwork:asset.name,artSource:asset.source,artworkId:asset.id||null,preview:asset.preview||null}].sort((a,b)=>a.start-b.start).slice(-3);
-        const n=update({plans,revision:latest.revision+1,status:latest.holdUntil>clock()?'Stopped tonight':'Ready',lastError:null});
-        await deliver(n);
-      });
-    }catch(e){if(state().enabled){nextAttempt=clock()+120000;update({status:'Retrying automatically',lastError:clean(e.message||e,150)})}}finally{busy=false}
+      const s=state();
+      if(s.revision>0&&s.publishedRevision!==s.revision)await serial(()=>deliver(state()));
+      const contexts=await contextsFor(),window=contexts.slice(0,7);
+      const current=state();const calendar=calendarFor(contexts);
+      if(JSON.stringify(current.calendar)!==JSON.stringify(calendar))update({calendar});
+      const pending=state().regenerate||{};
+      const ctx=window.find(c=>pending[c.night]&&(retry.get(c.night)||0)<=clock())||window.find(c=>!state().plans.some(p=>same(p,c))&&(retry.get(c.night)||0)<=clock());
+      if(!ctx){const ready=window.every(c=>state().plans.some(p=>same(p,c))&&!pending[c.night]);if(ready)update({status:'Seven-day shows ready',lastError:null});return}
+      const generation=pending[ctx.night]||0,old=state().plans.find(p=>p.night===ctx.night);
+      const still=()=> (state().regenerate?.[ctx.night]||0)===generation&&ctx.end>clock();
+      update({status:'Preparing '+ctx.night,lastError:null});
+      try{
+        const creativeContext={...ctx,previous:state().plans.filter(p=>p.night!==ctx.night).at(-1)?.theme||ctx.previous,rejected:generation&&old?{theme:old.theme,colors:old.colors,subject:old.subject,artwork:old.artwork}:null};
+        const plan=await creativePlan(creativeContext,model);
+        if(!still())return;
+        if(generation&&old&&plan.subject===old.subject&&JSON.stringify(plan.colors)===JSON.stringify(old.colors))throw Error('AI repeated the rejected design; retrying');
+        const asset=await prepare({...plan,excludeArtworkId:generation?old?.artworkId:null,excludeAssetSha:generation?old?.assetSha:null},still,model);
+        if(!still())return;
+        if(!/^[a-f0-9]{64}$/.test(asset?.sha256||'')||!Array.isArray(asset.animationPreview)||asset.animationPreview.length<2)throw fail('Validated animated curtain preview is not available',422);
+        if(generation&&old?.assetSha===asset.sha256)throw Error('AI repeated the rejected animation; retrying');
+        await serial(async()=>{
+          if(!still())return;
+          const latest=state(),requests={...latest.regenerate};delete requests[ctx.night];
+          const allowed=new Set(window.map(c=>c.night));
+          const plans=[...latest.plans.filter(p=>p.night!==ctx.night&&allowed.has(p.night)),{...plan,assetSha:asset.sha256,artwork:asset.name,artSource:asset.source,artworkId:asset.id||null,preview:asset.preview||null,animationPreview:asset.animationPreview,animationDelays:asset.animationDelays}].sort((a,b)=>a.start-b.start);
+          const n=update({plans,regenerate:requests,revision:latest.revision+1,status:'Prepared '+ctx.night,lastError:null});await deliver(n);
+        });
+        retry.delete(ctx.night);
+      }catch(e){retry.set(ctx.night,clock()+120000);update({status:'Retrying automatically',lastError:clean(e.message||e,150)})}
+    }catch(e){update({status:'Retrying automatically',lastError:clean(e.message||e,150)})}finally{busy=false}
   };
   return {
-    async status(){return {...publicState(),modelReady:(await model.status()).ok===true}},
+    async status(){const cs=await contextsFor();return {...publicState(),calendar:calendarFor(cs),modelReady:(await model.status()).ok===true}},
     async enable(enabled){
       if(typeof enabled!=='boolean')throw fail('Expected enabled true or false',400);
-      const old=state();if(old.enabled===enabled)return publicState();
-      const n=update({enabled,revision:old.revision+1,holdUntil:0,plans:[],status:enabled?'Preparing automatic show':'Disabled',lastError:null});
-      nextAttempt=0;
-      await serial(async()=>{if(state().revision===n.revision)await deliver(n)});
-      if(enabled)void tick();
-      return publicState();
+      await serial(async()=>{const old=state();if(old.enabled===enabled)return;const n=update({enabled,revision:old.revision+1,holdUntil:0});await deliver(n)});
+      void tick();return publicState();
     },
     async stop(){
-      const old=state();if(!old.enabled)throw fail('AI Home is disabled');
-      const contexts=await context(),active=contexts.find(c=>c.start<=clock()&&clock()<c.end)||contexts[0];
-      if(!active)throw fail('No scheduled night');
-      const now=state();if(!now.enabled||now.revision!==old.revision)throw fail('AI state changed');
-      const n=update({holdUntil:active.end,revision:now.revision+1,status:'Stopped tonight'});
-      await serial(async()=>{if(state().revision===n.revision)await deliver(n)});
+      await serial(async()=>{const old=state();if(!old.enabled)throw fail('AI Home is disabled');const cs=await contextsFor(),active=cs.find(c=>c.start<=clock()&&clock()<c.end)||cs[0];if(!active)throw fail('No scheduled night');const n=update({holdUntil:active.end,revision:old.revision+1});await deliver(n)});
       return publicState();
+    },
+    async regenerate(night){
+      const cs=await contextsFor();if(!cs.slice(0,7).some(c=>c.night===night))throw fail('Select one of the upcoming seven nights',400);
+      await serial(async()=>{const s=state();if(!s.plans.some(p=>p.night===night))throw fail('This show is still being prepared',409);if(s.regenerate?.[night])return;update({regenerate:{...s.regenerate,[night]:Math.max(1,clock())},status:'Regenerating '+night});retry.delete(night)});
+      void tick();return publicState();
     },
     tick,publicState
   };
