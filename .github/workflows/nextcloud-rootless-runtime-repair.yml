@@ -1,0 +1,52 @@
+name: Nextcloud rootless runtime repair
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/nextcloud-rootless-runtime-repair.yml']
+permissions:
+  contents: read
+jobs:
+  repair:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Repair only the two known incorrect root-owned runtime directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(findmnt -n -o SOURCE -T /srv/nextcloud)" = /dev/sdb
+          test "$(id -u ubuntu)" = 1001
+          for p in /srv/nextcloud/podman/overlay/l /run/user/1001/nextcloud-podman/overlay; do
+            sudo -n test -d "$p"
+            sudo -n test ! -L "$p"
+            owner="$(sudo -n stat -c '%u:%g' "$p")"
+            echo "$p ownership before: $owner"
+            if [ "$owner" = 0:0 ]; then
+              sudo -n chown --no-dereference 1001:1001 "$p"
+            elif [ "$owner" != 1001:1001 ]; then
+              echo 'Unexpected ownership; stopping'; exit 1
+            fi
+          done
+          nc() { sudo -n -u ubuntu env HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus /srv/nextcloud/setup/podman "$@"; }
+          nc pod ps --format '{{.Name}} {{.Status}}'
+          nc exec --user www-data nextcloud-app php occ status --output=json
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import sys,json; d=json.load(sys.stdin); print("HTTP installed:",d.get("installed"),"maintenance:",d.get("maintenance"),"version:",d.get("versionstring")); assert d.get("installed")'
+      - name: Inspect cutover service configuration without printing secrets
+        shell: bash
+        run: |
+          set -eu
+          sudo -n python3 - <<'PY'
+          from pathlib import Path
+          import re
+          for p in [Path('/home/ubuntu/.config/systemd/user/nextcloud-pod.service'),Path('/home/ubuntu/.config/systemd/user/nextcloud-cron.service')]:
+              print(p.name)
+              for l in p.read_text().splitlines():
+                  if re.match(r'^(Type|Restart|RemainAfterExit|Requires|After|Wants|ExecStart|ExecStop|ExecStartPre|ExecStopPost)=',l):
+                      if re.search(r'(?i)password|secret|token|credential|api.?key|env.file',l):print(l.split('=')[0]+'=[redacted]')
+                      else:print(l)
+          PY
+          echo 'Rootless services:'
+          sudo -n -u ubuntu env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus systemctl --user is-active nextcloud-pod.service nextcloud-cron.timer || true
+          sudo -n findmnt -R /srv/nextcloud -o SOURCE,TARGET,FSTYPE
