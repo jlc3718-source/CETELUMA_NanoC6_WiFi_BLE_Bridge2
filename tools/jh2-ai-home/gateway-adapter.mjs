@@ -29,7 +29,7 @@ export function sourceLibrary(a){
  return 'Internet Art';
 }
 export function factoryCatalog(db){
- return db.prepare("SELECT g.effect_id,g.frame_count,g.sha256,e.effect_type FROM curtain_factory_gifs g LEFT JOIN curtain_factory_examples e ON e.effect_id=g.effect_id WHERE g.frame_count>1 ORDER BY g.effect_id").all().map(r=>({id:'factory-'+r.effect_id,effectId:r.effect_id,name:'SmartDawn E-'+r.effect_id,kind:'gif',frame_count:r.frame_count,sha256:r.sha256,category:r.effect_type||'scene',library:'SmartDawn'}));
+ return db.prepare("SELECT g.effect_id,g.frame_count,g.sha256,e.effect_type FROM curtain_factory_gifs g LEFT JOIN curtain_factory_examples e ON e.effect_id=g.effect_id WHERE g.frame_count>1 AND g.effect_id BETWEEN 0 AND 50 ORDER BY g.effect_id").all().map(r=>({id:'factory-'+r.effect_id,effectId:r.effect_id,name:'SmartDawn E-'+r.effect_id,kind:'gif',frame_count:r.frame_count,sha256:r.sha256,category:r.effect_type||'scene',library:'SmartDawn'}));
 }
 export function paletteFit(frames,palette){
  const targets=palette.map(c=>[1,3,5].map(i=>parseInt(c.slice(i,i+2),16)));
