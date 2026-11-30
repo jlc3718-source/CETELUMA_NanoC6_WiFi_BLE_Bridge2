@@ -183,7 +183,8 @@ const jh2AiEnabled=()=>meta("aiHomeAuthorityV2",null)?.enabled===true;''',s,coun
         s=replace(s,'async function '+n+'(){','async function '+n+'(){\n if(jh2AiEnabled())return;')
     s=replace(s,'if(path==="/ai-home"&&method==="GET"){const b=jh2AiHomeRead(new URL("./web/ai-home.html",import.meta.url));','if(path==="/ai-home"&&method==="GET"){res.writeHead(302,{location:"./#ai-home","cache-control":"no-store"});return res.end();}\n   if(path==="/ai-home-old-preview-disabled"&&method==="GET"){const b=jh2AiHomeRead(new URL("./web/ai-home.html",import.meta.url));')
     # Disable the old manual controls while AI is active, except for the master OFF safety path.
-    s=replace(s,'const master=body?.master===true;\n     if(master', 'const master=body?.master===true;\n     if(jh2AiEnabled()&&!(master&&body.power===false))throw fail(409,"AI Home is enabled; disable it to use manual lighting controls");\n     if(master')
+    s,n=re.subn(r"(const master=body\?\.master===true;\s*)(if\(master)",r'\1if(jh2AiEnabled()&&!(master&&typeof body.power==="boolean"))throw fail(409,"AI Home is enabled; disable it to use manual lighting controls");\n     \2',s,count=1)
+    if n!=1:raise RuntimeError('Missing master control anchor')
     # Avoid a second manual nightly override competing with the AI layer.
     s=replace(s,'if(method==="POST"&&path==="/api/tonight-options"){','if(method==="POST"&&path==="/api/tonight-options"){\n     if(jh2AiEnabled())throw fail(409,"AI Home selects tonight’s show automatically");')
     return s
