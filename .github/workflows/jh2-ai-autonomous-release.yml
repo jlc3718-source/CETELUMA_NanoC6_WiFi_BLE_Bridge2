@@ -80,6 +80,15 @@ jobs:
           edit('server.mjs',[('id<0||id>87','id<0||id>50'),('if(id>87||bytes.length','if(id>50)continue;\n    if(bytes.length'),('if(count!==88)throw Error("Expected 88 original screenshots; found "+count);','if(count!==51)throw Error("Expected 51 retained screenshots; found "+count);'),('WHERE effect_type=?','WHERE effect_type=? AND effect_id BETWEEN 0 AND 50'),('[0-9]|[1-7][0-9]|8[0-6]','[0-9]|[1-4][0-9]|50'),('[0-9]|[1-7][0-9]|8[0-7]','[0-9]|[1-4][0-9]|50')])
           edit('curtain_bridge.mjs',[("int(p.id,0,87)","int(p.id,0,50)"),("Only captured E-0 through E-87","Only captured E-0 through E-50"),('[0-9]|[1-7][0-9]|8[0-6]','[0-9]|[1-4][0-9]|50')])
           PY
+          python3 - "$S" <<'PY'
+          import sys,pathlib
+          f=pathlib.Path(sys.argv[1])/'curtain_bridge.mjs';s=f.read_text()
+          old="   const live=status();if(live.online!==true||live.curtain?.connected!==true)return;\n   cancelAiPending();"
+          new="   cancelAiPending();\n   const live=status();if(live.online!==true||live.curtain?.connected!==true)return;"
+          if old in s:s=s.replace(old,new,1)
+          elif new not in s:raise RuntimeError('Missing AI pending command cancellation anchor')
+          f.write_text(s)
+          PY
           mkdir "$RELEASE/runtime"
           sudo -n docker exec "$G" sh -c 'cd /app && tar -cf - -- *.mjs shared curtain_transport' | tar -xf - -C "$RELEASE/runtime"
           cp "$S/curtain_bridge.mjs" "$RELEASE/runtime/curtain_bridge.mjs"

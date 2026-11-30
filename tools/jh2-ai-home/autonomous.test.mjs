@@ -72,3 +72,13 @@ test('source fingerprints from prior nights are excluded and retained in new pla
  const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx,next],prepare:async p=>{assert.deepEqual(p.excludeSourceHashes,['raw-tree']);assert.equal(p.sourceUsage.Funimada,1);return {...prepared('Snowman','c'.repeat(64)),sourceHashes:['raw-snowman'],libraries:['SmartDawn','Internet Art'],catalogVersion:3}},publish:async()=>{},clock:()=>now,model});
  await c.tick();assert.deepEqual(s.plans[1].libraries,['SmartDawn','Internet Art']);assert.deepEqual(s.plans[1].sourceHashes,['raw-snowman']);
 });
+
+test('excluded saved SmartDawn plans are withdrawn before publication and replaced while disabled',async()=>{
+ const p=validatedPlan(answer,ctx),bad={...p,assetSha:sha,catalogVersion:3,artwork:'Funimada tree / SmartDawn E-61',artworkIds:['factory-61'],animationPreview:['x','y']};
+ let s={enabled:false,revision:21,publishedRevision:21,plans:[bad]},published=[];
+ const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx],prepare:async()=>prepared('Allowed tree','b'.repeat(64)),publish:async v=>published.push(structuredClone(v)),clock:()=>now,model});
+ await c.tick();
+ assert.equal(published[0].plans.length,0);assert.equal(published[0].revision,22);
+ assert.equal(s.plans[0].assetSha,'b'.repeat(64));assert.equal(s.enabled,false);
+ assert.ok(published.every(v=>v.plans.every(p=>!p.artwork.includes('E-61'))));
+});

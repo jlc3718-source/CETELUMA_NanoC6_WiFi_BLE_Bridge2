@@ -169,12 +169,22 @@ export function closeLoop(parts){
   if(frames.at(-1)!==frames[0]){frames.push(frames[0]);delays.push(delays[0])}
   return {frames,delays,loop:true,seamlessAnimation:true};
 }
-export function createAutonomous({read,write,context,prepare,publish,model=createLocalAI({url:'http://127.0.0.1:11434'}),clock=Date.now}){
+export function allowedCurtainPlan(p){
+  const forbiddenId=x=>/^factory-(?:5[1-9]|[6-9]\d|\d{3,})$/i.test(String(x||''));
+  const forbiddenName=x=>/\bSmartDawn\s+E[-\s]?(?:5[1-9]|[6-9]\d|\d{3,})\b/i.test(String(x||''));
+  return !!p&&!forbiddenName(p.artwork)&&![p.artworkId,...(p.artworkIds||[])].some(forbiddenId);
+}
+export function createAutonomous({read,write,context,prepare,publish,planAllowed=allowedCurtainPlan,model=createLocalAI({url:'http://127.0.0.1:11434'}),clock=Date.now}){
   let busy=false,chain=Promise.resolve();const retry=new Map();
   const state=()=>({...initial(),...(read()||{})});
   const update=patch=>{const s={...state(),...patch,updatedAt:clock()};write(s);return s};
   const serial=f=>{const p=chain.then(f);chain=p.catch(()=>{});return p};
-  const deliver=async s=>{await publish(s);if(state().revision===s.revision)update({publishedRevision:s.revision})};
+  const deliver=async s=>{await publish({...s,plans:s.plans.filter(planAllowed)});if(state().revision===s.revision)update({publishedRevision:s.revision})};
+  const quarantine=async()=>{
+    const s=state(),bad=s.plans.filter(p=>!planAllowed(p));if(!bad.length)return;
+    const n=update({plans:s.plans.filter(planAllowed),revision:s.revision+1,status:'Replacing excluded curtain artwork',lastError:null});
+    await deliver(n);
+  };
   const publicState=()=>{const s=state();return {...s,planning:busy,model:model.model||'qwen2.5:1.5b-instruct',plans:s.plans.map(({scene,...p})=>({...p,layout:scene?.colors?.map(c=>'#'+c.toString(16).padStart(6,'0'))||p.colors}))}};
   const contextsFor=async()=> (await context()).filter(c=>DATE.test(c.night)&&c.end>clock()).slice(0,30);
   const calendarFor=cs=>cs.map(c=>({night:c.night,start:c.start,end:c.end,event:c.candidates?.[0]?.name||''}));
@@ -182,6 +192,7 @@ export function createAutonomous({read,write,context,prepare,publish,model=creat
   const tick=async()=>{
     if(busy)return;busy=true;
     try{
+      await serial(quarantine);
       const s=state();
       if(s.revision>0&&s.publishedRevision!==s.revision)await serial(()=>deliver(state()));
       const contexts=await contextsFor(),window=contexts.slice(0,7);
@@ -212,6 +223,7 @@ export function createAutonomous({read,write,context,prepare,publish,model=creat
         if(!still())return;
         if(!/^[a-f0-9]{64}$/.test(asset?.sha256||'')||!Array.isArray(asset.animationPreview)||asset.animationPreview.length<2)throw fail('Validated animated curtain preview is not available',422);
         if(excludedShas.includes(asset.sha256))throw Error('AI selected a previously used curtain animation; retrying');
+        if(!planAllowed({artwork:asset.name,artworkId:asset.id,artworkIds:asset.ids,sourceHashes:asset.sourceHashes}))throw Error('Excluded factory screen test rejected before publication');
         await serial(async()=>{
           if(!still())return;
           const latest=state(),requests={...latest.regenerate};delete requests[ctx.night];
@@ -227,7 +239,7 @@ export function createAutonomous({read,write,context,prepare,publish,model=creat
     async status(){const cs=await contextsFor();return {...publicState(),calendar:calendarFor(cs),modelReady:(await model.status()).ok===true}},
     async enable(enabled){
       if(typeof enabled!=='boolean')throw fail('Expected enabled true or false',400);
-      await serial(async()=>{const old=state();if(old.enabled===enabled)return;const n=update({enabled,revision:old.revision+1,holdUntil:0});await deliver(n)});
+      await serial(async()=>{await quarantine();const old=state();if(old.enabled===enabled)return;const n=update({enabled,revision:old.revision+1,holdUntil:0});await deliver(n)});
       void tick();return publicState();
     },
     async stop(){

@@ -1,4 +1,4 @@
-import {createAutonomous} from './ai_home_autonomous.mjs';
+import {createAutonomous,allowedCurtainPlan} from './ai_home_autonomous.mjs';
 import {makeContexts,makeAssetPreparer} from './ai_home_gateway_adapter.mjs';
 import {createVisionReview} from './ai_home_vision_review.mjs';
 import {createLocalAI} from './local_ai.mjs';
@@ -12,6 +12,7 @@ export function createGatewayAuthority({db,meta,put,config,location,relay,upstre
   read:()=>meta(key,null),write:s=>put(key,s),
   context:async()=>makeContexts({cfg:await config(),now:new Date(),location,previous:meta(key,null)?.plans?.at(-1)?.theme}),
   prepare,model,
+  planAllowed:p=>allowedCurtainPlan(p)&&!(p.sourceHashes||[]).some(sha=>db.prepare('SELECT 1 FROM curtain_factory_gifs WHERE effect_id>50 AND sha256=? LIMIT 1').get(sha)),
   publish:async s=>{
    const body={enabled:s.enabled,revision:s.revision,holdUntil:s.holdUntil||0,plans:s.plans.map(p=>({night:p.night,start:p.start,end:p.end,assetSha:p.assetSha,scene:p.scene,theme:p.theme}))};
    // Local relay and core both acknowledge the same persisted authority.
