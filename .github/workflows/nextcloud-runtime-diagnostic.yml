@@ -1,0 +1,43 @@
+name: Nextcloud runtime ownership diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/nextcloud-runtime-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Inspect ownership, namespaces, and local service health
+        shell: bash
+        run: |
+          set -eu
+          for p in /srv/nextcloud /srv/nextcloud/setup /srv/nextcloud/setup/podman /srv/nextcloud/podman /srv/nextcloud/podman/overlay /srv/nextcloud/podman/overlay/l /srv/nextcloud/podman/libpod /srv/nextcloud/podman/volumes /run/user/1001 /run/user/1001/nextcloud-podman; do
+            sudo -n stat -c '%n %u:%g %a %F' "$p" || true
+          done
+          echo '=== Container process namespaces ==='
+          sudo -n ps -eo uid,gid,pid,ppid,comm | grep -E 'conmon|runc|rootlessport|slirp4netns|pasta|apache2|mariadbd|redis-server|pause|php-fpm' | head -50
+          echo '=== Rootless runtime directories ==='
+          sudo -n find /run/user/1001 -maxdepth 3 -type d -printf '%U:%G %p\n' 2>/dev/null | grep -E 'podman|runc|libpod|containers' | head -25 || true
+          sudo -n getent passwd 1001 | cut -d: -f1,3,4,6
+          echo '=== User namespace maps ==='
+          sudo -n sh -c 'for p in $(pgrep -x conmon); do printf "conmon PID %s\n" "$p"; head -3 /proc/$p/uid_map; done' || true
+          echo '=== Local listen ports ==='
+          sudo -n ss -lntp | awk 'NR==1||/rootlessport|apache|nginx|caddy/ {print $4,$NF}'
+          echo '=== Mount references ==='
+          sudo -n findmnt -R /srv/nextcloud -o TARGET,FSTYPE | head -25
+          echo '=== Existing boot configuration references ==='
+          sudo -n grep -rlF '/srv/nextcloud' /etc/systemd /etc/cron.d /etc/containers /home/ubuntu/.config/systemd /home/ubuntu/.config/containers /home/ubuntu/.config/autostart 2>/dev/null | head -30 || true
+          echo '=== Remote configuration path ==='
+          sudo -n rclone config file
+      - name: Compare file inventory privately
+        shell: bash
+        run: |
+          set -eu
+          SRC=/srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files
+          sudo -n sh -c 'umask 077; rclone check "$1" udrop-compressed: --one-way --size-only --log-file /var/log/udrop-relocation-check.log >/dev/null 2>&1 || true' sh "$SRC"
+          sudo -n grep -Ei 'differences found|files missing|matching files|errors while checking|checks:' /var/log/udrop-relocation-check.log | tail -10 | sed -E 's/^.*(NOTICE|ERROR|INFO) : /\1: /' || true
