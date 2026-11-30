@@ -11,7 +11,7 @@ export function makeContexts({cfg,now,location,previous}){
   c.settings={...c.settings,enabled:true,overlap:2};
   c.events=(c.events||[]).filter(e=>!/(?:^master$|test.halloween|^ai-once-)/i.test(String(e.id))).map(e=>({...e,enabled:true}));
   const date=lightingNightDate(c,now,location.lat,location.lon,location.tz);
-  return [date,nextDay(date)].map(day=>{
+  const days=[date];for(let i=1;i<30;i++)days.push(nextDay(days.at(-1)));return days.map(day=>{
     const bounds=nightBounds(c,day,location.lat,location.lon,location.tz);
     const observed=calendarObservances(day);
     const events=resolveNightCandidates(c,day,location.lat,location.lon,location.tz).filter(x=>x.id&&!/test|master/i.test(x.name)).map(x=>({id:x.id,name:plain(x.name,80),subject:plain(x.name,80),priority:50}));
@@ -58,7 +58,7 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
   return async (plan,still,model)=>{
     let parts=[],names=[],ids=[],origin='Existing curtain library';
     const find=()=>{
-      for(const a of scoreArtwork(plan,[...catalog(db),...stored()])){
+      for(const a of scoreArtwork(plan,[...catalog(db),...stored()]).filter(a=>a.id!==plan.excludeArtworkId)){
         if(!still())break;
         try{
           const row=(a.id.startsWith('ai-')?db.prepare('SELECT gif FROM ai_home_imported_art WHERE id=?'):db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?')).get(a.id);
@@ -80,7 +80,7 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
     if(!parts.length&&still()){
       try{
         const a=await commonsSearch(plan,still);
-        if(a&&still()){
+        if(a&&still()&&a.id!==plan.excludeArtworkId){
           db.prepare('INSERT OR IGNORE INTO ai_home_imported_art VALUES(?,?,?,?,?,?,?,?)').run(a.id,a.name,a.url,a.license,a.author,a.gif,plan.event,Date.now());
           parts=[a.part];names=[a.name];ids=[a.id];origin='Automatically imported Wikimedia Commons · '+a.license+(a.author?' · '+a.author:'');
         }
@@ -92,7 +92,7 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
       parts=[animateArt(art.scene,plan)];names=[plan.subject];origin=art.sourceKind==='model'?'Local AI generated artwork':'Local fallback artwork';
     }
     if(!still())throw Error('AI Home was disabled during planning');
-    let input=closeLoop(parts),result,lastError;
+    let input=closeLoop(parts),result,lastError,finalFrames,finalTimes;
     // Limit Nano storage and transfer; progressively sample if the compiled loop is too large.
     for(let limit of [22,14,9,5]){
       try{
@@ -101,10 +101,10 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
         for(let i=0;i<n;i++){const a=Math.floor(i*raw.length/n),z=Math.floor((i+1)*raw.length/n);frames.push(raw[a]);times.push(Math.min(3000,delays.slice(a,z).reduce((x,y)=>x+y,0)))}
         frames.push(frames[0]);times.push(times[0]);
         if(!still())throw Error('AI Home disabled');
-        result=await relay.stageAiAsset({...input,frames,delays:times,name:plan.theme+' — '+names.join(' / ')},still);break;
-      }catch(e){lastError=e}
+        result=await relay.stageAiAsset({...input,frames,delays:times,name:plan.theme+' — '+names.join(' / ')},still);if(result.sha256===plan.excludeAssetSha)throw Error('Rejected animation repeated');finalFrames=frames;finalTimes=times;break;
+      }catch(e){result=null;lastError=e}
     }
     if(!result)throw lastError||Error('Curtain animation could not be compiled');
-    return {sha256:result.sha256,name:names.join(' / '),source:origin,id:ids[0],preview:'data:image/png;base64,'+encode40PNG(parts[0].frames[0]).toString('base64')};
+    return {sha256:result.sha256,name:names.join(' / '),source:origin,id:ids[0],preview:'data:image/png;base64,'+encode40PNG(Buffer.from(finalFrames[0],'base64')).toString('base64'),animationPreview:finalFrames.map(f=>'data:image/png;base64,'+encode40PNG(Buffer.from(f,'base64')).toString('base64')),animationDelays:finalTimes};
   };
 }
