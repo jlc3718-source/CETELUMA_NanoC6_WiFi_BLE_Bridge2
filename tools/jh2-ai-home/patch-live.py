@@ -167,7 +167,7 @@ def bridge(s):
     s=replace(s,"try{rememberPlayable(old.action,JSON.parse(old.payload),at);}","try{if(old.source!=='ai-home')rememberPlayable(old.action,JSON.parse(old.payload),at);}")
     s=replace(s,"return {assetPreview,status,masterOffActive,","return {stageAiAsset,setAiHomeAuthority,aiHomePlayback,assetPreview,status,masterOffActive,")
     # An AI plan is server authority even during the previous manual hold.
-    s=s.replace('(local?" AND source IN (\\'manual\\',\\'status-read\\')":"")','(local&&!aiAuthority().enabled?" AND source IN (\\'manual\\',\\'status-read\\')":"")')
+    s=s.replace("""(local?" AND source IN ('manual','status-read')":"")""","""(local&&!aiAuthority().enabled?" AND source IN ('manual','status-read')":"")""")
     return s
 def gateway(s):
     s=replace(s,'import {createAiHome as jh2CreateAiHome} from "./ai_home.mjs";','import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";')
