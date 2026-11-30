@@ -1,0 +1,126 @@
+name: AI Home local model and staged release deployment
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-local-release.yml']
+permissions:
+  contents: read
+jobs:
+  deploy:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 15
+    steps:
+      - name: Fix local model adapter, validate real inference, deploy reversible UI release
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          C=jason-home-2-web
+          SRC=/home/ubuntu/jh2-ai-home-stage.0Rxub21I
+          S="$(mktemp -d "$HOME/jh2-ai-home-release.XXXXXXXX")"
+          cp -a "$SRC/." "$S/"
+          export S
+          IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$C")"
+          NODE="$(sudo -n docker exec "$C" sh -c 'command -v node')"
+          sudo -n docker exec "$C" sh -c 'cd /app && sha256sum server.mjs local_ai.mjs web/anderson_home.html' > "$S/live.sha"
+          cmp "$S/BASE-SHA256SUMS.txt" "$S/live.sha"
+          (cd "$S" && sha256sum -c STAGE-SHA256SUMS.txt)
+          echo 'Checking actual model adapter against local Ollama'
+          URL="$(sudo -n docker exec -i "$C" node --input-type=module - <<'NODEJS'
+          import {createLocalAI} from './local_ai.mjs';
+          for(const url of ['http://127.0.0.1:11434/v1','http://127.0.0.1:11434']){
+            const s=await createLocalAI({url}).status();if(s.ok){console.log(url);break}
+          }
+          NODEJS
+          )"
+          case "$URL" in http://127.0.0.1:11434|http://127.0.0.1:11434/v1) ;; *) echo 'No working local adapter endpoint'; exit 1;; esac
+          export URL
+          python3 - <<'PY'
+          import os,pathlib
+          p=pathlib.Path(os.environ['S'])
+          f=p/'ai_home.mjs';s=f.read_text()
+          assert s.count('model=createLocalAI()')==1
+          s=s.replace('model=createLocalAI()', 'model=createLocalAI({url:'+repr(os.environ['URL'])+'})')
+          f.write_text(s)
+          f=p/'server.mjs';s=f.read_text()
+          assert s.count('"/app/data/ai-home"')==1
+          s=s.replace('"/app/data/ai-home"','"/data/ai-home"')
+          f.write_text(s)
+          PY
+          cat > "$S/test/live-model.mjs" <<'NODEJS'
+          import assert from 'node:assert/strict';
+          import {createLocalAI} from '../local_ai.mjs';
+          import {createAiHome} from '../ai_home.mjs';
+          const model=createLocalAI({url:process.env.TEST_MODEL_URL});
+          const d=createAiHome({model,dataDir:'/tmp/jh2-ai-test',nightCandidates:async()=>({night:'2026-12-01',candidates:[{id:'christmas',name:'Christmas'}]})});
+          assert.equal((await d('status')).model.ok,true);
+          const a=await d('chat',{message:'Reply with the word READY.'});
+          assert.ok(a.reply.trim().length>0);console.log('Actual local model chat: passed');
+          const h=await d('history');assert.equal(h.messages.length,2);
+          await d('clear');assert.equal((await d('history')).messages.length,0);console.log('Chat history and clear: passed');
+          const p=await d('preview');assert.equal(p.choice.id,'christmas');console.log('Model show preview: passed');
+          const art=await d('art',{prompt:'A red Christmas tree with a green background'});
+          assert.ok(/^data:image\/png;base64,/.test(art.image));const b=Buffer.from(art.image.split(',')[1],'base64');
+          assert.equal(b.readUInt32BE(16),40);assert.equal(b.readUInt32BE(20),40);
+          console.log('40x40 artwork: passed; source='+art.sourceKind);
+          NODEJS
+          run_test(){ sudo -n docker run --rm --user 0:0 --network host --read-only --tmpfs /tmp:rw,nosuid,size=64m --env "TEST_MODEL_URL=$URL" --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" "$@"; }
+          run_test --check /stage/server.mjs
+          run_test --check /stage/web/ai-home.js
+          run_test --test /stage/test/authority.test.mjs
+          run_test /stage/test/live-model.mjs
+          # Establish the existing public-facing gateway endpoint before modifying it.
+          PORT=""
+          for p in 8080 8081 8973 8932; do
+            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$p/ai-home" || true)"
+            echo "Port $p AI route before: $code"
+          done
+          sudo -n docker exec "$C" node -e 'const fs=require("fs");for(const p of ["/proc/net/tcp","/proc/net/tcp6"])for(const l of fs.readFileSync(p,"utf8").split("\n").slice(1)){const a=l.trim().split(/\s+/);if(a[3]==="0A")console.log("Listening port",parseInt(a[1].split(":")[1],16))}' | sort -u
+          # Resolve gateway port from its actual listener configuration, without exposing other environment values.
+          PORT="$(sudo -n docker exec "$C" node --input-type=module -e 'const s=(await import("node:fs")).readFileSync("/app/server.mjs","utf8");const m=s.match(/\.listen\(\s*(\d{4,5})\s*,/);if(m)console.log(m[1]);')"
+          if [ -z "$PORT" ]; then
+            for p in 8081 8973 8932 8080; do
+              if curl -fsS --max-time 3 "http://127.0.0.1:$p/" 2>/dev/null | grep -qiE 'Jason Home 2|jason-home-2'; then PORT="$p"; break; fi
+            done
+          fi
+          test -n "$PORT"
+          echo "Gateway health port: $PORT"
+          BEFORE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")"
+          case "$BEFORE" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
+          BACKUP="$(mktemp -d "$HOME/jh2-ai-home-rollback.XXXXXXXX")"
+          mkdir "$BACKUP/web"
+          for f in server.mjs web/anderson_home.html; do sudo -n docker cp "$C:/app/$f" "$BACKUP/$f"; done
+          for f in ai_home.mjs web/ai-home.html web/ai-home.js; do
+            if sudo -n docker exec "$C" test -e "/app/$f"; then echo "Unexpected existing file: $f";exit 1;fi
+          done
+          success=0
+          rollback(){
+            if [ "$success" = 1 ]; then return; fi
+            set +e
+            for f in server.mjs web/anderson_home.html; do sudo -n docker cp "$BACKUP/$f" "$C:/app/$f";done
+            sudo -n docker exec --user 0 "$C" rm -f /app/ai_home.mjs /app/web/ai-home.html /app/web/ai-home.js
+            sudo -n docker restart "$C" >/dev/null
+            echo 'Restored previous production files.'
+          }
+          trap rollback EXIT
+          for f in server.mjs ai_home.mjs web/anderson_home.html web/ai-home.html web/ai-home.js; do
+            sudo -n docker cp "$S/$f" "$C:/app/$f"
+            sudo -n docker exec --user 0 "$C" chmod 644 "/app/$f"
+          done
+          sudo -n docker restart "$C" >/dev/null
+          for i in $(seq 1 30); do
+            code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/" || true)"
+            if [ "$code" = "$BEFORE" ]; then break;fi
+            sleep 2
+          done
+          test "$code" = "$BEFORE"
+          sudo -n docker exec "$C" node --input-type=module -e 'import {createAiHome} from "./ai_home.mjs";const d=createAiHome({dataDir:"/data/ai-home",nightCandidates:async()=>({candidates:[]})});if(!(await d("status")).model.ok)process.exit(1);console.log("Live container model status passed")'
+          code="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"op":"status"}' "http://127.0.0.1:$PORT/api/ai-home")"
+          case "$code" in 401|403|302|303) echo 'AI endpoint authentication verified';; *) echo "Unexpected unauthenticated response $code";exit 1;; esac
+          (cd "$S" && sha256sum server.mjs ai_home.mjs web/anderson_home.html web/ai-home.html web/ai-home.js > RELEASE-SHA256SUMS.txt)
+          sudo -n docker exec "$C" sh -c 'cd /app && sha256sum server.mjs ai_home.mjs web/anderson_home.html web/ai-home.html web/ai-home.js' > "$S/live-release.sha"
+          cmp "$S/RELEASE-SHA256SUMS.txt" "$S/live-release.sha"
+          success=1
+          echo "LIVE AI PREVIEW RELEASE VERIFIED. Backup: $BACKUP. Stage: $S"
+          echo 'Autonomous scheduling and voice intentionally remain disabled until validated; this is not the final feature-complete release.'
