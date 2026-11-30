@@ -218,7 +218,7 @@ jobs:
             if [ "$code" = "$before" ];then break;fi
             sleep 2
           done
-          test "$code" = "$before"
+          if [ "$code" != "$before" ];then sudo -n docker logs --tail 50 "$G" 2>&1 | grep -E "Error|SyntaxError|ReferenceError|TypeError|at file:|SQLITE" | cut -c1-300 || true;exit 1;fi
           sudo -n docker inspect --format '{{.Name}} running={{.State.Running}} restarts={{.RestartCount}}' "$C" "$G"
           sleep 4
           test "$(sudo -n docker inspect --format '{{.State.Running}}' "$C")" = true
