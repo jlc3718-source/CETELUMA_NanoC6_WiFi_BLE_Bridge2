@@ -47,10 +47,13 @@ jobs:
           if ! sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null 2>&1;then timeout 1200 sudo -n docker exec jh2-ai-llm ollama pull gemma4:12b;fi
           sudo -n docker exec jh2-ai-llm ollama show gemma4:12b
           WATCH="$(mktemp)"
+          old_limit="$(sudo -n docker inspect --format '{{.HostConfig.Memory}}' jh2-ai-llm)"
+          old_swap="$(sudo -n docker inspect --format '{{.HostConfig.MemorySwap}}' jh2-ai-llm)"
+          limit_changed=0
           started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           cleanup(){
             rc=$?
-            kill "${monitor:-0}" 2>/dev/null || true
+            if [ -n "${monitor:-}" ];then kill "$monitor" 2>/dev/null || true;fi
             echo "Minimum available RAM MiB: $(sort -n "$WATCH" | head -1 || true)"
             if [ "$rc" -ne 0 ];then
               echo 'Gemma inference diagnostics:'
@@ -60,9 +63,21 @@ jobs:
             fi
             rm -f "$WATCH" "$WATCH.failed"
             sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true
+            if [ "$rc" -ne 0 ] && [ "$limit_changed" = 1 ];then
+              sudo -n docker update --memory "$old_limit" --memory-swap "$old_swap" jh2-ai-llm >/dev/null
+              echo "Qualification failed: restored original Ollama memory limit"
+            fi
             return "$rc"
           }
           trap cleanup EXIT
+          # Correct the confirmed container-level OOM, not the host's RAM.
+          # Keep a bounded 9 GiB ceiling; never disable the host OOM protection.
+          echo "Previous Ollama memory limit bytes=$old_limit swap=$old_swap"
+          if [ "$old_limit" -ne 9663676416 ];then
+            sudo -n docker update --memory 9g --memory-swap 9g jh2-ai-llm
+            limit_changed=1
+          fi
+          sudo -n docker inspect --format 'Ollama memory ceiling={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}' jh2-ai-llm
           (
             while true; do
               m="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
