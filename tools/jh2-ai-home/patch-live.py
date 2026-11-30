@@ -163,7 +163,8 @@ def bridge(s):
        throw fail(409,'AI Home controls the curtain; disable AI Home to change its animation');
    }''')
     s=replace(s,"(source==='show'&&get('curtainShowSequenceV2',null)?.items?.some(x=>x.sha256===payload.sha256));","(source==='show'&&get('curtainShowSequenceV2',null)?.items?.some(x=>x.sha256===payload.sha256))||\n       (source==='ai-home'&&aiAuthority().plans.some(x=>x.assetSha===payload.sha256));")
-    s=replace(s,"if(masterOffActive()){enforceMasterOff();return;}\n   releaseMasterOffCurtain();","if(masterOffActive()){if(aiAuthority().enabled&&get('aiHomeAppliedV2',null))put('aiHomeAppliedV2',null);enforceMasterOff();return;}\n   releaseMasterOffCurtain();\n   if(aiAuthority().enabled){aiHomeTick();return;}")
+    s,n=re.subn(r"(function tick\(\)\{\s*)if\(masterOffActive\(\)\)\{enforceMasterOff\(\);return;\}\s*releaseMasterOffCurtain\(\);",r"\1if(masterOffActive()){if(aiAuthority().enabled&&get('aiHomeAppliedV2',null))put('aiHomeAppliedV2',null);enforceMasterOff();return;}\n   releaseMasterOffCurtain();\n   if(aiAuthority().enabled){aiHomeTick();return;}",s,count=1)
+    if n!=1:raise RuntimeError('Missing curtain tick scheduler anchor')
     s=replace(s,"try{rememberPlayable(old.action,JSON.parse(old.payload),at);}","try{if(old.source!=='ai-home')rememberPlayable(old.action,JSON.parse(old.payload),at);}")
     s=replace(s,"return {assetPreview,status,masterOffActive,","return {stageAiAsset,setAiHomeAuthority,aiHomePlayback,assetPreview,status,masterOffActive,")
     # An AI plan is server authority even during the previous manual hold.
