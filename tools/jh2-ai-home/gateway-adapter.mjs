@@ -57,8 +57,9 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
   const stored=()=>db.prepare('SELECT id,name,theme holiday,license,author,source_url FROM ai_home_imported_art ORDER BY created_at DESC LIMIT 200').all().map(x=>({...x,kind:'gif',frame_count:2,source:'AI imported library'}));
   return async (plan,still,model)=>{
     let parts=[],names=[],ids=[],origin='Existing curtain library';
+    const excludedIds=new Set([plan.excludeArtworkId,...(plan.excludeArtworkIds||[])].filter(Boolean)),excludedNames=new Set(plan.excludeArtworkNames||[]),excludedShas=new Set([plan.excludeAssetSha,...(plan.excludeAssetShas||[])].filter(Boolean));
     const find=()=>{
-      for(const a of scoreArtwork(plan,[...catalog(db),...stored()]).filter(a=>a.id!==plan.excludeArtworkId)){
+      for(const a of scoreArtwork(plan,[...catalog(db),...stored()]).filter(a=>!excludedIds.has(a.id)&&!excludedNames.has(a.name))){
         if(!still())break;
         try{
           const row=(a.id.startsWith('ai-')?db.prepare('SELECT gif FROM ai_home_imported_art WHERE id=?'):db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?')).get(a.id);
@@ -80,7 +81,7 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
     if(!parts.length&&still()){
       try{
         const a=await commonsSearch(plan,still);
-        if(a&&still()&&a.id!==plan.excludeArtworkId){
+        if(a&&still()&&!excludedIds.has(a.id)&&!excludedNames.has(a.name)){
           db.prepare('INSERT OR IGNORE INTO ai_home_imported_art VALUES(?,?,?,?,?,?,?,?)').run(a.id,a.name,a.url,a.license,a.author,a.gif,plan.event,Date.now());
           parts=[a.part];names=[a.name];ids=[a.id];origin='Automatically imported Wikimedia Commons · '+a.license+(a.author?' · '+a.author:'');
         }
@@ -101,10 +102,10 @@ export function makeAssetPreparer({db,relay,importPack,packs}){
         for(let i=0;i<n;i++){const a=Math.floor(i*raw.length/n),z=Math.floor((i+1)*raw.length/n);frames.push(raw[a]);times.push(Math.min(3000,delays.slice(a,z).reduce((x,y)=>x+y,0)))}
         frames.push(frames[0]);times.push(times[0]);
         if(!still())throw Error('AI Home disabled');
-        result=await relay.stageAiAsset({...input,frames,delays:times,name:plan.theme+' — '+names.join(' / ')},still);if(result.sha256===plan.excludeAssetSha)throw Error('Rejected animation repeated');finalFrames=frames;finalTimes=times;break;
+        result=await relay.stageAiAsset({...input,frames,delays:times,name:plan.theme+' — '+names.join(' / ')},still);if(excludedShas.has(result.sha256))throw Error('Rejected animation repeated');finalFrames=frames;finalTimes=times;break;
       }catch(e){result=null;lastError=e}
     }
     if(!result)throw lastError||Error('Curtain animation could not be compiled');
-    return {sha256:result.sha256,name:names.join(' / '),source:origin,id:ids[0],preview:'data:image/png;base64,'+encode40PNG(Buffer.from(finalFrames[0],'base64')).toString('base64'),animationPreview:finalFrames.map(f=>'data:image/png;base64,'+encode40PNG(Buffer.from(f,'base64')).toString('base64')),animationDelays:finalTimes};
+    return {sha256:result.sha256,name:names.join(' / '),source:origin,id:ids[0],ids,preview:'data:image/png;base64,'+encode40PNG(Buffer.from(finalFrames[0],'base64')).toString('base64'),animationPreview:finalFrames.map(f=>'data:image/png;base64,'+encode40PNG(Buffer.from(f,'base64')).toString('base64')),animationDelays:finalTimes};
   };
 }
