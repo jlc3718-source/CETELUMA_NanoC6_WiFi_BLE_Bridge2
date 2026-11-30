@@ -21,16 +21,17 @@ export function createGatewayAuthority({db,meta,put,config,location,relay,upstre
    if(r?.ok!==true||r.revision!==s.revision)throw Error('Lighting scheduler did not acknowledge AI authority');
   }
  });
+ let ticking=false;
  const status=async()=>{
   const s=await director.status(),r=relay.aiHomePlayback();
   let core=null;try{core=await upstream('/api/ai-home-authority')}catch{}
-  return {...s,vision:vision.status(),curtain:r,core,authorityReady:core?.ok===true,authoritySynced:core?.revision===s.revision&&core?.enabled===s.enabled};
+  return {...s,plans:s.plans.map(p=>({...p,visionLabels:(p.sourceHashes||[]).map(sha=>vision.lookup(sha)).filter(Boolean).map(({label,holiday,confidence,confirmed,review})=>({label,holiday,confidence,confirmed,review}))})),vision:vision.status(),curtain:r,core,authorityReady:core?.ok===true,authoritySynced:core?.revision===s.revision&&core?.enabled===s.enabled};
  };
- return {tick:async()=>{await director.tick();const s=director.publicState();if(!s.planning&&s.plans.filter(p=>p.end>Date.now()).length>=7)await vision.tick();},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){
+ return {tick:async()=>{if(ticking)return;ticking=true;try{await director.tick();await vision.tick();}finally{ticking=false;}},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){
   if(op==='status')return status();
   if(op==='enable'){await director.enable(input?.enabled);return status()}
   if(op==='stop'){await director.stop();return status()}
-  if(op==='vision-review'){vision.review(input);return status()}
+  if(op==='vision-review'){vision.review(input);if(input.action==='reject'||input.action==='correct'){const p=director.publicState().plans.filter(p=>p.end>Date.now()&&(p.sourceHashes||[]).includes(input.sha));for(const night of p)try{await director.regenerate(night.night)}catch{}}return status()}
   if(op==='regenerate'){await director.regenerate(input?.night);return status()}
   throw Object.assign(Error('AI Home requires no manual creative inputs'),{status:400});
  }};
