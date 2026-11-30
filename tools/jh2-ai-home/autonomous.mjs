@@ -13,7 +13,7 @@ export function initial(){return {enabled:false,revision:0,holdUntil:0,plans:[],
 
 export function holidayPalette(event){
  const e=String((event?.id||event?.eventId||'')+' '+(event?.name||event?.event||'')).toLowerCase();
- const red=['#ff0000','#b5121b','#dc143c'],green=['#00b83b','#00802b','#176b32'],white=['#ffffff','#fff4db'],gold=['#ffd700','#ffbf40'],pink=['#ff69b4','#ed2490','#ffc0cb'],blue=['#0033cc','#0055ff','#4da6ff'],purple=['#800080','#9933cc'],orange=['#ff6600','#ff9900','#d35400'];
+ const red=['#ff0000','#b5121b','#dc143c'],green=['#00ff00','#00b83b','#00802b','#176b32'],white=['#ffffff','#fff4db'],gold=['#ffd700','#ffbf40'],pink=['#ff69b4','#ed2490','#ffc0cb'],blue=['#0033cc','#0055ff','#4da6ff'],purple=['#800080','#9933cc'],orange=['#ff6600','#ff9900','#d35400'];
  if(/christmas/.test(e))return {allowed:[...red,...green,...white,...gold],required:[red,green]};
  if(/breast.cancer/.test(e))return {allowed:[...pink,...white],required:[pink]};
  if(/halloween/.test(e))return {allowed:[...orange,...purple,...green,'#000000'],required:[orange]};
