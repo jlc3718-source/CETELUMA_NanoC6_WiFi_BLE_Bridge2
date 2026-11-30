@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {createAutonomous,creativePlan,calendarObservances,validatedPlan,animateArt,closeLoop,decodeGif40} from './ai_home_autonomous.mjs';
+import {createAutonomous,creativePlan,calendarObservances,validatedPlan,pertinentPalette,animateArt,closeLoop,decodeGif40} from './ai_home_autonomous.mjs';
 
 const now=Date.UTC(2026,11,1,0,0);
 const ctx={night:'2026-11-30',start:now-3600000,end:now+21600000,brightness:67,candidates:[{id:'christmas',name:'Christmas season',subject:'Christmas tree',priority:80}]};
@@ -22,10 +22,10 @@ test('40x40 animation closes seamlessly, has actual motion and fits frame limits
 });
 const prepared=(name='Tree',sha256=sha)=>({sha256,name,source:'Library',animationPreview:['frame1','frame2'],animationDelays:[180,180]});
 test('seven nights prepared while disabled, enable and disable retain all shows',async()=>{
- let s,published=[];const cs=Array.from({length:30},(_,i)=>({...ctx,night:new Date(now+(i-1)*86400000).toISOString().slice(0,10),start:ctx.start+i*86400000,end:ctx.end+i*86400000}));
- const c=createAutonomous({read:()=>s,write:v=>{s=v},context:async()=>cs,prepare:async()=>prepared(),publish:async v=>published.push(structuredClone(v)),clock:()=>now,model});
+ let s,published=[],seq=0;const cs=Array.from({length:30},(_,i)=>({...ctx,night:new Date(now+(i-1)*86400000).toISOString().slice(0,10),start:ctx.start+i*86400000,end:ctx.end+i*86400000}));
+ const c=createAutonomous({read:()=>s,write:v=>{s=v},context:async()=>cs,prepare:async()=>prepared('Art '+(++seq),String(seq).padStart(64,'a')),publish:async v=>published.push(structuredClone(v)),clock:()=>now,model});
  for(let i=0;i<7;i++)await c.tick();
- assert.equal(s.enabled,false);assert.equal(s.plans.length,7);assert.equal((await c.status()).calendar.length,30);
+ assert.equal(s.enabled,false);assert.equal(s.plans.length,7);assert.equal(new Set(s.plans.map(p=>p.assetSha)).size,7);assert.equal((await c.status()).calendar.length,30);
  assert.equal(published.at(-1).enabled,false);await c.enable(true);await c.stop();assert.equal(s.holdUntil,ctx.end);
  await c.enable(false);assert.equal(s.plans.length,7);assert.equal(published.at(-1).enabled,false);
 });
@@ -50,4 +50,18 @@ test('uniform artwork still yields a valid moving loop',()=>{
   const a=closeLoop([animateArt(scene,{motion:'static',colors:['#ff0000','#00ff00']})]);
   assert.ok(new Set(a.frames).size>1);assert.equal(a.frames[0],a.frames.at(-1));
  }
+});
+
+test('holiday-specific palettes contain required colors and exclude unrelated colors',()=>{
+ const p=validatedPlan({...answer,colors:['#ff69b4','#3498db','#e88333']},ctx);
+ assert.ok(pertinentPalette(p,p.colors));assert.ok(!p.colors.includes('#ff69b4'));assert.ok(!p.colors.includes('#3498db'));
+ for(const [id,name,colors] of [['observance-breast-cancer','Breast Cancer Awareness Month',['#ff69b4','#ffffff']],['observance-independence','Independence Day',['#ff0000','#ffffff','#0055ff']],['observance-halloween','Halloween',['#ff6600','#800080']]]){
+   const c={...ctx,candidates:[{id,name}]},q=validatedPlan({...answer,eventId:id,colors:['#123456','#abcdef']},c);assert.ok(pertinentPalette(q,q.colors));assert.ok(pertinentPalette({id,name},colors));
+ }
+});
+test('duplicate existing animation is automatically replaced without changing other night',async()=>{
+ const p=validatedPlan(answer,ctx),other={...ctx,night:'2026-12-01',start:ctx.start+86400000,end:ctx.end+86400000};
+ let s={enabled:false,revision:0,plans:[{...p,assetSha:sha,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']},{...p,night:other.night,start:other.start,end:other.end,assetSha:sha,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']}]};
+ const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx,other],prepare:async p=>{assert.ok(p.excludeAssetShas.includes(sha));assert.ok(p.excludeArtworkIds.includes('tree'));return prepared('Snowman','b'.repeat(64))},publish:async()=>{},clock:()=>now,model});
+ await c.tick();assert.equal(s.plans[0].assetSha,sha);assert.equal(s.plans[1].assetSha,'b'.repeat(64));assert.equal(s.enabled,false);
 });
