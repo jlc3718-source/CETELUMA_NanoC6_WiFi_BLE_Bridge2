@@ -20,19 +20,26 @@ test('40x40 animation closes seamlessly, has actual motion and fits frame limits
  assert.ok(a.frames.length<=24);assert.equal(a.frames[0],a.frames.at(-1));assert.ok(new Set(a.frames).size>1);
  assert.ok(a.frames.every(f=>Buffer.from(f,'base64').length===6400));assert.throws(()=>decodeGif40(Buffer.from('not GIF')));
 });
-test('enable, plan, stop tonight, future plan, disable: independent durable state',async()=>{
- let s, published=[],time=now;
- const c=createAutonomous({read:()=>s,write:v=>{s=v},context:async()=>[ctx,{...ctx,night:'2026-12-01',start:ctx.start+86400000,end:ctx.end+86400000}],prepare:async()=>({sha256:sha,name:'Tree',source:'Library'}),publish:async v=>{published.push(structuredClone(v))},clock:()=>time,model});
- assert.equal((await c.status()).enabled,false);
- await c.enable(true);
- for(let i=0;i<30&&!s.plans.length;i++)await new Promise(r=>setTimeout(r,5));
- assert.equal(s.plans[0].assetSha,sha);await c.stop();assert.equal(s.holdUntil,ctx.end);
- await c.tick();assert.ok(s.plans.some(p=>p.night==='2026-12-01'));
- await c.enable(false);assert.equal(s.enabled,false);assert.equal(s.plans.length,0);assert.equal(published.at(-1).enabled,false);
+const prepared=(name='Tree',sha256=sha)=>({sha256,name,source:'Library',animationPreview:['frame1','frame2'],animationDelays:[180,180]});
+test('seven nights prepared while disabled, enable and disable retain all shows',async()=>{
+ let s,published=[];const cs=Array.from({length:30},(_,i)=>({...ctx,night:new Date(now+(i-1)*86400000).toISOString().slice(0,10),start:ctx.start+i*86400000,end:ctx.end+i*86400000}));
+ const c=createAutonomous({read:()=>s,write:v=>{s=v},context:async()=>cs,prepare:async()=>prepared(),publish:async v=>published.push(structuredClone(v)),clock:()=>now,model});
+ for(let i=0;i<7;i++)await c.tick();
+ assert.equal(s.enabled,false);assert.equal(s.plans.length,7);assert.equal((await c.status()).calendar.length,30);
+ assert.equal(published.at(-1).enabled,false);await c.enable(true);await c.stop();assert.equal(s.holdUntil,ctx.end);
+ await c.enable(false);assert.equal(s.plans.length,7);assert.equal(published.at(-1).enabled,false);
 });
-test('disable while model is thinking cannot commit or play stale plan',async()=>{
- let s,resolve,prepared=0;const p=new Promise(r=>{resolve=r});
- const c=createAutonomous({read:()=>s,write:v=>{s=v},context:async()=>[ctx],prepare:async()=>{prepared++;return {sha256:sha}},publish:async()=>{},clock:()=>now,model:{...model,completion:()=>p}});
- await c.enable(true);await c.enable(false);resolve({choices:[{message:{content:JSON.stringify(answer)}}]});
- await new Promise(r=>setTimeout(r,20));assert.equal(prepared,0);assert.equal(s.enabled,false);assert.equal(s.plans.length,0);
+test('regeneration replaces only one night and retains the old show until ready',async()=>{
+ let s,seq=0;const cs=[ctx,{...ctx,night:'2026-12-01',start:ctx.start+86400000,end:ctx.end+86400000}];
+ const m={...model,completion:async({messages})=>({choices:[{message:{content:JSON.stringify(JSON.parse(messages[1].content).rejected?{...answer,subject:'Snowman',colors:['#ffffff','#0000ff']}:answer)}}]})};
+ const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>cs,prepare:async()=>prepared('Art '+seq,String(++seq).repeat(64)),publish:async()=>{},clock:()=>now,model:m});
+ await c.tick();await c.tick();const other=s.plans[1].assetSha,old=s.plans[0].assetSha;
+ await c.regenerate(ctx.night);for(let i=0;i<40&&s.regenerate[ctx.night];i++)await new Promise(r=>setTimeout(r,5));
+ assert.notEqual(s.plans[0].assetSha,old);assert.equal(s.plans[1].assetSha,other);assert.equal(s.enabled,false);
+});
+test('disabling during planning allows preparation but never grants playback authority',async()=>{
+ let s,resolve;const p=new Promise(r=>resolve=r),published=[];
+ const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx],prepare:async()=>prepared(),publish:async v=>published.push(v),clock:()=>now,model:{...model,completion:()=>p}});
+ const running=c.tick();await c.enable(true);await c.enable(false);resolve({choices:[{message:{content:JSON.stringify(answer)}}]});await running;
+ assert.equal(s.enabled,false);assert.equal(s.plans.length,1);assert.equal(published.at(-1).enabled,false);
 });
