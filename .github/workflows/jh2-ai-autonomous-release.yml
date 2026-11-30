@@ -30,13 +30,13 @@ jobs:
           B="$RELEASE/backup"
           S="$RELEASE/staged"
           mkdir -p "$B/web" "$B/core" "$S/web" "$S/core"
-          gateway=(server.mjs curtain_bridge.mjs night_resolver.mjs web/anderson_home.html web/v3_mockup.js web/ai-home.js)
-          new=(ai_home_autonomous.mjs ai_home_gateway_adapter.mjs ai_home_gateway_authority.mjs)
+          gateway=(server.mjs curtain_bridge.mjs night_resolver.mjs web/anderson_home.html web/v3_mockup.js web/ai-home.js web/curtain.js)
+          new=(ai_home_autonomous.mjs ai_home_gateway_adapter.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs)
           for f in "${gateway[@]}" local_ai.mjs; do sudo -n docker cp "$G:/app/$f" "$B/$f"; done
           installed=0
           if sudo -n docker exec "$G" test -e /app/ai_home_autonomous.mjs; then
             installed=1
-            for f in "${new[@]}"; do sudo -n docker cp "$G:/app/$f" "$B/$f"; done
+            for f in "${new[@]}"; do if sudo -n docker exec "$G" test -e "/app/$f";then sudo -n docker cp "$G:/app/$f" "$B/$f";fi; done
           fi
           sudo -n docker cp "$C:/app/dist/server.js" "$B/core/server.js"
           sudo -n chown -R "$(id -u):$(id -g)" "$B"
@@ -44,6 +44,7 @@ jobs:
           cp "$SOURCE/autonomous.mjs" "$S/ai_home_autonomous.mjs"
           cp "$SOURCE/gateway-adapter.mjs" "$S/ai_home_gateway_adapter.mjs"
           cp "$SOURCE/gateway-authority.mjs" "$S/ai_home_gateway_authority.mjs"
+          cp "$SOURCE/vision-review.mjs" "$S/ai_home_vision_review.mjs"
           cp "$SOURCE/autonomous.test.mjs" "$S/autonomous.test.mjs"
           cp "$SOURCE/dashboard.js" "$S/web/ai-home.js"
           if [ "$installed" = 0 ]; then
@@ -64,6 +65,21 @@ jobs:
           patch('web/anderson_home.html','.aihColors{display:flex;gap:5px}', '.aihColors{display:flex;gap:5px}.aihRegen{min-height:40px;text-align:left}.aihCard[data-pending=true]{opacity:.85}.aihPreview{width:110px;height:110px}')
           PY
           fi
+          python3 - "$S" <<'PY'
+          import sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          def edit(path, pairs):
+              f=p/path;s=f.read_text()
+              for old,new in pairs:
+                  if old not in s:
+                      if new in s:continue
+                      raise RuntimeError('Missing screen-test anchor '+path+': '+old[:80])
+                  s=s.replace(old,new)
+              f.write_text(s)
+          edit('web/curtain.js',[('length:87','length:51'),('id<88;id++','id<51;id++'),('id<0||id>87','id<0||id>50')])
+          edit('server.mjs',[('id<0||id>87','id<0||id>50'),('if(id>87||bytes.length','if(id>50)continue;\n    if(bytes.length'),('WHERE effect_type=?','WHERE effect_type=? AND effect_id BETWEEN 0 AND 50'),('[0-9]|[1-7][0-9]|8[0-6]','[0-9]|[1-4][0-9]|50'),('[0-9]|[1-7][0-9]|8[0-7]','[0-9]|[1-4][0-9]|50')])
+          edit('curtain_bridge.mjs',[("int(p.id,0,87)","int(p.id,0,50)"),("Only captured E-0 through E-87","Only captured E-0 through E-50"),('[0-9]|[1-7][0-9]|8[0-6]','[0-9]|[1-4][0-9]|50')])
+          PY
           mkdir "$RELEASE/runtime"
           sudo -n docker exec "$G" sh -c 'cd /app && tar -cf - -- *.mjs shared curtain_transport' | tar -xf - -C "$RELEASE/runtime"
           cp "$S/curtain_bridge.mjs" "$RELEASE/runtime/curtain_bridge.mjs"
@@ -79,6 +95,7 @@ jobs:
           run_test --test /stage/autonomous.test.mjs
           cp "$S/ai_home_autonomous.mjs" "$RELEASE/runtime/ai_home_autonomous.mjs"
           cp "$S/ai_home_gateway_adapter.mjs" "$RELEASE/runtime/ai_home_gateway_adapter.mjs"
+          cp "$S/ai_home_vision_review.mjs" "$RELEASE/runtime/ai_home_vision_review.mjs"
           cat > "$S/catalog-test.mjs" <<'NODEJS'
           import assert from 'node:assert/strict';
           import {DatabaseSync} from 'node:sqlite';
@@ -95,6 +112,29 @@ jobs:
           console.log('Unified catalog: source classification, factory lookup, palette matching and cross-source ranking passed.');
           NODEJS
           run_test /stage/catalog-test.mjs
+          cat > "$S/vision-test.mjs" <<'NODEJS'
+          import assert from 'node:assert/strict';
+          import {DatabaseSync} from 'node:sqlite';
+          import {frameMetrics,contactSheet,interpretCaption,createVisionReview} from '/runtime/ai_home_vision_review.mjs';
+          const a=Buffer.alloc(6400),b=Buffer.alloc(6400);
+          for(let i=0;i<a.length;i+=4){a[i]=255;a[i+3]=255;b[i+1]=255;b[i+3]=255}
+          assert.equal(frameMetrics([a,b]).motion,'High motion');
+          assert.deepEqual(frameMetrics([a,b]).colors,['red','green']);
+          assert.equal(contactSheet([a,b]).readUInt32BE(16),328);
+          assert.equal(interpretCaption('A Christmas tree with ornaments').holiday,'Christmas');
+          const db=new DatabaseSync(':memory:');
+          db.exec("CREATE TABLE curtain_factory_gifs(effect_id INTEGER,frame_count INTEGER,sha256 TEXT,gif BLOB);CREATE TABLE curtain_internet_art(id TEXT,sha256 TEXT,source TEXT,name TEXT,kind TEXT,frame_count INTEGER,parent_sequence TEXT);CREATE TABLE curtain_funimada_optimization(id TEXT);CREATE TABLE curtain_internet_hidden_gallery(id TEXT);CREATE TABLE curtain_internet_to_import(id TEXT,state TEXT)");
+          const v=createVisionReview({db});const sha='a'.repeat(64),testSha='b'.repeat(64);
+          db.prepare('INSERT INTO curtain_factory_gifs VALUES(?,?,?,?)').run(50,3,sha,Buffer.alloc(1));db.prepare('INSERT INTO curtain_factory_gifs VALUES(?,?,?,?)').run(51,3,testSha,Buffer.alloc(1));
+          const analysis={label:'AI tree',holiday:'Christmas',confidence:'medium'};
+          db.prepare('INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,updated) VALUES(?,?,?,?,?)').run(sha,'factory-50','SmartDawn',JSON.stringify(analysis),1);
+          assert.equal(v.status().total,1);assert.equal(v.status().pending,1);
+          v.review({sha,action:'correct',label:'Confirmed tree',holiday:'Christmas'});
+          assert.equal(createVisionReview({db}).lookup(sha).label,'Confirmed tree');assert.equal(v.status().confirmed,1);
+          v.review({sha,action:'reject'});assert.equal(v.lookup(sha).review,'rejected');
+          console.log('Vision contact sheet, frame analysis, persistent review and screen-test exclusion passed.');
+          NODEJS
+          run_test /stage/vision-test.mjs
           echo '=== Real model and actual Nano compiler qualification ==='
           cat > "$S/live-model-test.mjs" <<'NODEJS'
           import assert from 'node:assert/strict';
@@ -145,7 +185,7 @@ jobs:
           done
           test "$(sudo -n docker exec "$C" sha256sum /app/dist/server.js|awk '{print $1}')" = "$(sha256sum "$B/core/server.js"|awk '{print $1}')"
           for f in "${new[@]}"; do
-            if [ "$installed" = 1 ]; then
+            if [ -f "$B/$f" ]; then
               test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$B/$f"|awk '{print $1}')"
             elif sudo -n docker exec "$G" test -e "/app/$f";then echo "Unexpected existing module $f";exit 1;fi
           done
@@ -158,9 +198,9 @@ jobs:
             echo 'Restoring previous production release.'
             for f in "${gateway[@]}";do sudo -n docker cp "$B/$f" "$G:/app/$f";done
             if [ "$installed" = 1 ]; then
-              for f in "${new[@]}";do sudo -n docker cp "$B/$f" "$G:/app/$f";done
+              for f in "${new[@]}";do if [ -f "$B/$f" ];then sudo -n docker cp "$B/$f" "$G:/app/$f";else sudo -n docker exec --user 0 "$G" rm -f "/app/$f";fi;done
             else
-              sudo -n docker exec --user 0 "$G" rm -f /app/ai_home_autonomous.mjs /app/ai_home_gateway_adapter.mjs /app/ai_home_gateway_authority.mjs
+              sudo -n docker exec --user 0 "$G" rm -f /app/ai_home_autonomous.mjs /app/ai_home_gateway_adapter.mjs /app/ai_home_gateway_authority.mjs /app/ai_home_vision_review.mjs
             fi
             sudo -n docker cp "$B/core/server.js" "$C:/app/dist/server.js"
             sudo -n docker restart "$C" >/dev/null
@@ -188,6 +228,8 @@ jobs:
           for f in "${gateway[@]}" "${new[@]}";do test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$S/$f"|awk '{print $1}')";done
           test "$(sudo -n docker exec "$C" sha256sum /app/dist/server.js|awk '{print $1}')" = "$(sha256sum "$S/core/server.js"|awk '{print $1}')"
           curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance");print("Nextcloud healthy")'
+          # The excluded GIF rows remain in the private database for rollback,
+          # but no application catalog, review queue or playback route exposes them.
           success=1
           echo "AUTONOMOUS AI HOME RELEASE INSTALLED: $RELEASE"
           echo 'Device acceptance remains separate from server-side model and scheduler tests.'
