@@ -53,7 +53,7 @@ jobs:
           for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}}catch{}
           const examples=[];
           for(const p of paths){let db;try{
-            db=new DatabaseSync(p,{readOnly:true});
+            db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=3000; PRAGMA query_only=ON');
             if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get())continue;
             for(const [expected,patterns] of [['Pot of gold',['%pot%gold%','%gold%pot%']],['Shamrock',['%clover%','%shamrock%']],['Christmas tree',['%christmas%tree%','%xmas%tree%']]]){
               if(examples.some(e=>e.expected===expected))continue;
@@ -63,7 +63,7 @@ jobs:
                 if(examples.some(e=>e.expected===expected))break;
               }
             }
-          }finally{db?.close()}}
+          }catch(e){console.log('Skipping unavailable catalog database:',e.code||e.name);}finally{try{db?.close()}catch{}}}
           const fixtures=['Pot of gold','Shamrock','Christmas tree'];
           for(const expected of fixtures){
             if(examples.some(x=>x.expected===expected))continue;
