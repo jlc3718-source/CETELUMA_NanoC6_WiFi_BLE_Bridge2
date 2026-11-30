@@ -61,7 +61,7 @@ export async function seeAnimation(sheet){
 }
 export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  db.exec("CREATE TABLE IF NOT EXISTS ai_home_vision_v1 (sha TEXT PRIMARY KEY,asset_id TEXT NOT NULL,source TEXT NOT NULL,analysis TEXT NOT NULL,review TEXT NOT NULL DEFAULT 'pending',user_label TEXT,user_holiday TEXT,updated INTEGER NOT NULL)");
- let busy=false,next=0,lastError=null;
+ let busy=false,next=0,lastError=null;const requested=new Set();
  function inventory(){
   const f=db.prepare("SELECT 'factory-'||effect_id id,sha256 sha,'SmartDawn' source, 'SmartDawn E-'||effect_id name FROM curtain_factory_gifs WHERE frame_count>1").all();
   const i=db.prepare("SELECT a.id,a.sha256 sha,CASE WHEN f.id IS NOT NULL OR lower(a.source||' '||a.name) LIKE '%funimada%' THEN 'Funimada' ELSE 'Internet Art' END source,a.name FROM curtain_internet_art a LEFT JOIN curtain_funimada_optimization f ON f.id=a.id WHERE a.kind='gif' AND a.frame_count>1 AND a.parent_sequence IS NULL AND a.id NOT IN (SELECT id FROM curtain_internet_hidden_gallery) AND a.id NOT IN (SELECT id FROM curtain_internet_to_import WHERE state='pending')").all();
@@ -82,14 +82,15 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   if(busy||clock()<next)return;busy=true;let item;
   try{
    const all=inventory(),done=new Set(db.prepare('SELECT sha FROM ai_home_vision_v1').all().map(x=>x.sha));
-   item=all.find(x=>!done.has(x.sha));if(!item)return;
+   item=all.find(x=>requested.has(x.sha))||all.find(x=>!done.has(x.sha));if(!item)return;
    const bytes=bytesFor(item);if(!bytes||hash(bytes)!==item.sha)throw Error('Source asset changed');
    const a=decodeGif40(bytes,8),metrics=frameMetrics(a.frames);
    const result=await infer(contactSheet(a.frames));
-   if(rowFor(item.sha)?.review==='confirmed')return;
+   const previous=rowFor(item.sha);if(previous?.review==='confirmed'&&!requested.has(item.sha))return;
    const preview=a.frames.map(f=>'data:image/png;base64,'+encode40PNG(f).toString('base64'));
    const analysis={...result,...metrics,preview,delays:a.delays,model:MODEL,originalName:item.name};
-   db.prepare("INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,updated) VALUES(?,?,?,?,?) ON CONFLICT(sha) DO NOTHING").run(item.sha,item.id,item.source,JSON.stringify(analysis),clock());
+   db.prepare("INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,updated) VALUES(?,?,?,?,?) ON CONFLICT(sha) DO UPDATE SET analysis=excluded.analysis,updated=excluded.updated WHERE ai_home_vision_v1.review!='confirmed'").run(item.sha,item.id,item.source,JSON.stringify(analysis),clock());
+   requested.delete(item.sha);
    lastError=null;next=clock()+60000;
   }catch(e){
    lastError=clean(e.message,150);next=clock()+300000;
@@ -102,7 +103,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  function review(input){
   const sha=String(input?.sha||''),action=input?.action;if(!SHA.test(sha))throw fail('Invalid animation');
   const a=lookup(sha);if(!a)throw fail('Animation has not been analyzed',404);
-  if(action==='reanalyze'){db.prepare('DELETE FROM ai_home_vision_v1 WHERE sha=?').run(sha);next=0;return;}
+  if(action==='reanalyze'){if(a.confirmed)throw fail('Confirmed labels are retained');requested.add(sha);next=0;return;}
   if(action==='reject'){db.prepare("UPDATE ai_home_vision_v1 SET review='rejected',updated=? WHERE sha=?").run(clock(),sha);return;}
   if(action==='confirm'||action==='correct'){
    const label=action==='correct'?clean(input.label):a.label,holiday=action==='correct'?clean(input.holiday,80):a.holiday;
@@ -114,7 +115,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  function status(){
   const all=inventory(),total=all.length,known=new Set(all.map(a=>a.sha)),rows=db.prepare("SELECT sha,review FROM ai_home_vision_v1 ORDER BY updated DESC").all().filter(x=>known.has(x.sha));
   const pending=rows.filter(x=>x.review==='pending');
-  return {total,analyzed:rows.length,confirmed:rows.filter(x=>x.review==='confirmed').length,pending:pending.length,busy,lastError,model:MODEL,items:pending.slice(0,5).map(x=>lookup(x.sha)).filter(Boolean)};
+  return {total,analyzed:rows.length,confirmed:rows.filter(x=>x.review==='confirmed').length,pending:pending.length,busy,lastError,model:MODEL,items:pending.slice(0,5).map(x=>({...lookup(x.sha),reanalyzing:requested.has(x.sha)}))};
  }
  return {tick,lookup,review,status};
 }
