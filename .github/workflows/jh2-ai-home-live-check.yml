@@ -40,13 +40,19 @@ jobs:
               found=true;
               const meta=k=>{try{return JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
               const a=meta('aiHomeAuthorityV2');
-              console.log('AI state:',JSON.stringify({enabled:a?.enabled,revision:a?.revision,publishedRevision:a?.publishedRevision,calendarDays:a?.calendar?.length,preparedNights:a?.plans?.length,planningStatus:a?.status,lastError:a?.lastError?.slice(0,120)}));
+              console.log('AI state:',JSON.stringify({enabled:a?.enabled,revision:a?.revision,publishedRevision:a?.publishedRevision,calendarDays:a?.calendar?.length,preparedNights:a?.plans?.length,planningStatus:a?.status,regenerationPending:Object.keys(a?.regenerate||{}),lastError:a?.lastError?.slice(0,120)}));
               for(const plan of a?.plans||[]){
                 const col=db.prepare('PRAGMA table_info(curtain_assets)').all().find(x=>x.pk===1)?.name; const row=col&&/^[a-zA-Z_]+$/.test(col)?db.prepare('SELECT count(*) AS n FROM curtain_assets WHERE '+col+'=?').get(plan.assetSha):{n:0};
-                console.log('Plan:',JSON.stringify({night:plan.night,theme:plan.theme,frames:plan.animationPreview?.length,colors:plan.colors,assetPresent:row.n===1}));
+                console.log('Plan:',JSON.stringify({night:plan.night,theme:plan.theme,frames:plan.animationPreview?.length,colors:plan.colors,assetPresent:row.n===1,sha:plan.assetSha?.slice(0,12),artwork:plan.artwork?.slice(0,150)}));
               }
               console.log('Relevant status keys:',db.prepare('SELECT key FROM meta').all().map(x=>x.key).filter(k=>/nano|heartbeat|lastseen|status|device|relay/i.test(k)).join(', '));
-              console.log('Curtain-related tables:',tables.filter(x=>/curtain|nano|device/.test(x)).join(', '));
+              const cols=db.prepare('PRAGMA table_info(curtain_meta)').all().map(x=>x.name);
+              if(cols.includes('key')&&cols.includes('value')){
+                const get=k=>{try{return JSON.parse(db.prepare('SELECT value FROM curtain_meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
+                const seen=get('lastSeen'),st=get('status');
+                console.log('Nano report:',JSON.stringify({lastSeen:seen,ageSeconds:typeof seen==='number'?Math.round((Date.now()-seen)/1000):null,connected:st?.curtain?.connected??st?.connected,firmware:st?.firmwareVersion??st?.version,controllerConnected:st?.controller?.connected,authorityEnabled:get('aiHomeAuthorityV2')?.enabled,authorityRevision:get('aiHomeAuthorityV2')?.revision}));
+                console.log('Curtain metadata keys:',db.prepare('SELECT key FROM curtain_meta').all().map(x=>x.key).filter(k=>/status|lastSeen|firmware|version|playback/i.test(k)).join(', '));
+              }
               const bridge=fs.readFileSync('/app/curtain_bridge.mjs','utf8');
               const i=bridge.indexOf('function status(');
               if(i>=0)console.log('Bridge status references:',[...bridge.slice(i,i+5000).matchAll(/get\(['"]([^'"]+)['"]/g)].map(m=>m[1]).slice(0,35).join(', '));
