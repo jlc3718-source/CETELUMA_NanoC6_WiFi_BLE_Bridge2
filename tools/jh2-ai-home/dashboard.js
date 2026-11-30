@@ -10,7 +10,36 @@ async function api(op,input){
 }
 const fmt=x=>new Date(x).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
 const day=x=>new Date(x+'T12:00:00').toLocaleDateString([],{weekday:'long',month:'short',day:'numeric'});
+
+let reviewKey='',reviewTimers=[],reviewBusy=false;
+function drawReview(v){
+ const panel=by('aihReview');if(!panel||!v)return;
+ const info=by('aihReviewStatus');
+ text(info,v.analyzed+' / '+v.total+' analyzed · '+v.confirmed+' confirmed · '+v.pending+' awaiting review'+(v.busy?' · Analyzing animation…':'')+(v.lastError?' · '+v.lastError:''));
+ const key=JSON.stringify(v.items);if(key===reviewKey)return;reviewKey=key;
+ reviewTimers.forEach(clearTimeout);reviewTimers=[];
+ const list=by('aihReviewItems');list.replaceChildren();
+ if(!v.items?.length){list.append(element('p','sub','No labels waiting for review. New animations are analyzed automatically.'));return}
+ for(const a of v.items){
+  const card=element('article','aihCard'),row=element('div','aihCardTop'),details=element('div');
+  details.append(element('div','aihDate',a.source+' · '+a.originalName),element('h3','',a.label),element('p','sub','Holiday: '+a.holiday+' · Confidence: '+a.confidence),element('p','sub',(a.colors||[]).join(', ')+' · '+(a.motion||'')));
+  row.append(details);
+  const frames=(a.preview||[]).filter(x=>/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(x));
+  if(frames.length){const img=element('img','aihPreview');img.src=frames[0];img.alt='Actual animation under review';row.append(img);let i=0;const advance=()=>{if(!img.isConnected)return;i=(i+1)%frames.length;img.src=frames[i];reviewTimers.push(setTimeout(advance,Math.max(100,Number(a.delays?.[i])||180)));if(reviewTimers.length>80)reviewTimers=reviewTimers.slice(-40)};reviewTimers.push(setTimeout(advance,180))}
+  card.append(row,element('p','sub',a.description||''));
+  const fields=element('div');fields.style.display='grid';fields.style.gap='8px';fields.hidden=true;
+  const label=element('input');label.type='text';label.maxLength=120;label.value=a.label;label.setAttribute('aria-label','Correct animation label');
+  const holiday=element('input');holiday.type='text';holiday.maxLength=80;holiday.value=a.holiday;holiday.setAttribute('aria-label','Correct holiday');fields.append(label,holiday);
+  const buttons=element('div');buttons.style.display='flex';buttons.style.flexWrap='wrap';buttons.style.gap='6px';
+  const btn=(name,fn)=>{const b=element('button','btn',name);b.type='button';b.addEventListener('click',fn);buttons.append(b);return b};
+  const send=async(action,extra={})=>{if(reviewBusy)return;reviewBusy=true;for(const b of buttons.children)b.disabled=true;try{draw(await api('vision-review',{sha:a.sha,action,...extra}));}catch(e){text(info,e.message);for(const b of buttons.children)b.disabled=false}finally{reviewBusy=false}};
+  btn('Confirm',()=>send('confirm'));btn('Correct',()=>{if(fields.hidden){fields.hidden=false;label.focus();return}send('correct',{label:label.value,holiday:holiday.value})});btn('Reanalyze',()=>send('reanalyze'));btn('Reject',()=>send('reject'));
+  card.append(fields,buttons);list.append(card);
+ }
+}
+
 function draw(s){
+ drawReview(s.vision);
  state=s;
  text(by('aihState'),s.enabled?'AI ENABLED':'AI DISABLED');by('aihState').dataset.on=String(s.enabled);
  text(by('aihToggle'),s.enabled?'ON':'OFF');by('aihToggle').setAttribute('aria-checked',String(s.enabled));by('aihToggle').disabled=busy||!s.authorityReady&&!s.enabled;
@@ -56,6 +85,7 @@ async function action(op,input){
 }
 function init(){
  if(!by('aihToggle'))return;
+ if(!by('aihReview')){const section=element('section','aihCard');section.id='aihReview';const status=element('p','sub','Checking local vision…');status.id='aihReviewStatus';const items=element('div','aihPlans');items.id='aihReviewItems';section.append(element('h3','','AI Animation Review'),element('p','sub','Optional: confirm or correct labels. Your corrections override AI suggestions.'),status,items);by('aiHomeDashboard').append(section);}
  by('aihToggle').addEventListener('click',()=>action('enable',{enabled:!state?.enabled}));
  by('aihStop').addEventListener('click',()=>action('stop',{}));
  const p=page();new MutationObserver(()=>{if(p.classList.contains('active'))void refresh()}).observe(p,{attributes:true,attributeFilter:['class']});
