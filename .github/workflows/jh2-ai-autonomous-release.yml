@@ -42,10 +42,14 @@ jobs:
           cp "$SOURCE/autonomous.test.mjs" "$S/autonomous.test.mjs"
           cp "$SOURCE/dashboard.js" "$S/web/ai-home.js"
           python3 "$SOURCE/patch-live.py" "$S"
+          mkdir "$RELEASE/runtime"
+          sudo -n docker exec "$G" sh -c 'cd /app && tar -cf - -- *.mjs shared curtain_transport' | tar -xf - -C "$RELEASE/runtime"
+          cp "$S/curtain_bridge.mjs" "$RELEASE/runtime/curtain_bridge.mjs"
+          cp "$S/night_resolver.mjs" "$RELEASE/runtime/night_resolver.mjs"
           IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$G")"
           CORE_IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$C")"
           NODE="$(sudo -n docker exec "$G" sh -c 'command -v node')"
-          run_test(){ sudo -n docker run --rm --user 0:0 --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" "$@"; }
+          run_test(){ sudo -n docker run --rm --user 0:0 --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" --mount "type=bind,source=$RELEASE/runtime,target=/runtime,readonly" "$IMAGE" "$@"; }
           for f in "${gateway[@]}" "${new[@]}"; do
             case "$f" in *.js|*.mjs) run_test --check "/stage/$f";; esac
           done
@@ -56,7 +60,7 @@ jobs:
           import assert from 'node:assert/strict';
           import {creativePlan,animateArt,closeLoop,calendarObservances} from './ai_home_autonomous.mjs';
           import {createLocalAI} from './local_ai.mjs';
-          import {compileAssetAsync} from '/app/curtain_asset.mjs';
+          import {compileAssetAsync} from '/runtime/curtain_asset.mjs';
           const model=createLocalAI({url:'http://127.0.0.1:11434'});
           assert.equal((await model.status()).ok,true);
           const day={year:2026,month:12,day:1};
@@ -75,7 +79,7 @@ jobs:
           cat > "$S/bridge-test.mjs" <<'NODEJS'
           import assert from 'node:assert/strict';
           import {DatabaseSync} from 'node:sqlite';
-          import {createCurtainBridge} from '/app/curtain_bridge.mjs';
+          import {createCurtainBridge} from '/runtime/curtain_bridge.mjs';
           import {animateArt,closeLoop} from '/stage/ai_home_autonomous.mjs';
           const db=new DatabaseSync(':memory:');
           db.exec('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);CREATE TABLE IF NOT EXISTS curtain_internet_shows(id TEXT PRIMARY KEY,name TEXT,items_json TEXT);');
@@ -93,7 +97,7 @@ jobs:
           console.log('Real bridge: stage, enable, exclusive authority, disable, and untouched schedules passed.');
           process.exit(0);
           NODEJS
-          sudo -n docker run --rm --user 0:0 --network none --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" --mount "type=bind,source=$S/curtain_bridge.mjs,target=/app/curtain_bridge.mjs,readonly" "$IMAGE" /stage/bridge-test.mjs
+          sudo -n docker run --rm --user 0:0 --network none --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" --mount "type=bind,source=$RELEASE/runtime,target=/runtime,readonly" "$IMAGE" /stage/bridge-test.mjs
           echo '=== Verify production file hashes unchanged since staging ==='
           for f in "${gateway[@]}"; do
             sudo -n docker exec "$G" sha256sum "/app/$f" | awk '{print $1}' > "$RELEASE/current.sha"
