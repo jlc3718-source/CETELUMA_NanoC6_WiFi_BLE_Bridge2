@@ -1,0 +1,111 @@
+name: Gemma 4 12B focused qualification recovery
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-gemma4-qualification.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  qualify:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 45
+    steps:
+      - name: Install and qualify Gemma 4 12B for vision and show planning
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=jason-home-2-web
+          if sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";process.exit(visionModel()==="gemma4:12b"&&preferredPlanningModel()==="gemma4:12b"?0:1)';then echo "Gemma already selected by production release";exit 0;fi
+          sudo -n docker exec "$G" node --input-type=module -e 'import {gemmaRequest} from "/app/ai_home_vision_review.mjs";if(typeof gemmaRequest!=="function")process.exit(1)'
+          avail="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+          disk="$(df -Pm / | awk 'NR==2{print $4}')"
+          echo "Preflight available RAM MiB=$avail free disk MiB=$disk"
+          test "$avail" -ge 8500
+          test "$disk" -ge 12000
+          sudo -n docker exec jh2-ai-llm ollama --version
+          if ! sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null 2>&1;then timeout 1200 sudo -n docker exec jh2-ai-llm ollama pull gemma4:12b;fi
+          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b
+          WATCH="$(mktemp)"
+          trap 'kill "$monitor" 2>/dev/null || true; rm -f "$WATCH"; sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true' EXIT
+          (
+            while true; do
+              m="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+              echo "$m" >> "$WATCH"
+              if [ "$m" -lt 1150 ];then echo 'Memory safety threshold exceeded; unloading Gemma';touch "$WATCH.failed";sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b || true;break;fi
+              sleep 2
+            done
+          ) &
+          monitor=$!
+          sudo -n docker exec -i "$G" node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          import {DatabaseSync} from 'node:sqlite';
+          import {decodeGif40,creativePlan,calendarObservances,animateArt,closeLoop,pertinentPalette} from '/app/ai_home_autonomous.mjs';
+          import {singleFrameImage,seeAnimation,gemmaRequest} from '/app/ai_home_vision_review.mjs';
+          import {createLocalAI} from '/app/local_ai.mjs';
+          import {compileAssetAsync} from '/app/curtain_asset.mjs';
+          const paths=new Set();
+          for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}}catch{}
+          const examples=[];
+          for(const p of paths){let db;try{
+            db=new DatabaseSync(p,{readOnly:true});
+            if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get())continue;
+            for(const [expected,patterns] of [['Pot of gold',['%pot%gold%','%gold%pot%']],['Shamrock',['%clover%','%shamrock%']],['Christmas tree',['%christmas%tree%','%xmas%tree%']]]){
+              if(examples.some(e=>e.expected===expected))continue;
+              for(const pattern of patterns){
+                const candidates=db.prepare("SELECT gif FROM curtain_internet_art WHERE kind='gif' AND frame_count>1 AND lower(name) LIKE ? LIMIT 25").all(pattern);
+                for(const row of candidates)try{examples.push({expected,image:singleFrameImage(decodeGif40(row.gif,8).frames),source:'catalog'});break}catch{}
+                if(examples.some(e=>e.expected===expected))break;
+              }
+            }
+          }finally{db?.close()}}
+          const fixtures=['Pot of gold','Shamrock','Christmas tree'];
+          for(const expected of fixtures){
+            if(examples.some(x=>x.expected===expected))continue;
+            const f=Buffer.alloc(6400);
+            const pixel=(x,y,r,g,b)=>{if(x<0||x>=40||y<0||y>=40)return;const i=(y*40+x)*4;f[i]=r;f[i+1]=g;f[i+2]=b;f[i+3]=255};
+            for(let y=0;y<40;y++)for(let x=0;x<40;x++){
+              if(expected==='Christmas tree'){
+                if(y>3&&y<32&&Math.abs(x-20)<(y-3)*.62)pixel(x,y,10,215,40);
+                if(y>=31&&y<=36&&Math.abs(x-20)<=3)pixel(x,y,150,90,40);
+                if(y>5&&y<30&&Math.abs(x-20)<(y-3)*.5&&(x+3*y)%19===0)pixel(x,y,255,200,30);
+              }else if(expected==='Shamrock'){
+                if([[14,13],[26,13],[20,7]].some(([cx,cy])=>(x-cx)**2+(y-cy)**2<63)||(y>17&&y<34&&Math.abs(x-(20-(y-18)*.22))<2))pixel(x,y,0,220,50);
+              }else{
+                if(y>=17&&y<=33&&((x-20)/13)**2+((y-23)/12)**2<1)pixel(x,y,60,48,80);
+                if(y>=16&&y<=18&&x>=7&&x<=33)pixel(x,y,125,90,45);
+                if(y>=10&&y<=17&&x>=9&&x<=31&&((x-20)/12)**2+((y-15)/6)**2<1)pixel(x,y,255,(x+y)%3===0?240:178,15);
+              }
+            }
+            examples.push({expected,image:singleFrameImage([f]),source:'synthetic fixture'});
+          }
+          let recognized=0;
+          for(const e of examples){
+            const start=Date.now(),v=await seeAnimation(e.image,{},'gemma4:12b');
+            console.log('Gemma vision:',e.source,e.expected,'=>',v.label,'seconds=',Math.round((Date.now()-start)/1000));
+            if(v.visualValid&&v.label===e.expected)recognized++;
+          }
+          console.log('Vision qualification:',recognized,'of',examples.length,'recognized;',examples.filter(e=>e.source==='catalog').length,'real catalog samples');
+          assert.ok(recognized>=2,'Gemma must recognize at least two independent known subjects');
+          const model=createLocalAI({url:'http://127.0.0.1:11434',model:'gemma4:12b',request:gemmaRequest});
+          assert.equal((await model.status()).ok,true);
+          const ctx={night:'2026-12-01',start:Date.UTC(2026,11,1,22),end:Date.UTC(2026,11,2,11),brightness:65,candidates:calendarObservances({year:2026,month:12,day:1})};
+          const plan=await creativePlan(ctx,model);assert.ok(pertinentPalette(plan,plan.colors));assert.ok(plan.subject);
+          console.log('Gemma structured show planning:',plan.event,plan.effect,plan.colors.join(' '));
+          const art=await model.art({prompt:'A recognizable Christmas tree centered on black 40x40 pixel art'});
+          assert.equal(art.sourceKind,'model','Gemma must produce model artwork rather than fallback');
+          const encoded=await compileAssetAsync(closeLoop([animateArt(art.scene,plan)]));assert.ok(encoded.frames<=24&&encoded.bytes.length<=102400);
+          console.log('Gemma artwork and Nano compiler qualification passed:',encoded.frames,encoded.bytes.length);
+          NODE
+          test ! -e "$WATCH.failed"
+          echo "Minimum available RAM MiB during benchmark: $(sort -n "$WATCH"|head -1)"
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          for c in jason-home jason-home-2-web;do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$c")" = true;done
+          sudo -n docker exec -u 0 "$G" node --input-type=module -e 'import fs from "node:fs"; const p="/app/ai_home_vision_model.json"; fs.writeFileSync(p+".tmp",JSON.stringify({model:"gemma4:12b",qualified:true,vision:"qualified by recovery benchmark",planning:true,art:true}),{mode:0o644});fs.renameSync(p+".tmp",p)'
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1);console.log("Gemma 4 12B selected for vision and planning")'
+          echo 'GEMMA 4 12B IMPLEMENTATION VERIFIED'
