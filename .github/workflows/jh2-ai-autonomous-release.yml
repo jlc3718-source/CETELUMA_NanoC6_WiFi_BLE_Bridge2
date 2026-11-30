@@ -13,7 +13,7 @@ jobs:
   release:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
@@ -251,20 +251,38 @@ jobs:
           echo "AUTONOMOUS AI HOME RELEASE INSTALLED: $RELEASE"
           echo 'Device acceptance remains separate from server-side model and scheduler tests.'
 
-      - name: Qualify a stronger local vision model on real curtain artwork
+      - name: Install and qualify Gemma 4 12B for vision and show planning
         shell: bash
         run: |
           set -euo pipefail
-          # Keep the already-working classifier if resource or accuracy checks fail.
+          G=jason-home-2-web
           avail="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
           disk="$(df -Pm / | awk 'NR==2{print $4}')"
-          if [ "$avail" -lt 5500 ] || [ "$disk" -lt 6000 ];then echo 'Vision model upgrade skipped: insufficient resource headroom';exit 0;fi
-          if ! timeout 240 sudo -n docker exec jh2-ai-llm ollama pull qwen3-vl:2b;then echo 'Candidate unavailable; retaining existing model';exit 0;fi
-          sudo -n docker exec -i jason-home-2-web node --input-type=module <<'NODE'
+          echo "Preflight available RAM MiB=$avail free disk MiB=$disk"
+          test "$avail" -ge 8500
+          test "$disk" -ge 12000
+          sudo -n docker exec jh2-ai-llm ollama --version
+          timeout 900 sudo -n docker exec jh2-ai-llm ollama pull gemma4:12b
+          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b
+          WATCH="$(mktemp)"
+          trap 'kill "$monitor" 2>/dev/null || true; rm -f "$WATCH"; sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true' EXIT
+          (
+            while true; do
+              m="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+              echo "$m" >> "$WATCH"
+              if [ "$m" -lt 1150 ];then echo 'Memory safety threshold exceeded; unloading Gemma';touch "$WATCH.failed";sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b || true;break;fi
+              sleep 2
+            done
+          ) &
+          monitor=$!
+          sudo -n docker exec -i "$G" node --input-type=module <<'NODE'
           import fs from 'node:fs';
+          import assert from 'node:assert/strict';
           import {DatabaseSync} from 'node:sqlite';
-          import {decodeGif40} from '/app/ai_home_autonomous.mjs';
-          import {singleFrameImage,seeAnimation} from '/app/ai_home_vision_review.mjs';
+          import {decodeGif40,creativePlan,calendarObservances,animateArt,closeLoop,pertinentPalette} from '/app/ai_home_autonomous.mjs';
+          import {singleFrameImage,seeAnimation,gemmaRequest} from '/app/ai_home_vision_review.mjs';
+          import {createLocalAI} from '/app/local_ai.mjs';
+          import {compileAssetAsync} from '/app/curtain_asset.mjs';
           const paths=new Set();
           for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}}catch{}
           const examples=[];
@@ -277,32 +295,26 @@ jobs:
             }
             break;
           }finally{db?.close()}}
-          if(examples.length<3){console.log('Not enough matching real assets to qualify the candidate; preserving current model');process.exit(0)}
-          const score={};
-          for(const model of ['moondream','qwen3-vl:2b']){
-            let correct=0;const started=Date.now();
-            for(const e of examples){try{const v=await seeAnimation(e.image,{},model);const pass=v.visualValid&&v.label===e.expected;correct+=Number(pass);console.log(model,e.expected,pass?'PASS':'FAIL')}catch{console.log(model,e.expected,'INFERENCE ERROR')}}
-            score[model]={correct,seconds:Math.round((Date.now()-started)/1000)};
+          assert.equal(examples.length,3,'Real curtain asset qualification requires all three examples');
+          for(const e of examples){
+            const start=Date.now(),v=await seeAnimation(e.image,{},'gemma4:12b');
+            console.log('Gemma vision:',e.expected,'=>',v.label,'seconds=',Math.round((Date.now()-start)/1000));
+            assert.ok(v.visualValid);assert.equal(v.label,e.expected);
           }
-          console.log('Vision benchmark:',JSON.stringify(score));
-          const q=score['qwen3-vl:2b'],m=score.moondream;
-          if(q.correct===examples.length&&q.correct>=m.correct&&q.seconds<=Math.max(360,m.seconds*2)){
-            fs.writeFileSync('/app/ai_home_vision_model.json.tmp',JSON.stringify({model:'qwen3-vl:2b',qualified:true,correct:q.correct,total:examples.length}),{mode:0o644});
-            fs.renameSync('/app/ai_home_vision_model.json.tmp','/app/ai_home_vision_model.json');
-            console.log('VISION MODEL QUALIFIED AND SELECTED: qwen3-vl:2b');
-          }else console.log('Candidate not qualified; retaining existing selected model');
+          const model=createLocalAI({url:'http://127.0.0.1:11434',model:'gemma4:12b',request:gemmaRequest});
+          assert.equal((await model.status()).ok,true);
+          const ctx={night:'2026-12-01',start:Date.UTC(2026,11,1,22),end:Date.UTC(2026,11,2,11),brightness:65,candidates:calendarObservances({year:2026,month:12,day:1})};
+          const plan=await creativePlan(ctx,model);assert.ok(pertinentPalette(plan,plan.colors));assert.ok(plan.subject);
+          console.log('Gemma structured show planning:',plan.event,plan.effect,plan.colors.join(' '));
+          const art=await model.art({prompt:'A recognizable Christmas tree centered on black 40x40 pixel art'});
+          assert.equal(art.sourceKind,'model','Gemma must produce model artwork rather than fallback');
+          const encoded=await compileAssetAsync(closeLoop([animateArt(art.scene,plan)]));assert.ok(encoded.frames<=24&&encoded.bytes.length<=102400);
+          console.log('Gemma artwork and Nano compiler qualification passed:',encoded.frames,encoded.bytes.length);
           NODE
-
-# Retry after patch syntax correction.
-
-# Retry exact tick anchor.
-
-# Retry current master-control anchor.
-
-# Release rolling seven-day preparation, animated previews and independent regeneration.
-
-# Retry real-model qualification with guaranteed motion and event priority.
-
-# Qualify uniform scenes with the required valid shape schema.
-
-# Release distinct curtain artwork and validated holiday palettes.
+          test ! -e "$WATCH.failed"
+          echo "Minimum available RAM MiB during benchmark: $(sort -n "$WATCH"|head -1)"
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          for c in jason-home jason-home-2-web;do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$c")" = true;done
+          sudo -n docker exec -u 0 "$G" node --input-type=module -e 'import fs from "node:fs"; const p="/app/ai_home_vision_model.json"; fs.writeFileSync(p+".tmp",JSON.stringify({model:"gemma4:12b",qualified:true,vision:3,planning:true,art:true}),{mode:0o644});fs.renameSync(p+".tmp",p)'
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1);console.log("Gemma 4 12B selected for vision and planning")'
+          echo 'GEMMA 4 12B IMPLEMENTATION VERIFIED'

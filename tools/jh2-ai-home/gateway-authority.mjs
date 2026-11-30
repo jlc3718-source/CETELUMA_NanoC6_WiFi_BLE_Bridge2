@@ -1,11 +1,14 @@
 import {createAutonomous,allowedCurtainPlan} from './ai_home_autonomous.mjs';
 import {makeContexts,makeAssetPreparer} from './ai_home_gateway_adapter.mjs';
-import {createVisionReview} from './ai_home_vision_review.mjs';
+import {createVisionReview,preferredPlanningModel,gemmaRequest} from './ai_home_vision_review.mjs';
 import {createLocalAI} from './local_ai.mjs';
 
 export function createGatewayAuthority({db,meta,put,config,location,relay,upstream,importPack,packs}){
  const key='aiHomeAuthorityV2';
- const model=createLocalAI({url:'http://127.0.0.1:11434'});
+ const fallback=createLocalAI({url:'http://127.0.0.1:11434'});
+ const gemma=createLocalAI({url:'http://127.0.0.1:11434',model:'gemma4:12b',request:gemmaRequest});
+ const primary=()=>preferredPlanningModel()==='gemma4:12b'?gemma:fallback;
+ const model={get model(){return preferredPlanningModel()},status:async()=>primary().status(),completion:async input=>primary().completion(input),art:async input=>primary().art(input)};
  const vision=createVisionReview({db});
  const prepare=makeAssetPreparer({db,relay,importPack,packs,vision});
  const director=createAutonomous({

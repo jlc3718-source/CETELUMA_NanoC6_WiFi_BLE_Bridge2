@@ -4,8 +4,39 @@ import {readFileSync} from 'node:fs';
 import {decodeGif40} from './ai_home_autonomous.mjs';
 import {encode40PNG} from './local_ai.mjs';
 
-const MODEL='moondream',CANDIDATE='qwen3-vl:2b';
-export function visionModel(){try{const x=JSON.parse(readFileSync('/app/ai_home_vision_model.json','utf8'));if(x.model===CANDIDATE&&x.qualified===true)return CANDIDATE}catch{}return MODEL}
+const MODEL='moondream',CANDIDATE='qwen3-vl:2b',GEMMA='gemma4:12b';
+export function visionModel(){try{const x=JSON.parse(readFileSync('/app/ai_home_vision_model.json','utf8'));if([CANDIDATE,GEMMA].includes(x.model)&&x.qualified===true)return x.model}catch{}return MODEL}
+export const preferredPlanningModel=()=>visionModel()===GEMMA?GEMMA:'qwen2.5:1.5b-instruct';
+let inferenceChain=Promise.resolve();
+export function gemmaInference(task){
+ const run=inferenceChain.then(async()=>{
+  const mem=Number(readFileSync('/proc/meminfo','utf8').match(/MemAvailable:\s+(\d+)/)?.[1]||0)/1024;
+  if(mem<8500)throw Error('Gemma 4 paused: insufficient available server RAM');
+  return task();
+ });
+ inferenceChain=run.catch(()=>{});return run;
+}
+export async function gemmaRequest(input,init={}){
+ const u=new URL(typeof input==='string'?input:input.url||String(input));
+ if(!/\/(?:api\/chat|api\/generate|v1\/chat\/completions)$/.test(u.pathname)||!init.body)return fetch(input,init);
+ let body;try{body=JSON.parse(init.body)}catch{return fetch(input,init)}
+ if(body.model!==GEMMA)return fetch(input,init);
+ return gemmaInference(async()=>{
+  const opts={...body.options,num_ctx:2048,num_thread:2,num_predict:Math.min(512,Number(body.options?.num_predict||body.max_tokens||body.max_completion_tokens)||400)};
+  if(u.pathname.endsWith('/v1/chat/completions')){
+   u.pathname='/api/chat';
+   const format=body.response_format?.json_schema?.schema||(body.response_format?.type==='json_object'?'json':undefined);
+   const native={model:GEMMA,messages:body.messages,format,stream:false,think:false,keep_alive:0,options:{...opts,temperature:body.temperature??0.2}};
+   const res=await fetch(u,{...init,signal:AbortSignal.timeout(420000),body:JSON.stringify(native)});
+   if(!res.ok)return res;
+   const x=await res.json();
+   return new Response(JSON.stringify({model:GEMMA,choices:[{message:{role:'assistant',content:x.message?.content||''},finish_reason:'stop'}],usage:{prompt_tokens:x.prompt_eval_count||0,completion_tokens:x.eval_count||0}}),{status:200,headers:{'content-type':'application/json'}});
+  }
+  const res=await fetch(u,{...init,signal:AbortSignal.timeout(420000),body:JSON.stringify({...body,stream:false,think:false,keep_alive:0,options:opts})});
+  const bytes=await res.arrayBuffer();
+  return new Response(bytes,{status:res.status,headers:{'content-type':'application/json'}});
+ });
+}
 const ANALYSIS_VERSION=2;
 const SHA=/^[a-f0-9]{64}$/;
 const clean=(v,n=120)=>String(v??'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,n);
@@ -101,7 +132,7 @@ export function singleFrameImage(frames){
  return png(w,w,rgb);
 }
 export async function seeAnimation(image,item={},selected=visionModel()){
- const r=await fetch('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:selected,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:0,options:{temperature:0,num_predict:32,num_thread:2,num_ctx:2048}}),signal:AbortSignal.timeout(180000)});
+ const r=await (selected===GEMMA?gemmaRequest:fetch)('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:selected,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:0,options:{temperature:0,num_predict:32,num_thread:2,num_ctx:2048}}),signal:AbortSignal.timeout(180000)});
  if(!r.ok)throw Error('Vision model HTTP '+r.status);const j=await r.json();return {...interpretCaption(j.response),visualModel:selected};
 }
 export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
