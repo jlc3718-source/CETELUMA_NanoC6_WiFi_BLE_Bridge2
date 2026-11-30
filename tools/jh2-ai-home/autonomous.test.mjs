@@ -61,7 +61,14 @@ test('holiday-specific palettes contain required colors and exclude unrelated co
 });
 test('duplicate existing animation is automatically replaced without changing other night',async()=>{
  const p=validatedPlan(answer,ctx),other={...ctx,night:'2026-12-01',start:ctx.start+86400000,end:ctx.end+86400000};
- let s={enabled:false,revision:0,plans:[{...p,assetSha:sha,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']},{...p,night:other.night,start:other.start,end:other.end,assetSha:sha,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']}]};
+ let s={enabled:false,revision:0,plans:[{...p,assetSha:sha,catalogVersion:3,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']},{...p,night:other.night,start:other.start,end:other.end,assetSha:sha,catalogVersion:3,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']}]};
  const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx,other],prepare:async p=>{assert.ok(p.excludeAssetShas.includes(sha));assert.ok(p.excludeArtworkIds.includes('tree'));return prepared('Snowman','b'.repeat(64))},publish:async()=>{},clock:()=>now,model});
  await c.tick();assert.equal(s.plans[0].assetSha,sha);assert.equal(s.plans[1].assetSha,'b'.repeat(64));assert.equal(s.enabled,false);
+});
+
+test('source fingerprints from prior nights are excluded and retained in new plans',async()=>{
+ const p=validatedPlan(answer,ctx),next={...ctx,night:'2026-12-01',start:ctx.start+86400000,end:ctx.end+86400000};
+ let s={enabled:false,revision:0,plans:[{...p,catalogVersion:3,assetSha:sha,artwork:'Tree',artworkId:'tree',sourceHashes:['raw-tree'],libraries:['Funimada'],animationPreview:['x','y']}]};
+ const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx,next],prepare:async p=>{assert.deepEqual(p.excludeSourceHashes,['raw-tree']);assert.equal(p.sourceUsage.Funimada,1);return {...prepared('Snowman','c'.repeat(64)),sourceHashes:['raw-snowman'],libraries:['SmartDawn','Internet Art'],catalogVersion:3}},publish:async()=>{},clock:()=>now,model});
+ await c.tick();assert.deepEqual(s.plans[1].libraries,['SmartDawn','Internet Art']);assert.deepEqual(s.plans[1].sourceHashes,['raw-snowman']);
 });
