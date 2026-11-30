@@ -25,8 +25,8 @@ jobs:
           console.log('WEB FACTORY FILES',fs.readdirSync('/app/web').filter(n=>/curtain|factory|catalog/i.test(n)).join(','));
           const js=fs.readFileSync('/app/web/curtain.js','utf8');for(const m of js.matchAll(/(?:const|let|var)\s+catalog\s*=/g))console.log('FACTORY JS CATALOG',js.slice(m.index,m.index+2500).split('\n').filter(l=>!/secret|token|credential|password|process.env/i.test(l)).join('\n'));
           for(const path of ['/app/web/curtain.js','/app/server.mjs','/app/curtain_bridge.mjs']){
- const lines=fs.readFileSync(path,'utf8').split('\n');for(let i=0;i<lines.length;i++){const l=lines[i];if(/length:\s*87|(?:id|effectId|effect_id).{0,25}(?:86|87)|factory-examples|manufacturerGifUrl|seedFactoryExamples|factoryExamplesPage|nativePlay|factory-/.test(l)&&!/secret|token|credential|password|process.env/i.test(l))console.log('FACTORY FILTER',path,i+1,l.slice(0,450))}
-}
+           const lines=fs.readFileSync(path,'utf8').split('\n');for(let i=0;i<lines.length;i++){const l=lines[i];if(/length:\s*87|(?:id|effectId|effect_id).{0,25}(?:86|87)|factory-examples|manufacturerGifUrl|seedFactoryExamples|factoryExamplesPage|nativePlay|factory-/.test(l)&&!/secret|token|credential|password|process.env/i.test(l))console.log('FACTORY FILTER',path,i+1,l.slice(0,450))}
+          }
           const files=new Set();
           for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(db|sqlite|sqlite3)$/.test(p))files.add(p)}catch{}}catch{}
           for(const p of files){let db;try{db=new DatabaseSync(p,{readOnly:true});const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name);if(!tables.includes('curtain_factory_gifs'))continue;
