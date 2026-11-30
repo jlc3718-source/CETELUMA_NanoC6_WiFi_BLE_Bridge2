@@ -40,9 +40,9 @@ jobs:
               except (OSError,ValueError):pass
           PY
           echo '=== Existing wrapper health ==='
-          sudo -n /srv/nextcloud/setup/podman pod ps --format '{{.Name}} {{.Status}}'
-          sudo -n /srv/nextcloud/setup/podman exec nextcloud-app id www-data
-          sudo -n /srv/nextcloud/setup/podman exec --user www-data nextcloud-app php occ status --output=json
+          sudo -n -u '#1001' env XDG_RUNTIME_DIR=/run/user/1001 /srv/nextcloud/setup/podman pod ps --format '{{.Name}} {{.Status}}'
+          sudo -n -u '#1001' env XDG_RUNTIME_DIR=/run/user/1001 /srv/nextcloud/setup/podman exec nextcloud-app id www-data
+          sudo -n -u '#1001' env XDG_RUNTIME_DIR=/run/user/1001 /srv/nextcloud/setup/podman exec --user www-data nextcloud-app php occ status --output=json
           echo '=== Local relocation capacity ==='
           sudo -n du -sh --exclude='*/data/jason/files' /srv/nextcloud/podman /srv/nextcloud/setup
           sudo -n stat -c 'data root uid=%u gid=%g mode=%a' /srv/nextcloud/podman/volumes/nextcloud-html/_data/data
