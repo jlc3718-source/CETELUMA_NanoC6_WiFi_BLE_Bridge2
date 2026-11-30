@@ -77,6 +77,24 @@ jobs:
           done
           sudo -n docker run --rm --user 0:0 --read-only --entrypoint node --mount "type=bind,source=$S/core/server.js,target=/app/dist/server.js,readonly" "$CORE_IMAGE" --check /app/dist/server.js
           run_test --test /stage/autonomous.test.mjs
+          cp "$S/ai_home_autonomous.mjs" "$RELEASE/runtime/ai_home_autonomous.mjs"
+          cp "$S/ai_home_gateway_adapter.mjs" "$RELEASE/runtime/ai_home_gateway_adapter.mjs"
+          cat > "$S/catalog-test.mjs" <<'NODEJS'
+          import assert from 'node:assert/strict';
+          import {DatabaseSync} from 'node:sqlite';
+          import {sourceLibrary,factoryCatalog,paletteFit,rankSourceCandidates} from '/runtime/ai_home_gateway_adapter.mjs';
+          const db=new DatabaseSync(':memory:');
+          db.exec("CREATE TABLE curtain_factory_gifs(effect_id INTEGER,frame_count INTEGER,sha256 TEXT);CREATE TABLE curtain_factory_examples(effect_id INTEGER,effect_type TEXT);INSERT INTO curtain_factory_gifs VALUES(2,18,'a'),(3,1,'b');INSERT INTO curtain_factory_examples VALUES(2,'pattern')");
+          assert.equal(factoryCatalog(db).length,1);assert.equal(factoryCatalog(db)[0].id,'factory-2');
+          assert.equal(sourceLibrary({source:'Funimada'}),'Funimada');assert.equal(sourceLibrary({funimada:1}),'Funimada');assert.equal(sourceLibrary({source:'SpritePilot'}),'Internet Art');
+          const red=Buffer.alloc(6400),blue=Buffer.alloc(6400);
+          for(let i=0;i<6400;i+=4){red[i]=255;red[i+3]=255;blue[i+2]=255;blue[i+3]=255}
+          assert.equal(paletteFit([red],['#ff0000','#00ff00']),1);assert.equal(paletteFit([blue],['#ff0000','#00ff00']),0);
+          const a={id:'1',name:'Christmas tree',kind:'gif',frame_count:4,source:'Funimada'},b={...a,id:'2',source:'Internet Art'};
+          assert.equal(rankSourceCandidates({event:'Christmas',subject:'Christmas tree'},[a,b]).length,2);
+          console.log('Unified catalog: source classification, factory lookup, palette matching and cross-source ranking passed.');
+          NODEJS
+          run_test /stage/catalog-test.mjs
           echo '=== Real model and actual Nano compiler qualification ==='
           cat > "$S/live-model-test.mjs" <<'NODEJS'
           import assert from 'node:assert/strict';
