@@ -1,0 +1,31 @@
+name: AI Home integration contract inspection
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-home-contract.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Extract non-secret interface signatures and capabilities
+        shell: bash
+        run: |
+          set -eu
+          sudo -n docker exec -i jason-home-2-web node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          for(const file of ['server.mjs','local_ai.mjs','night_resolver.mjs','curtain_ai_animation.mjs','shared/scheduler.js','web/android_eufy_ui.js']){
+            if(!fs.existsSync(file))continue;
+            const s=fs.readFileSync(file,'utf8');
+            const routes=[...new Set([...s.matchAll(/["'\x60](\/api\/[a-zA-Z0-9_/:.-]{1,120})["'\x60]/g)].map(x=>x[1]))].filter(x=>/curtain|eufy|night|schedul|light|auth|status|local.ai|master|override/i.test(x));
+            const symbols=[...new Set([...s.matchAll(/(?:export\s+(?:async\s+)?function\s+|(?:async\s+)?function\s+)([a-zA-Z_$][\w$]*)\s*\(/g)].map(x=>x[1]))].filter(x=>/curtain|eufy|night|schedul|light|auth|status|localAI|master|override|model|session|plan/i.test(x));
+            console.log(JSON.stringify({file,routes:routes.slice(0,100),symbols:symbols.slice(0,100)}));
+          }
+          NODE
+          echo "=== Model service availability (no credentials) ==="
+          sudo -n docker ps --format '{{.Names}}' | grep -Ei 'ollama|llama|local.ai' || true
+          if curl --max-time 3 -fsS http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then echo 'Host Ollama API reachable'; else echo 'Host Ollama API not reachable'; fi
