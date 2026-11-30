@@ -1,0 +1,61 @@
+name: Nextcloud local relocation preparation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/nextcloud-local-relocation-prepare.yml']
+permissions:
+  contents: read
+jobs:
+  prepare:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 8
+    steps:
+      - name: Resolve exact Podman runtime and storage configuration
+        shell: bash
+        run: |
+          set -eu
+          echo '=== Root and secondary volume ==='
+          findmnt -T / -o SOURCE,TARGET,FSTYPE
+          findmnt -T /srv/nextcloud -o SOURCE,TARGET,FSTYPE
+          df -h / /srv/nextcloud
+          echo '=== Wrapper options only (no credentials) ==='
+          sudo -n python3 - <<'PY'
+          import pathlib,re,glob,os
+          p=pathlib.Path('/srv/nextcloud/setup/podman')
+          print('wrapper exists:',p.exists())
+          if p.is_file():
+              s=p.read_text(errors='replace')
+              for m in re.finditer(r'--(?:root|runroot|runtime|storage-driver|namespace)(?:=|\s+)[^\s;]+',s):
+                  print(m.group(0))
+          for f in glob.glob('/proc/[0-9]*/comm'):
+              try:
+                  if pathlib.Path(f).read_text().strip()!='conmon':continue
+                  a=pathlib.Path(f.replace('/comm','/cmdline')).read_bytes().decode(errors='replace').split('\0')
+                  keep=[]
+                  for i,x in enumerate(a):
+                      if x in ('-r','--runtime','-b','--bundle','--runtime-arg','-p','--pidfile','--conmon-pidfile') and i+1<len(a):keep.append(x+' '+a[i+1])
+                  print('conmon',*keep)
+              except (OSError,ValueError):pass
+          PY
+          echo '=== Existing wrapper health ==='
+          sudo -n /srv/nextcloud/setup/podman pod ps --format '{{.Name}} {{.Status}}'
+          sudo -n /srv/nextcloud/setup/podman exec nextcloud-app id www-data
+          sudo -n /srv/nextcloud/setup/podman exec --user www-data nextcloud-app php occ status --output=json
+          echo '=== Local relocation capacity ==='
+          sudo -n du -sh --exclude='*/data/jason/files' /srv/nextcloud/podman /srv/nextcloud/setup
+          sudo -n stat -c 'data root uid=%u gid=%g mode=%a' /srv/nextcloud/podman/volumes/nextcloud-html/_data/data
+          sudo -n stat -c 'user files uid=%u gid=%g mode=%a' /srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files
+          sudo -n rclone config file
+          command -v tar
+          command -v resize2fs
+          command -v growpart || true
+      - name: Compare original and remote inventory without exposing filenames
+        shell: bash
+        run: |
+          set -eu
+          SRC=/srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files
+          sudo -n sh -c 'umask 077; rclone check "$1" udrop-compressed: --one-way --size-only --log-file /var/log/udrop-relocation-check.log >/dev/null 2>&1 || true' sh "$SRC"
+          sudo -n grep -Ei 'differences found|files missing|matching files|errors while checking|checks:' /var/log/udrop-relocation-check.log | tail -10 | sed -E 's/^.*(NOTICE|ERROR|INFO) : /\1: /' || true
+          sudo -n rclone size udrop-compressed: --json
