@@ -1,0 +1,33 @@
+name: AI Home integration exact runtime
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-exact-runtime.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 4
+    steps:
+      - name: Inspect only selected implementation hooks
+        run: |
+          sudo -n docker exec -i jason-home-2-web node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          const s=fs.readFileSync('/app/server.mjs','utf8').split('\n');
+          const red=l=>/password|credential|authorization|secret|api.?key|cookie|token|process\.env/i.test(l)?'[redacted]':l.slice(0,1500);
+          for(const [a,b] of [[1588,1635],[6090,6188],[5060,5130]]){console.log('---');for(let i=a-1;i<b;i++)console.log((i+1)+': '+red(s[i]||''));}
+          for(let i=0;i<s.length;i++)if(/curtainRelay\.(?:enqueue|tick|resume|saveSchedule|setStartupShow)|createCurtainRelay|jh2AiHomeDispatch|INTERNET_ART_PACKS=|function internetArtReferences|function localDay|scheduleOffGuardTimer/.test(s[i]))console.log((i+1)+': '+red(s[i]));
+          console.log('Relay files',fs.readdirSync('/app').filter(x=>/relay|curtain|night/i.test(x)));
+          const h=fs.readFileSync('/app/web/anderson_home.html','utf8').split('\n');
+          for(const l of h)if(/data-tab="settings"|data-tab="events"|data-page="settings"|class="tabs"|jh2-ai-home-link/.test(l)&&l.length<2000)console.log('HTML',red(l));
+          NODE
+          sudo -n docker exec -i jason-home-2-web node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          for(const f of fs.readdirSync('/app').filter(x=>/relay.*\.(mjs|js)$/.test(x))){
+            const s=fs.readFileSync('/app/'+f,'utf8').split('\n');
+            console.log('RELAY',f);
+            for(let i=0;i<s.length;i++)if(/function (?:tick|schedule|enqueue|resume|upload|status|setStartupShow|.*Schedule|.*Master)|return \{.*enqueue|setInterval\(/.test(s[i])&&!/password|secret|token|credential/i.test(s[i]))console.log((i+1)+': '+s[i].slice(0,500));
+          }
+          NODE
