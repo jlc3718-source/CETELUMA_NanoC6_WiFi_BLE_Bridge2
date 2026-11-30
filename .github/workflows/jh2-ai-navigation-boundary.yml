@@ -1,0 +1,24 @@
+name: AI Home navigation source boundary
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-navigation-boundary.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 3
+    steps:
+      - name: Inspect only dashboard navigation functions
+        run: |
+          sudo -n docker exec -i jason-home-2-web node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          const s=fs.readFileSync('/app/web/v3_mockup.js','utf8');
+          const start=s.indexOf('const sections={home:');
+          const end=s.indexOf('\n',start+5000);
+          const part=s.slice(start,Math.min(end>start?end:start+7500,start+7500));
+          if(/password|credential|authorization|secret|api.?key|cookie|token|accountId|\bpin\b/i.test(part))throw Error('Navigation snippet includes sensitive term; refusing output');
+          console.log(part);
+          NODE
