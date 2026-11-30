@@ -1,0 +1,60 @@
+name: Nextcloud remote filesystem qualification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/udrop-mount-qualification.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Inspect Nextcloud runtime without exposing credentials
+        shell: bash
+        run: |
+          set -eu
+          sudo -n podman --root /srv/nextcloud/podman pod ps --format '{{.Name}} {{.Status}}'
+          for c in nextcloud-db nextcloud-redis nextcloud-app; do
+            sudo -n podman --root /srv/nextcloud/podman inspect --format '{{.Name}} {{range .Mounts}}{{println .Source .Destination}}{{end}}' "$c"
+          done
+          sudo -n podman --root /srv/nextcloud/podman exec nextcloud-app id www-data
+          sudo -n stat -c 'Personal files uid=%u gid=%g permissions=%a' /srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files
+          sudo -n find /srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files -type f -printf . | wc -c
+          sudo -n du -sb /srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files | awk '{print "Source apparent bytes:",$1}'
+          sudo -n awk '$2=="/srv/nextcloud"{print "Existing fstab mount:",$2,$3,$4}' /etc/fstab
+          sudo -n grep -rlF '/srv/nextcloud' /etc/systemd/system /etc/containers /etc/rc.local 2>/dev/null | head -30 || true
+          echo 'FUSE:'; test -c /dev/fuse
+          sudo -n rclone config show udrop-compressed | awk -F' = ' '$1=="type"{print "Remote type:",$2}'
+      - name: Test remote mount and disposable file from Oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          WORK="$(mktemp -d /tmp/jh2-udrop-test.XXXXXXXX)"
+          MNT="$WORK/mount"
+          mkdir "$MNT" "$WORK/cache"
+          TEST="jh2-migration-probe-$(cat /proc/sys/kernel/random/uuid).txt"
+          cleanup() {
+            if mountpoint -q "$MNT"; then sudo -n fusermount3 -u "$MNT" || true; fi
+            sudo -n rclone deletefile "udrop-compressed:$TEST" >/dev/null 2>&1 || true
+            sudo -n rclone deletefile "udrop-compressed:$TEST.renamed" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          sudo -n rclone mount udrop-compressed: "$MNT" --daemon --daemon-timeout 30s --allow-other --uid 33 --gid 33 --umask 007 --vfs-cache-mode full --vfs-write-back 1s --vfs-cache-max-size 2G --cache-dir "$WORK/cache" --log-file "$WORK/mount.log"
+          mountpoint -q "$MNT"
+          sudo -n find "$MNT" -mindepth 1 -maxdepth 1 -printf . | wc -c
+          printf 'Nextcloud disposable filesystem qualification\n' > "$WORK/expected"
+          sudo -n sh -c 'cat "$1" > "$2"' sh "$WORK/expected" "$MNT/$TEST"
+          sleep 5
+          sudo -n timeout 25 rclone cat "udrop-compressed:$TEST" > "$WORK/readback" 2>/dev/null
+          cmp "$WORK/expected" "$WORK/readback"
+          sudo -n mv "$MNT/$TEST" "$MNT/$TEST.renamed"
+          sleep 5
+          sudo -n timeout 25 rclone cat "udrop-compressed:$TEST.renamed" > "$WORK/readback" 2>/dev/null
+          cmp "$WORK/expected" "$WORK/readback"
+          sudo -n rm -- "$MNT/$TEST.renamed"
+          sleep 2
+          echo 'Read, write and rename qualification passed.'
