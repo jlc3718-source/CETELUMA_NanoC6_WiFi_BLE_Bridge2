@@ -33,6 +33,11 @@ jobs:
           gateway=(server.mjs curtain_bridge.mjs night_resolver.mjs web/anderson_home.html web/v3_mockup.js web/ai-home.js)
           new=(ai_home_autonomous.mjs ai_home_gateway_adapter.mjs ai_home_gateway_authority.mjs)
           for f in "${gateway[@]}" local_ai.mjs; do sudo -n docker cp "$G:/app/$f" "$B/$f"; done
+          installed=0
+          if sudo -n docker exec "$G" test -e /app/ai_home_autonomous.mjs; then
+            installed=1
+            for f in "${new[@]}"; do sudo -n docker cp "$G:/app/$f" "$B/$f"; done
+          fi
           sudo -n docker cp "$C:/app/dist/server.js" "$B/core/server.js"
           sudo -n chown -R "$(id -u):$(id -g)" "$B"
           cp -a "$B/." "$S/"
@@ -41,7 +46,24 @@ jobs:
           cp "$SOURCE/gateway-authority.mjs" "$S/ai_home_gateway_authority.mjs"
           cp "$SOURCE/autonomous.test.mjs" "$S/autonomous.test.mjs"
           cp "$SOURCE/dashboard.js" "$S/web/ai-home.js"
-          python3 "$SOURCE/patch-live.py" "$S"
+          if [ "$installed" = 0 ]; then
+            python3 "$SOURCE/patch-live.py" "$S"
+          else
+            python3 - "$S" <<'PY'
+          import sys,pathlib
+          root=pathlib.Path(sys.argv[1])
+          def patch(file,old,new):
+              p=root/file;s=p.read_text()
+              if new in s:return
+              if s.count(old)!=1:raise RuntimeError('Upgrade anchor missing: '+file+' '+old[:60])
+              p.write_text(s.replace(old,new,1))
+          patch('core/server.js','input.plans.length>3','input.plans.length>7')
+          patch('core/server.js','const result=await reconcile(false,true);','const result=(prior.enabled||next.enabled)?await reconcile(false,true):null;')
+          patch('curtain_bridge.mjs',"if(a.revision!==old.revision)put('aiHomeAppliedV2',null);","if(a.enabled!==old.enabled||a.holdUntil!==old.holdUntil)put('aiHomeAppliedV2',null);")
+          patch('web/anderson_home.html','<strong>Nightly show</strong>','<strong>Next seven nights</strong>')
+          patch('web/anderson_home.html','.aihColors{display:flex;gap:5px}', '.aihColors{display:flex;gap:5px}.aihRegen{min-height:40px;text-align:left}.aihCard[data-pending=true]{opacity:.85}.aihPreview{width:110px;height:110px}')
+          PY
+          fi
           mkdir "$RELEASE/runtime"
           sudo -n docker exec "$G" sh -c 'cd /app && tar -cf - -- *.mjs shared curtain_transport' | tar -xf - -C "$RELEASE/runtime"
           cp "$S/curtain_bridge.mjs" "$RELEASE/runtime/curtain_bridge.mjs"
@@ -104,7 +126,11 @@ jobs:
             test "$(cat "$RELEASE/current.sha")" = "$(sha256sum "$B/$f"|awk '{print $1}')"
           done
           test "$(sudo -n docker exec "$C" sha256sum /app/dist/server.js|awk '{print $1}')" = "$(sha256sum "$B/core/server.js"|awk '{print $1}')"
-          for f in "${new[@]}"; do if sudo -n docker exec "$G" test -e "/app/$f";then echo "Unexpected existing module $f";exit 1;fi;done
+          for f in "${new[@]}"; do
+            if [ "$installed" = 1 ]; then
+              test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$B/$f"|awk '{print $1}')"
+            elif sudo -n docker exec "$G" test -e "/app/$f";then echo "Unexpected existing module $f";exit 1;fi
+          done
           before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
           case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
           success=0
@@ -113,7 +139,11 @@ jobs:
             set +e
             echo 'Restoring previous production release.'
             for f in "${gateway[@]}";do sudo -n docker cp "$B/$f" "$G:/app/$f";done
-            sudo -n docker exec --user 0 "$G" rm -f /app/ai_home_autonomous.mjs /app/ai_home_gateway_adapter.mjs /app/ai_home_gateway_authority.mjs
+            if [ "$installed" = 1 ]; then
+              for f in "${new[@]}";do sudo -n docker cp "$B/$f" "$G:/app/$f";done
+            else
+              sudo -n docker exec --user 0 "$G" rm -f /app/ai_home_autonomous.mjs /app/ai_home_gateway_adapter.mjs /app/ai_home_gateway_authority.mjs
+            fi
             sudo -n docker cp "$B/core/server.js" "$C:/app/dist/server.js"
             sudo -n docker restart "$C" >/dev/null
             sudo -n docker restart "$G" >/dev/null
@@ -149,3 +179,5 @@ jobs:
 # Retry exact tick anchor.
 
 # Retry current master-control anchor.
+
+# Release rolling seven-day preparation, animated previews and independent regeneration.
