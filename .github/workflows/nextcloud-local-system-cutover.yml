@@ -33,10 +33,10 @@ jobs:
             test "$(sudo -n findmnt -R -n -o TARGET / | grep -c "^$DST/" || true)" = 0
             sudo -n rm -rf --one-file-system -- "$DST"
           fi
-          test ! -e /etc/fstab.pre-nextcloud-cutover-v2
+          test ! -e /etc/fstab.pre-nextcloud-cutover-v3
           sudo -n mkdir -m 0755 "$DST"
-          sudo -n cp -a /etc/fstab /etc/fstab.pre-nextcloud-cutover-v2
-          sudo -n cp -a "$USERUNIT" "$USERUNIT.pre-cutover-v2"
+          sudo -n cp -a /etc/fstab /etc/fstab.pre-nextcloud-cutover-v3
+          sudo -n cp -a "$USERUNIT" "$USERUNIT.pre-cutover-v3"
           stopped=0; detached=0; bound=0; success=0
           rollback() {
             if [ "$success" = 1 ]; then return; fi
@@ -51,8 +51,8 @@ jobs:
               if [ "$bound" = 1 ]; then sudo -n umount "$SRC"; fi
               if ! sudo -n mountpoint -q "$SRC"; then sudo -n mount /dev/sdb "$SRC"; fi
             fi
-            sudo -n cp -a /etc/fstab.pre-nextcloud-cutover-v2 /etc/fstab
-            sudo -n cp -a "$USERUNIT.pre-cutover-v2" "$USERUNIT"
+            sudo -n cp -a /etc/fstab.pre-nextcloud-cutover-v3 /etc/fstab
+            sudo -n cp -a "$USERUNIT.pre-cutover-v3" "$USERUNIT"
             sudo -n systemctl disable nextcloud-udrop.service >/dev/null 2>&1 || true
             if sudo -n test -f "$UNIT"; then sudo -n rm "$UNIT"; fi
             sudo -n systemctl daemon-reload
@@ -121,7 +121,7 @@ jobs:
           s=p.read_text()
           assert '[Service]' in s
           m='/srv/nextcloud/podman/volumes/nextcloud-html/_data/data/jason/files'
-          s=s.replace('[Service]', '[Service]\nExecStartPre=/usr/bin/mountpoint -q '+m,1)
+          s=s.replace('[Service]', '[Service]\nExecStartPre=/usr/bin/sudo -n /usr/bin/mountpoint -q '+m,1)
           if 'Restart=' not in s:s=s.replace('[Service]','[Service]\nRestart=on-failure\nRestartSec=10',1)
           p.write_text(s)
           PY
@@ -135,7 +135,10 @@ jobs:
           sudo -n mountpoint -q "$MNT"
           sudo -n findmnt -T "$MNT" -o SOURCE,TARGET,FSTYPE
           us daemon-reload
-          us start nextcloud-pod.service
+          if ! us start nextcloud-pod.service; then
+            sudo -n journalctl _UID=1001 --since "1 minute ago" --no-pager -o cat | grep -Ei "nextcloud-pod|permission denied|mountpoint|chown|overlay|database configuration|error starting" | tail -25 || true
+            exit 1
+          fi
           for i in $(seq 1 30); do
             if nc exec --user www-data nextcloud-app php occ status --output=json 2>/dev/null; then break; fi
             sleep 2
