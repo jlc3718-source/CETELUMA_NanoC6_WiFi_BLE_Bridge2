@@ -21,7 +21,7 @@ function aiHomeScene(a,now) {
 }
 function validateAiHomeAuthority(input) {
     if(!input||typeof input.enabled!=="boolean"||!Number.isSafeInteger(input.revision)||input.revision<0||
-       !Number.isSafeInteger(input.holdUntil)||input.holdUntil<0||!Array.isArray(input.plans)||input.plans.length>3)
+       !Number.isSafeInteger(input.holdUntil)||input.holdUntil<0||!Array.isArray(input.plans)||input.plans.length>7)
         throw Error("Invalid AI authority");
     const plans=input.plans.map(p=>{
       const sc=p.scene;
@@ -55,7 +55,7 @@ function validateAiHomeAuthority(input) {
             if(next.revision<prior.revision)return json(res,409,{ok:false,error:"Stale AI authority"});
             if(next.revision===prior.revision&&JSON.stringify(next)!==JSON.stringify(prior))return json(res,409,{ok:false,error:"AI authority revision conflict"});
             setMeta("ai_home_authority_v2",JSON.stringify(next));
-            const result=await reconcile(false,true);
+            const result=(prior.enabled||next.enabled)?await reconcile(false,true):null;
             // Original active manual overrides were never replaced in storage.
             // Reapply those scenes after removing the overlay, if still valid.
             if(prior.enabled&&!next.enabled&&(meta("automation_owner")||"oracle")==="oracle"){
@@ -125,7 +125,7 @@ def bridge(s):
      prepare("UPDATE curtain_commands SET state='superseded' WHERE state IN ('queued','downloaded') AND action IN ('asset','effect','nativePlay','sequenceStart','sequenceStop','assetStop','power') AND source!='master-off'").run();
    }
    put('aiHomeAuthorityV2',a);
-   if(a.revision!==old.revision)put('aiHomeAppliedV2',null);
+   if(a.enabled!==old.enabled||a.holdUntil!==old.holdUntil)put('aiHomeAppliedV2',null);
    if(!a.enabled&&old.enabled){
      cancelAiPending();
      const snapshot=get('aiHomeManualSnapshotV2',null);
@@ -197,7 +197,7 @@ def html(s):
       <div class="aihHero"><div><div class="aihEyebrow">AUTONOMOUS SHOW DIRECTOR</div><h2>AI Home</h2><p class="sub">Calendar to curtain. Automatically.</p></div><div class="aihState" id="aihState">Connecting</div></div>
       <div class="aihSwitchRow"><div><strong>AI Home control</strong><p class="sub" id="aihControlText">Checking scheduler…</p></div><button class="btn aihSwitch" type="button" id="aihToggle" role="switch" aria-checked="false" disabled>OFF</button></div>
       <div class="aihProgress" id="aihProgress" role="status">Loading local AI status…</div>
-      <div class="aihPlanHeading"><strong>Nightly show</strong><span id="aihModel">Local AI</span></div>
+      <div class="aihPlanHeading"><strong>Next seven nights</strong><span id="aihModel">Local AI</span></div>
       <div id="aihPlans" class="aihPlans"><p class="sub">No AI plan yet.</p></div>
       <div class="aihDevice" id="aihDevice"></div>
       <button class="btn aihStop" type="button" id="aihStop" disabled>Stop tonight</button>
@@ -225,7 +225,7 @@ def html(s):
 .aihCard h3{margin:3px 0;font-size:20px}
 .aihCard .aihDate{font-size:11px;opacity:.75}
 .aihPreview{width:76px;height:76px;image-rendering:pixelated;object-fit:contain;background:#000;border:1px solid #42688e;border-radius:8px;flex-shrink:0}
-.aihColors{display:flex;gap:5px}.aihColors i{height:20px;flex:1;border-radius:4px;min-width:12px;border:1px solid rgba(255,255,255,.2)}
+.aihColors{display:flex;gap:5px}.aihRegen{min-height:40px;text-align:left}.aihCard[data-pending=true]{opacity:.85}.aihPreview{width:110px;height:110px}.aihColors i{height:20px;flex:1;border-radius:4px;min-width:12px;border:1px solid rgba(255,255,255,.2)}
 .aihMeta{font-size:12px;line-height:1.5;opacity:.82}.aihDevice{font-size:12px;line-height:1.6}
 .aihStop{width:100%;min-height:44px}
 @media(max-width:420px){#aiHomeDashboard{padding:13px;gap:12px}.aihPreview{width:64px;height:64px}}
