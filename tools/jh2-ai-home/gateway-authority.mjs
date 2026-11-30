@@ -1,11 +1,13 @@
 import {createAutonomous} from './ai_home_autonomous.mjs';
 import {makeContexts,makeAssetPreparer} from './ai_home_gateway_adapter.mjs';
+import {createVisionReview} from './ai_home_vision_review.mjs';
 import {createLocalAI} from './local_ai.mjs';
 
 export function createGatewayAuthority({db,meta,put,config,location,relay,upstream,importPack,packs}){
  const key='aiHomeAuthorityV2';
  const model=createLocalAI({url:'http://127.0.0.1:11434'});
- const prepare=makeAssetPreparer({db,relay,importPack,packs});
+ const vision=createVisionReview({db});
+ const prepare=makeAssetPreparer({db,relay,importPack,packs,vision});
  const director=createAutonomous({
   read:()=>meta(key,null),write:s=>put(key,s),
   context:async()=>makeContexts({cfg:await config(),now:new Date(),location,previous:meta(key,null)?.plans?.at(-1)?.theme}),
@@ -22,12 +24,13 @@ export function createGatewayAuthority({db,meta,put,config,location,relay,upstre
  const status=async()=>{
   const s=await director.status(),r=relay.aiHomePlayback();
   let core=null;try{core=await upstream('/api/ai-home-authority')}catch{}
-  return {...s,curtain:r,core,authorityReady:core?.ok===true,authoritySynced:core?.revision===s.revision&&core?.enabled===s.enabled};
+  return {...s,vision:vision.status(),curtain:r,core,authorityReady:core?.ok===true,authoritySynced:core?.revision===s.revision&&core?.enabled===s.enabled};
  };
- return {tick:director.tick,enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){
+ return {tick:async()=>{await director.tick();const s=director.publicState();if(!s.planning&&s.plans.filter(p=>p.end>Date.now()).length>=7)await vision.tick();},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){
   if(op==='status')return status();
   if(op==='enable'){await director.enable(input?.enabled);return status()}
   if(op==='stop'){await director.stop();return status()}
+  if(op==='vision-review'){vision.review(input);return status()}
   if(op==='regenerate'){await director.regenerate(input?.night);return status()}
   throw Object.assign(Error('AI Home requires no manual creative inputs'),{status:400});
  }};
