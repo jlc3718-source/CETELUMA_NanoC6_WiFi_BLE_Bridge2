@@ -13,109 +13,23 @@ jobs:
   restore:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 4
+    timeout-minutes: 3
     steps:
-      - name: Reconcile verified historical transactions without production writes
+      - name: Diagnose authenticated asset verification routing
         shell: bash
         run: |
           set -euo pipefail
-          unit=oracle-home-development.service
-          sudo -n systemctl stop "$unit"
-          trap 'sudo -n systemctl start "$unit" || true' EXIT
           sudo -n python3 - <<'PY'
-          import pathlib,json,hashlib,subprocess,re,importlib.util,sys,time,os,shutil,collections
-          os.umask(0o077)
-          root=pathlib.Path('/var/lib/oracle-home-development')
-          source=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
-          command=subprocess.check_output(['systemctl','show','oracle-home-development.service','-p','ExecStart','--value'],text=True)
-          matches=re.findall(r'--config(?:=|\s+)(/[A-Za-z0-9_./-]+)',command)
-          assert len(matches)==1,'Unable to identify existing connector configuration'
-          config=json.loads(pathlib.Path(matches[0]).read_text())
-          assert pathlib.Path(config['state']).resolve()==root.resolve()
-          spec=importlib.util.spec_from_file_location('oracle_dev_recovery',source)
-          module=importlib.util.module_from_spec(spec)
-          sys.modules[spec.name]=module
-          spec.loader.exec_module(module)
-          dev=module.Development(config,config['state'])
-          expected=set('381c51d4aa4540f99739236a736026ee 5e7568af28034ad5ab3150c870c15eb3 5fc0f35625da4ba29a9b25e3af74b13b 5fd19919082845a2801d778105cc2a5a 671428b80963451fb10972ea47f0cde3 681ae6dec3ea4c10912a82beb848735d 6e7444d8a39b48fcabc2df24d8d3f85e 7af31f86be9a4463a74f106eb007e74a 83106178616b47fa8def40e7c117eb70 8ebd02725d6c422ca4122c5f322813dc 8fad84312dab4c65b6f707cb053c098a 90cb846e778f4c66b8df8a3f98645d35 9a725a9e9b5945d1b84a70d5497e1792 9ec21bdabd364f72a4726d1bf29c499d ab04d9bacb1a4f5da376c8af58591356 aea93dcbe177446e889d7e5557df4b58 b434e258e5e24c3ba6890f83f868cda0 f747e0333dc1438d94aaeb97895b9f29 fb7ef29a76ad4184929bd5a125fd4f1e'.split())
-          def digest(data):return hashlib.sha256(data).hexdigest()
-          with dev.locked():
-              pending=[]
-              for p in (root/'releases').glob('*/manifest.json'):
-                  m=json.loads(p.read_text())
-                  if m.get('state') in ('prepared','deploying','rollback_failed'):pending.append((p,m))
-              assert {p.parent.name for p,m in pending}==expected,'Pending release set changed; no reconciliation performed'
-              _,backend=dev.project('jason-home-2')
-              snapshots={}
-              dispositions=[]
-              for p,m in pending:
-                  assert m['project']=='jason-home-2' and m['state']=='rollback_failed' and m['created']<1794534000
-                  relations=[]
-                  for e in m['files']:
-                      f=e['path']
-                      assert re.fullmatch(r'[A-Za-z0-9_./-]+',f) and not f.startswith('/') and '..' not in pathlib.PurePosixPath(f).parts
-                      assert digest((p.parent/'before'/f).read_bytes())==e['before']
-                      if f not in snapshots:snapshots[f]=backend.read(f)
-                      h=digest(snapshots[f])
-                      relation='before' if h==e['before'] else 'after' if h==e['after'] else 'independent'
-                      assert relation!='after','Staged production content found; manual review required'
-                      relations.append({'path':f,'liveSha256':h,'relation':relation})
-                  dispositions.append((p,m,relations))
-              checks=[{'path':f,'after':digest(v)} for f,v in snapshots.items()]
-              try:
-                  dev.verify('jason-home-2',checks)
-              except Exception as exc:
-                  safe=('Running file hash mismatch','Served web asset differs from deployed source','health','Nano','HTTP','timeout','offline','online','status','Unauthorized','Forbidden','connection','login','not ready','unhealthy')
-                  print('Live verification rejected:',type(exc).__name__,[x for x in safe if x.lower() in str(exc).lower()])
-                  import traceback
-                  print('Verification trace:',[(x.name,x.lineno) for x in traceback.extract_tb(exc.__traceback__) if x.filename.endswith('oracle_dev.py')])
-                  for item in checks:
-                      try:
-                          dev.verify('jason-home-2',[item])
-                          print('Verified',item['path'])
-                      except Exception as error:
-                          print('Failed',item['path'],type(error).__name__,[x for x in safe if x.lower() in str(error).lower()])
-                  raise SystemExit(1)
-              print('Current production health, hashes and served assets verified')
-              audit=root/'recovery-audit'/('reconcile-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime()))
-              audit.mkdir(parents=True,exist_ok=False,mode=0o700)
-              for f,v in snapshots.items():
-                  q=audit/'live'/f
-                  q.parent.mkdir(parents=True,exist_ok=True)
-                  q.write_bytes(v)
-              for p,m,relations in dispositions:
-                  q=audit/'manifests'/p.parent.name
-                  q.mkdir(parents=True,exist_ok=False)
-                  shutil.copy2(p,q/'manifest.json')
-              for f,v in snapshots.items():
-                  assert digest(backend.read(f))==digest(v),'Production changed during verification'
-              counts=collections.Counter()
-              for p,m,relations in dispositions:
-                  old=m['state']
-                  if all(e['relation']=='before' for e in relations):
-                      m['state']='rolled_back'
-                      m['rollbackVerified']=True
-                  else:
-                      m['state']='recovery_conflict'
-                      m['rollbackVerified']=False
-                  m['reconciliation']={'previousState':old,'at':time.time(),'reason':'Historical rollback reconciled after independently changed production; no production write performed','audit':audit.name,'files':relations}
-                  m['finished']=time.time()
-                  dev.manifest(p.parent,m)
-                  counts[m['state']]+=1
-              print('Reconciled:',dict(counts),'audit:',audit.name)
-              print('Original manifests, original rollback backups and current production snapshots retained.')
+          import pathlib,ast,re
+          p=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
+          tree=ast.parse(p.read_text())
+          for a in ast.walk(tree):
+              if isinstance(a,ast.FunctionDef) and a.name in ('verify','wait_health'):
+                  class Scrub(ast.NodeTransformer):
+                      def visit_Constant(self,node):
+                          v=node.value
+                          if isinstance(v,str) and (len(v)>200 or re.search(r'(?i)password|bearer |secret|token=|credential|https?://',v)):return ast.copy_location(ast.Constant(value='[redacted]'),node)
+                          return node
+                  print(ast.unparse(Scrub().visit(a)))
           PY
-          sudo -n systemctl start "$unit"
-          trap - EXIT
-          for i in $(seq 1 12); do
-            local_code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8186/health || true)"
-            public_code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' https://oracle-home-dev.150.136.245.51.sslip.io/health || true)"
-            echo "Health $i: local=$local_code public=$public_code"
-            if [ "$local_code" = 200 ] && [ "$public_code" = 200 ]; then
-              sudo -n systemctl is-active "$unit"
-              exit 0
-            fi
-            sleep 2
-          done
-          sudo -n systemctl show "$unit" -p ActiveState -p SubState -p Result -p ExecMainStatus
-          exit 1
+          sudo -n docker exec jason-home-2-web sh -c 'for f in /app/web/curtain.js /app/web/v3_mockup.css /app/web/anderson_home.html /app/web/android_eufy_ui.js /app/web/curtain_loop_animation.js /app/web/v3_mockup.js; do test -s "$f" || exit 1; done'
