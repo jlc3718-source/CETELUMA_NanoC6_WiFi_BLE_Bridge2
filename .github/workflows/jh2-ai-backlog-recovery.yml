@@ -43,7 +43,7 @@ jobs:
           IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$G")"
           NODE="$(sudo -n docker exec "$G" sh -c 'command -v node')"
           for f in "${files[@]}"; do
-            sudo -n docker run --rm --network none --read-only --entrypoint "$NODE" --mount "type=bind,source=$R/staged,target=/stage,readonly" "$IMAGE" --check "/stage/$f"
+            sudo -n docker run --rm --user 0:0 --network none --read-only --entrypoint "$NODE" --mount "type=bind,source=$R/staged,target=/stage,readonly" "$IMAGE" --check "/stage/$f"
           done
           grep -Fq "keep_alive:'5m'" "$R/staged/ai_home_vision_review.mjs"
           grep -Fq "AI-HOME-DIRECTOR-TICK" "$R/staged/ai_home_gateway_authority.mjs"
