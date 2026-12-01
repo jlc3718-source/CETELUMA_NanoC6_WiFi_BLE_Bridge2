@@ -15,13 +15,22 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 3
     steps:
-      - name: Compare authenticated HTTP paths and content hashes
+      - name: Identify authenticated web verification response
         shell: bash
         run: |
           set -euo pipefail
           sudo -n python3 - <<'PY'
           import pathlib,ast,re,subprocess,json,importlib.util,sys,hashlib,urllib.request,urllib.error,urllib.parse
           p=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
+          tree=ast.parse(p.read_text())
+          for a in ast.walk(tree):
+              if isinstance(a,ast.FunctionDef) and a.name in ('app','health','project'):
+                  class Scrub(ast.NodeTransformer):
+                      def visit_Constant(self,node):
+                          v=node.value
+                          if isinstance(v,str) and (len(v)>120 or re.search(r'(?i)bearer |password|secret|token=|credential|https?://',v)):return ast.copy_location(ast.Constant(value='[redacted]'),node)
+                          return node
+                  print(ast.unparse(Scrub().visit(a)))
           command=subprocess.check_output(['systemctl','show','oracle-home-development.service','-p','ExecStart','--value'],text=True)
           matches=re.findall(r'--config(?:=|\s+)(/[A-Za-z0-9_./-]+)',command)
           assert len(matches)==1
@@ -31,17 +40,15 @@ jobs:
           dev=mod.Development(config,config['state'])
           c,b=dev.project('jason-home-2')
           dev.app('/api/curtain/status')
-          print('Authenticated session exists:',bool(dev.session))
-          for file in ['curtain.js','v3_mockup.css','anderson_home.html','android_eufy_ui.js','curtain_loop_animation.js','v3_mockup.js']:
-              expected=hashlib.sha256(b.read('web/'+file)).hexdigest()
-              for prefix in ('/','/web/','/static/','/assets/'):
-                  for nocache in (False,True):
-                      path=prefix+file+('?oracle_verify=20261201' if nocache else '')
-                      try:
-                          req=urllib.request.Request(c['origin']+path,headers={'cookie':dev.session,'Cache-Control':'no-cache','Accept-Encoding':'identity'})
-                          with urllib.request.urlopen(req,timeout=5) as r:
-                              data=r.read()
-                              print(path,r.status,r.headers.get_content_type(),len(data),'matches',hashlib.sha256(data).hexdigest()==expected,'redirect',urllib.parse.urlsplit(r.geturl()).path!=prefix+file)
-                      except urllib.error.HTTPError as e:print(path,e.code)
-                      except Exception as e:print(path,type(e).__name__)
+          print('Origin scheme:',urllib.parse.urlsplit(c['origin']).scheme,'origin path:',urllib.parse.urlsplit(c['origin']).path)
+          print('Session value type:',type(dev.session).__name__)
+          for path in ('/','/api/curtain/status','/curtain.js','/anderson_home.html','/login'):
+              try:
+                  req=urllib.request.Request(c['origin']+path,headers={'cookie':dev.session,'Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=5) as r:
+                      data=r.read()
+                      body=data[:8192].lower()
+                      markers=[x for x in ('login','sign in','password','authenticate','access denied','not found','cloudflare','jason home','anderson home','<form','<script','<!doctype') if x.encode() in body]
+                      print(path,r.status,r.headers.get_content_type(),len(data),'markers',markers,'set-cookie present',bool(r.headers.get('Set-Cookie')),'final path',urllib.parse.urlsplit(r.geturl()).path)
+              except urllib.error.HTTPError as e:print(path,e.code)
           PY
