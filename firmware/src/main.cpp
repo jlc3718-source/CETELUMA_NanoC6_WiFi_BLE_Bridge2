@@ -43,6 +43,7 @@ Scheduler scheduler(&store.get());
 
 bool manualOverride=false,power=true;
 static time_t manualOverrideUntil=0;
+static bool favoriteOverride=false;
 uint8_t brightness=100,speedLevel=1;
 Theme runningTheme;
 static Theme lastVisibleTheme;
@@ -110,7 +111,7 @@ static uint16_t parseTime(const String& s,uint16_t def){if(s.length()<5)return d
 static String fmtTime(uint16_t m){char b[6];snprintf(b,sizeof(b),"%02d:%02d",m/60,m%60);return b;}
 static String fmtDisplayTime(uint16_t m){uint8_t h=(uint8_t)((m/60U)%24U),min=(uint8_t)(m%60U);const bool pm=h>=12U;uint8_t h12=(uint8_t)(h%12U);if(!h12)h12=12U;char b[12];snprintf(b,sizeof(b),"%u:%02u %s",h12,min,pm?"PM":"AM");return String(b);}
 static bool timeValid(){return time(nullptr)>1700000000;}
-static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.106";
+static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.107";
 static bool bootFirmwareCheckPending=true,bootRecoveryMode=false,bootMarkedHealthy=false;
 static uint32_t bootHealthyAfter=0;
 static constexpr uint32_t BOOT_HEALTHY_GRACE_MS=120UL*1000UL;
@@ -482,6 +483,48 @@ static time_t nextPlannedScheduleChange(time_t now){
   }
   return now+24*60*60;
 }
+// A favorite replaces the scene, not the configured lighting on/off window.
+static bool favoriteSchedulePoweredAt(time_t epoch){
+  tm local{};localtime_r(&epoch,&local);const auto& cfg=store.get();
+  return (cfg.schedulerEnabled&&scheduler.inRunWindow(local))||
+         (cfg.schedule2Enabled&&scheduler.inSchedule2Window(local));
+}
+static time_t nextFavoritePowerBoundary(time_t now){
+  const bool active=favoriteSchedulePoweredAt(now);
+  time_t probe=((now/60)+1)*60;
+  for(uint16_t i=0;i<24U*60U;i++,probe+=60){
+    if(favoriteSchedulePoweredAt(probe)!=active)return probe;
+    if((i&31U)==0U)yield();
+  }
+  return now+24*60*60;
+}
+static void clearFavoriteOverride(){
+  favoriteOverride=false;
+  Preferences p;if(p.begin("anderson-favrun",false)){if(p.isKey("active"))p.remove("active");p.end();}
+}
+static bool saveFavoriteOverride(){
+  JsonDocument d;d["until"]=(int64_t)manualOverrideUntil;d["name"]=runningTheme.name;
+  d["effect"]=effectName(runningTheme.effect);d["brightness"]=brightness;d["speed"]=speedLevel;
+  d["target"]=ble.getTarget();JsonArray a=d["colors"].to<JsonArray>();
+  for(uint8_t i=0;i<runningTheme.colorCount&&i<8;i++)a.add(runningTheme.colors[i]&0xFFFFFFUL);
+  String raw;serializeJson(d,raw);Preferences p;if(!p.begin("anderson-favrun",false))return false;
+  const bool ok=p.putString("active",raw)==raw.length();p.end();return ok;
+}
+static void restoreFavoriteOverride(){
+  Preferences p;if(!p.begin("anderson-favrun",true))return;
+  String raw=p.getString("active","");p.end();if(!raw.length())return;
+  JsonDocument d;if(deserializeJson(d,raw)){clearFavoriteOverride();return;}
+  time_t until=(time_t)(d["until"]|int64_t(0));JsonArray a=d["colors"].as<JsonArray>();
+  String name=d["name"]|String("");
+  if(name.isEmpty()||a.isNull()||a.size()==0||a.size()>8||
+     (timeValid()&&until>0&&time(nullptr)>=until)){clearFavoriteOverride();return;}
+  Theme restored;restored.name=name;restored.effect=effectFromString(d["effect"]|String("Jump"));restored.colorCount=0;
+  for(JsonVariant c:a)restored.colors[restored.colorCount++]=c.as<uint32_t>()&0xFFFFFFUL;
+  if(!themeHasVisibleColor(restored)){clearFavoriteOverride();return;}
+  runningTheme=restored;brightness=constrain(d["brightness"]|100,1,100);speedLevel=constrain(d["speed"]|1,1,5);
+  ble.setTarget(constrain(d["target"]|0,0,2));power=true;
+  favoriteOverride=true;manualOverride=true;manualOverrideUntil=until;
+}
 static size_t collectTonightOptions(const tm& night,bool seen[MAX_BUILTIN_EVENTS],Theme* customTheme=nullptr,uint8_t* customBr=nullptr,uint8_t* customSp=nullptr,String* customId=nullptr){
   memset(seen,0,sizeof(bool)*MAX_BUILTIN_EVENTS);
   Theme ct;uint8_t cb=100,cs=1;String cid;
@@ -675,6 +718,11 @@ void evaluateSchedule(bool force=false,const char* cause="scheduler"){
     if(n<tonightOptionUntil){if(force)applyRunning(true);return;}
     tonightOptionOverride=false;tonightOptionUntil=0;tonightOptionId="";
   }
+  if(favoriteOverride){
+    if(!manualOverrideUntil){manualOverrideUntil=nextFavoritePowerBoundary(n);saveFavoriteOverride();}
+    if(n<manualOverrideUntil){if(force)applyRunning(true);return;}
+    clearFavoriteOverride();manualOverride=false;manualOverrideUntil=0;
+  }
   if(manualOverride){if(!manualOverrideUntil){manualOverrideUntil=nextPlannedScheduleChange(n);if(force)applyRunning(true);return;}if(n<manualOverrideUntil){if(force)applyRunning(true);return;}manualOverride=false;manualOverrideUntil=0;}tm l{};localtime_r(&n,&l);auto&s=store.get();uint8_t previousBrightness=brightness,previousSpeed=speedLevel;
   ble.setTarget(0);brightness=100;speedLevel=1;bool schedule1Active=s.schedulerEnabled&&scheduler.inRunWindow(l);bool schedule2Active=s.schedule2Enabled&&scheduler.inSchedule2Window(l);if(!schedule1Active&&!schedule2Active){const bool changed=power;if(power){power=false;ble.setPower(false);}if(changed||force)recordSceneState(cause);return;}
   tm themeLocal=l;if(schedule2Active&&!schedule1Active){int mins=l.tm_hour*60+l.tm_min;uint16_t schedule1Start=s.schedule1StartAtDusk?scheduler.civilDuskMinutes(l):s.onMinutes;if(mins<schedule1Start){themeLocal.tm_mday-=1;themeLocal.tm_isdst=-1;mktime(&themeLocal);}}
@@ -791,11 +839,15 @@ void setupRoutes(){
   });
   server.on("/api/login-preview",HTTP_GET,[]{if(!bootAllowsControls())return;sendJson(loginPreviewJson());});
   server.on("/api/state",HTTP_GET,[]{if(!requireUser())return;sendJson(stateJson());});
-  server.on("/api/resume",HTTP_POST,[]{if(!requireUser())return;if(!timeValid()){sendJson("{\"ok\":false,\"error\":\"Waiting for time sync before resuming schedule\"}",503);return;}manualOverride=false;manualOverrideUntil=0;tonightOptionOverride=false;tonightOptionUntil=0;tonightOptionId="";evaluateSchedule(true,"manual-resume");sendJson(stateJson());});
+  server.on("/api/resume",HTTP_POST,[]{if(!requireUser())return;if(!timeValid()){sendJson("{\"ok\":false,\"error\":\"Waiting for time sync before resuming schedule\"}",503);return;}clearFavoriteOverride();manualOverride=false;manualOverrideUntil=0;tonightOptionOverride=false;tonightOptionUntil=0;tonightOptionId="";evaluateSchedule(true,"manual-resume");sendJson(stateJson());});
 
   server.on("/api/control",HTTP_POST,[]{
     if(!requireUser())return;JsonDocument d;if(!body(d))return;tonightOptionOverride=false;tonightOptionUntil=0;tonightOptionId="";manualOverride=true;manualOverrideUntil=timeValid()?nextPlannedScheduleChange(time(nullptr)):0;
     const bool sceneRequested=!d["name"].isNull()||!d["effect"].isNull()||d["colors"].is<JsonArray>();
+    const bool favoriteRequested=(d["favoriteOverride"]|false)&&sceneRequested;
+    const bool keepFavorite=favoriteRequested||(favoriteOverride&&!sceneRequested&&d["power"].isNull());
+    if(!keepFavorite&&favoriteOverride)clearFavoriteOverride();
+    if(keepFavorite){favoriteOverride=true;manualOverrideUntil=timeValid()?nextFavoritePowerBoundary(time(nullptr)):0;}
     const bool masterPowerCommand=!d["power"].isNull()&&!sceneRequested;
     if(masterPowerCommand)ble.setTarget(0);
     if(!d["power"].isNull())power=d["power"].as<bool>();else if(sceneRequested)power=true;
@@ -809,6 +861,7 @@ void setupRoutes(){
       const bool effectRequested=!d["effect"].isNull();const Effect chosenEffect=runningTheme.effect;
       runningTheme=restoredManualTheme();if(effectRequested)runningTheme.effect=chosenEffect;
     }
+    if(favoriteOverride&&!saveFavoriteOverride()){clearFavoriteOverride();server.send(500,"text/plain","Favorite override storage failed");return;}
     applyRunning(true);
     recordSceneState("manual-control");
     const int8_t diagSlot=ble.getTarget()?((int8_t)ble.getTarget()-1):-1;
@@ -845,6 +898,7 @@ void setupRoutes(){
     tm night{};if(!currentLightingNight(night)){server.send(503,"application/json","{\"ok\":false,\"error\":\"Tonight is unavailable\"}");return;}
     Theme chosen;uint8_t br=100,sp=1;if(!tonightOptionById(night,id,chosen,br,sp)){server.send(409,"application/json","{\"ok\":false,\"error\":\"That event is not an eligible option for this lighting night\"}");return;}
     time_t now=time(nullptr);tm local{};localtime_r(&now,&local);auto& cfg=store.get();const bool s1=cfg.schedulerEnabled&&scheduler.inRunWindow(local),s2=cfg.schedule2Enabled&&scheduler.inSchedule2Window(local);if(s2&&!s1)br=cfg.schedule2Brightness;
+    if(favoriteOverride)clearFavoriteOverride();
     tonightOptionUntil=nextPlannedScheduleChange(now);tonightOptionId=id;tonightOptionOverride=true;manualOverride=false;ble.setTarget(0);power=true;brightness=br;speedLevel=sp;runningTheme=chosen;applyRunning(true);recordSceneState("tonight-option");
     JsonDocument out;out["ok"]=true;out["id"]=id;out["name"]=chosen.name;out["effect"]=effectName(chosen.effect);out["speed"]=sp;out["brightness"]=br;out["until"]=(int64_t)tonightOptionUntil;JsonArray colors=out["colors"].to<JsonArray>();for(uint8_t c=0;c<chosen.colorCount;c++)colors.add(colorHex(chosen.colors[c]));String json;serializeJson(out,json);sendJson(json);
   });
@@ -1151,6 +1205,7 @@ void setup(){
   NimBLEDevice::setPower(bleTxDbm);
 #endif
   runningTheme.name="Yellow";runningTheme.effect=Effect::Jump;runningTheme.colors[0]=0xE08700;runningTheme.colorCount=1;
+  restoreFavoriteOverride();
   evaluateSchedule(true,"startup");if(!timeValid())recordSceneState("boot-await-time");if(timeValid())lastScheduleMinute=time(nullptr)/60;bootHealthyAfter=millis()+BOOT_HEALTHY_GRACE_MS;digitalWrite(BLUE_LED,LOW);
 }
 void loop(){
