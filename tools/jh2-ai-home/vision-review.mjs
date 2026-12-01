@@ -4,17 +4,12 @@ import {readFileSync} from 'node:fs';
 import {decodeGif40} from './ai_home_autonomous.mjs';
 import {encode40PNG} from './local_ai.mjs';
 
-const MODEL='moondream',CANDIDATE='qwen3-vl:2b',GEMMA='gemma4:12b-it-qat';
+const MODEL='moondream',CANDIDATE='qwen3-vl:2b',GEMMA='gemma4:12b';
 export function visionModel(){try{const x=JSON.parse(readFileSync('/app/ai_home_vision_model.json','utf8'));if([CANDIDATE,GEMMA].includes(x.model)&&x.qualified===true)return x.model}catch{}return MODEL}
 export const preferredPlanningModel=()=>visionModel()===GEMMA?GEMMA:'qwen2.5:1.5b-instruct';
 let inferenceChain=Promise.resolve();
 export function gemmaInference(task){
- const run=inferenceChain.then(async()=>{
-  const available=()=>Number(readFileSync('/proc/meminfo','utf8').match(/MemAvailable:\s+(\d+)/)?.[1]||0)/1024;
-  for(let i=0;i<12&&available()<8200;i++)await new Promise(resolve=>setTimeout(resolve,5000));
-  if(available()<8200)throw Error('Gemma 4 QAT paused: insufficient available server RAM');
-  return task();
- });
+ const run=inferenceChain.then(task);
  inferenceChain=run.catch(()=>{});return run;
 }
 export async function gemmaRequest(input,init={}){
