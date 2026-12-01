@@ -13,34 +13,39 @@ jobs:
   restore:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
-      - name: Verify and recover only the existing connector service
+      - name: Isolate startup failure without exposing configuration or credentials
         shell: bash
         run: |
           set -euo pipefail
           unit=oracle-home-development.service
-          local_url=http://127.0.0.1:8186/health
-          public_url=https://oracle-home-dev.150.136.245.51.sslip.io/health
-          code() { curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$1" || true; }
-          sudo -n systemctl show "$unit" -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus
-          test "$(sudo -n systemctl show "$unit" -p LoadState --value)" = loaded
-          before="$(code "$local_url")"
-          echo "Local health before: $before"
-          echo "Public health before: $(code "$public_url")"
-          if [ "$before" != 200 ]; then
-            sudo -n systemctl restart "$unit"
-          fi
-          for i in $(seq 1 12); do
-            local_code="$(code "$local_url")"
-            public_code="$(code "$public_url")"
-            echo "Health check $i: local=$local_code public=$public_code"
-            if [ "$local_code" = 200 ] && [ "$public_code" = 200 ]; then
-              echo "Connector restored; no production application or authorization state changed."
-              exit 0
-            fi
-            sleep 3
-          done
-          sudo -n systemctl show "$unit" -p ActiveState -p SubState -p Result -p ExecMainStatus
-          echo "Connector not yet healthy; no other services changed."
-          exit 1
+          sudo -n systemctl show "$unit" -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p WorkingDirectory -p User -p FragmentPath
+          df -h / /opt
+          df -i / /opt
+          sudo -n journalctl -u "$unit" -n 160 --no-pager -o cat | python3 -c '
+          import sys,re,collections
+          s=sys.stdin.read()
+          patterns={
+          "missing_python_module":r"ModuleNotFoundError: No module named [\x27\x22]([A-Za-z_][A-Za-z0-9_.]*)",
+          "missing_node_module":r"(?:Cannot find module|Cannot find package) [\x27\x22]([@A-Za-z0-9_.\-/]+)",
+          "python_error_type":r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)):",
+          "node_error_code":r"\b(EADDRINUSE|EACCES|ENOENT|ENOSPC|ERR_MODULE_NOT_FOUND|ERR_REQUIRE_ESM|ERR_INVALID_ARG_TYPE|ECONNREFUSED|ERR_DLOPEN_FAILED)\b",
+          "connector_source_path":r"(/opt/oracle-home-development/[A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs))",
+          "missing_file":r"No such file or directory",
+          "permission_denied":r"Permission denied",
+          "no_space":r"No space left on device",
+          "invalid_configuration":r"(?i)configuration error|missing required environment|validation error",
+          "out_of_memory":r"(?i)out of memory|heap limit|memoryerror",
+          "python_syntax":r"SyntaxError|IndentationError",
+          "database_error":r"(?i)database is locked|database disk image is malformed|unable to open database file",
+          }
+          for label,p in patterns.items():
+              vals=re.findall(p,s)
+              if vals:
+                  if re.compile(p).groups:
+                      print(label,dict(collections.Counter(vals).most_common(10)))
+                  else: print(label,len(vals))
+          print("journal_lines",len(s.splitlines()))
+          '
+          echo 'Diagnostic complete; no service configuration or production files changed.'
