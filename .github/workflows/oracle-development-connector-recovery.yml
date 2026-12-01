@@ -15,37 +15,30 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 3
     steps:
-      - name: Isolate startup failure without exposing configuration or credentials
+      - name: Locate the exact Python startup ValueError
         shell: bash
         run: |
           set -euo pipefail
-          unit=oracle-home-development.service
-          sudo -n systemctl show "$unit" -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus -p WorkingDirectory -p User -p FragmentPath
-          df -h / /opt
-          df -i / /opt
-          sudo -n journalctl -u "$unit" -n 160 --no-pager -o cat | python3 -c '
-          import sys,re,collections
-          s=sys.stdin.read()
-          patterns={
-          "missing_python_module":r"ModuleNotFoundError: No module named [\x27\x22]([A-Za-z_][A-Za-z0-9_.]*)",
-          "missing_node_module":r"(?:Cannot find module|Cannot find package) [\x27\x22]([@A-Za-z0-9_.\-/]+)",
-          "python_error_type":r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception)):",
-          "node_error_code":r"\b(EADDRINUSE|EACCES|ENOENT|ENOSPC|ERR_MODULE_NOT_FOUND|ERR_REQUIRE_ESM|ERR_INVALID_ARG_TYPE|ECONNREFUSED|ERR_DLOPEN_FAILED)\b",
-          "connector_source_path":r"(/opt/oracle-home-development/[A-Za-z0-9_./-]+\.(?:py|js|mjs|cjs))",
-          "missing_file":r"No such file or directory",
-          "permission_denied":r"Permission denied",
-          "no_space":r"No space left on device",
-          "invalid_configuration":r"(?i)configuration error|missing required environment|validation error",
-          "out_of_memory":r"(?i)out of memory|heap limit|memoryerror",
-          "python_syntax":r"SyntaxError|IndentationError",
-          "database_error":r"(?i)database is locked|database disk image is malformed|unable to open database file",
-          }
-          for label,p in patterns.items():
-              vals=re.findall(p,s)
-              if vals:
-                  if re.compile(p).groups:
-                      print(label,dict(collections.Counter(vals).most_common(10)))
-                  else: print(label,len(vals))
-          print("journal_lines",len(s.splitlines()))
-          '
-          echo 'Diagnostic complete; no service configuration or production files changed.'
+          sudo -n python3 - <<'PY'
+          import ast, pathlib, re, subprocess
+          path=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
+          s=subprocess.check_output(['journalctl','-u','oracle-home-development.service','-n','100','--no-pager','-o','cat'],text=True)
+          traces=re.findall(r'File "/opt/oracle-home-development/oracle_dev.py", line (\d+), in ([A-Za-z_<>][A-Za-z0-9_<>]*)',s)
+          print('Trace frames:',list(dict.fromkeys(traces)))
+          tree=ast.parse(path.read_text())
+          lines={int(n) for n,_ in traces}
+          for n in sorted(lines):
+              candidates=[a for a in ast.walk(tree) if isinstance(a,ast.stmt) and getattr(a,'lineno',0)<=n<=getattr(a,'end_lineno',0)]
+              if not candidates:continue
+              a=min(candidates,key=lambda a:a.end_lineno-a.lineno)
+              # Print syntax only, omitting all literal values and source comments.
+              class Scrub(ast.NodeTransformer):
+                  def visit_Constant(self,node):return ast.copy_location(ast.Constant(value='[literal]'),node)
+              if isinstance(a,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.If,ast.Try,ast.With,ast.For,ast.While)): 
+                  print(n,type(a).__name__,getattr(a,'name',''));continue
+              print(n,ast.unparse(Scrub().visit(a))[:400])
+          msgs=re.findall(r'ValueError: ([^\n]+)',s)
+          patterns=['invalid literal for int','not enough values to unpack','too many values to unpack','badly formed hexadecimal','invalid port','invalid url','invalid origin','invalid issuer','invalid hostname','invalid configuration','invalid salt','invalid base64','invalid padding','invalid key','invalid token','invalid json','could not convert string to float','invalid mode','invalid format','embedded null byte','invalid path','unknown url type','port could not be cast','expected','missing','must be','not allowed','unsupported','does not match']
+          for m in set(msgs):
+              print('ValueError categories:',[p for p in patterns if p in m.lower()])
+          PY
