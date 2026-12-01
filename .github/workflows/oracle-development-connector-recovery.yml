@@ -15,26 +15,22 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 3
     steps:
-      - name: Locate the web-only gate and verify API access remains protected
+      - name: Examine exact web routing and independent authorization checks
         shell: bash
         run: |
           set -euo pipefail
           sudo -n python3 - <<'PY'
-          import subprocess,re,urllib.request,urllib.error
+          import subprocess,re
           s=subprocess.check_output(['docker','exec','jason-home-2-web','cat','/app/server.mjs'],text=True)
           lines=s.splitlines()
-          # Inspect only gate and routing statements; redact every string except route paths.
+          # Output narrow source ranges only, with all non-route string literals and HTML removed.
           def scrub(l):
               l=re.sub(r'(?s)<(?:!doctype|html|form).*','[html omitted]',l,flags=re.I)
               def hide(m):
                   v=m.group(2)
                   return m.group(0) if re.fullmatch(r'/[A-Za-z0-9_./*-]*',v) else m.group(1)+'[literal]'+m.group(1)
-              return re.sub(r"""(['"])([^'"]*)\1""",hide,l)[:320]
-          for i,l in enumerate(lines):
-              if re.search(r'(?i)password|loginpage|loginform|webauth|web.*gate|gate.*web|pin.session|/api/session|authrequired|authenticated|hasauth|isauth|unauthoriz',l) and (i>4900 or i<2650):
-                  print(i+1,scrub(l))
-          for path in ('/','/curtain.js','/api/curtain/status','/api/session'):
-              try:
-                  with urllib.request.urlopen('http://127.0.0.1:8081'+path,timeout=5) as r:print('Anonymous',path,r.status,r.headers.get_content_type())
-              except urllib.error.HTTPError as e:print('Anonymous',path,e.code)
+              return re.sub(r"""(['"`])([^'"`]*)\1""",hide,l)[:420]
+          for a,b in [(5035,5085),(5129,5185),(5605,5655),(5695,5755)]:
+              for i in range(a-1,b):
+                  if i<len(lines):print(i+1,scrub(lines[i]))
           PY
