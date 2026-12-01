@@ -1,0 +1,227 @@
+name: Approved Oracle performance settings
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/oracle-approved-performance.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  apply:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 12
+    steps:
+      - name: Activate persistent 2 GiB LZ4 ZRAM above existing disk swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          swapon --noheadings --raw --show=NAME | grep -Fx /swapfile
+          test "$(sudo -n stat -c %s /swapfile)" = 12884901888
+          script=/usr/local/sbin/jh2-zram-swap-start
+          unit=/etc/systemd/system/jh2-zram-swap.service
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/start" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          if swapon --noheadings --raw --show=NAME | grep -q '^/dev/zram'; then
+            zramctl --bytes
+            swapon --show --bytes
+            exit 0
+          fi
+          modprobe zram
+          dev="$(zramctl --find --size 2G --algorithm lz4)"
+          if ! mkswap "$dev" || ! swapon -p 100 "$dev"; then
+            zramctl --reset "$dev"
+            exit 1
+          fi
+          SH
+          cat > "$tmp/unit" <<'UNIT'
+          [Unit]
+          Description=Jason Home Oracle compressed emergency swap
+          After=local-fs.target
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/sbin/jh2-zram-swap-start
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+          for pair in "$script:$tmp/start" "$unit:$tmp/unit"; do
+            dest="${pair%%:*}"; src="${pair#*:}"
+            if sudo -n test -e "$dest"; then sudo -n cmp "$src" "$dest"; fi
+          done
+          sudo -n install -m 0755 "$tmp/start" "$script"
+          sudo -n install -m 0644 "$tmp/unit" "$unit"
+          sudo -n systemctl daemon-reload
+          if ! sudo -n systemctl enable --now jh2-zram-swap.service; then
+            sudo -n systemctl disable jh2-zram-swap.service || true
+            exit 1
+          fi
+          sudo -n systemctl is-enabled jh2-zram-swap.service
+          sudo -n systemctl is-active jh2-zram-swap.service
+          swapon --show --bytes
+          zramctl --bytes
+          swapon --noheadings --raw --bytes --show=NAME,SIZE,PRIO | awk '$1 ~ /^\/dev\/zram/ && $2>=2147479552 && $3==100 {ok=1} END{exit !ok}'
+          swapon --noheadings --raw --show=NAME | grep -Fx /swapfile
+          sysctl vm.swappiness
+      - name: Permit Ollama to use the entire two-core server
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          C=jh2-ai-llm
+          D=(sudo -n docker)
+          test "$(nproc)" = 2
+          before="$("${D[@]}" inspect -f '{{.HostConfig.NanoCpus}}' "$C")"
+          echo "Previous NanoCpus=$before"
+          test "$before" = 650000000 || test "$before" = 2000000000 || test "$before" = 0
+          "${D[@]}" update --cpus 0 "$C" || true
+          after="$("${D[@]}" inspect -f '{{.HostConfig.NanoCpus}}' "$C")"
+          if [ "$after" != 0 ]; then
+            "${D[@]}" update --cpus 2 "$C"
+            after="$("${D[@]}" inspect -f '{{.HostConfig.NanoCpus}}' "$C")"
+          fi
+          test "$after" = 0 || test "$after" = 2000000000
+          echo "Applied NanoCpus=$after (0 unlimited; 2000000000 entire host)"
+          "${D[@]}" inspect -f 'CPU quota={{.HostConfig.CpuQuota}} CPU period={{.HostConfig.CpuPeriod}} cpuset={{.HostConfig.CpusetCpus}} Running={{.State.Running}}' "$C"
+          "${D[@]}" exec "$C" cat /sys/fs/cgroup/cpu.max || true
+          "${D[@]}" exec "$C" ollama list
+          "${D[@]}" inspect -f 'Compose service={{index .Config.Labels "com.docker.compose.service"}} Compose config={{index .Config.Labels "com.docker.compose.project.config_files"}}' "$C"
+      - name: Apply approved 4096-token context to the production Gemma adapter
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          D=(sudo -n docker)
+          G=jason-home-2-web
+          B="$(mktemp -d "$HOME/jh2-ai-performance.XXXXXXXX")"
+          chmod 700 "$B"
+          f=ai_home_vision_review.mjs
+          "${D[@]}" cp "$G:/app/$f" "$B/$f"
+          "${D[@]}" cp "$G:/app/server.mjs" "$B/server.mjs"
+          sudo -n chown "$(id -u):$(id -g)" "$B/$f" "$B/server.mjs"
+          python3 - "$B" <<'PY'
+          import pathlib,sys,re
+          root=pathlib.Path(sys.argv[1])
+          p=root/'ai_home_vision_review.mjs'
+          s=p.read_text()
+          assert s.count('num_ctx:2048')+s.count('num_ctx:4096')==2
+          assert 'num_thread:2' in s
+          (root/'vision-stage.mjs').write_text(s.replace('num_ctx:2048','num_ctx:4096'))
+          p=root/'server.mjs'
+          s=p.read_text()
+          # Preserve the read-only legacy module. Its injectable request adapter
+          # can supply the approved Gemma options at the gateway call site.
+          pattern=r'const localAI=createLocalAI\(\{([^{}\n]*)\}\);'
+          match=re.search(pattern,s)
+          if match:
+              args=match.group(1)
+              if 'request:gemmaRequest' in args.replace(' ',''):
+                  print('Legacy gateway already uses Gemma adapter')
+              elif 'request:' not in args:
+                  if re.search(r'\bgemmaRequest\b',s) and re.search(r'import[^;]*\bgemmaRequest\b[^;]*;',s):
+                      s=s[:match.start(1)]+args+',request:gemmaRequest'+s[match.end(1):]
+                      print('Gateway legacy caller routed through existing Gemma adapter')
+                  else:
+                      print('Legacy direct gateway caller could not be changed safely; verify separately')
+              else:
+                  print('Legacy gateway has a different request adapter; verify separately')
+          else:
+              print('Legacy gateway call shape differs; verify separately')
+          (root/'server-stage.mjs').write_text(s)
+          PY
+          for f2 in vision-stage.mjs server-stage.mjs; do
+            "${D[@]}" cp "$B/$f2" "$G:/tmp/jh2-$f2"
+            "${D[@]}" exec "$G" node --check "/tmp/jh2-$f2"
+            "${D[@]}" exec -u 0 "$G" rm -f "/tmp/jh2-$f2"
+          done
+          oldmode="$("${D[@]}" exec "$G" stat -c %a "/app/$f")"
+          oldowner="$("${D[@]}" exec "$G" stat -c %u:%g "/app/$f")"
+          servermode="$("${D[@]}" exec "$G" stat -c %a /app/server.mjs)"
+          serverowner="$("${D[@]}" exec "$G" stat -c %u:%g /app/server.mjs)"
+          test "$("${D[@]}" exec "$G" sha256sum "/app/$f" | cut -d' ' -f1)" = "$(sha256sum "$B/$f" | cut -d' ' -f1)"
+          test "$("${D[@]}" exec "$G" sha256sum /app/server.mjs | cut -d' ' -f1)" = "$(sha256sum "$B/server.mjs" | cut -d' ' -f1)"
+          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
+          restore=1
+          put(){ "${D[@]}" cp "$1" "$G:/app/$2"; "${D[@]}" exec -u 0 "$G" chown "$3" "/app/$2"; "${D[@]}" exec -u 0 "$G" chmod "$4" "/app/$2"; }
+          rollback(){
+            if [ "$restore" = 1 ];then
+              set +e
+              put "$B/$f" "$f" "$oldowner" "$oldmode"
+              put "$B/server.mjs" server.mjs "$serverowner" "$servermode"
+              "${D[@]}" restart "$G" >/dev/null
+              echo 'Gateway rollback performed'
+            fi
+          }
+          trap rollback EXIT
+          put "$B/vision-stage.mjs" "$f" "$oldowner" "$oldmode"
+          if ! cmp -s "$B/server.mjs" "$B/server-stage.mjs"; then put "$B/server-stage.mjs" server.mjs "$serverowner" "$servermode"; fi
+          "${D[@]}" restart "$G" >/dev/null
+          code=000
+          for i in $(seq 1 25); do
+            code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            [ "$code" = "$before" ] && break
+            sleep 2
+          done
+          test "$code" = "$before"
+          "${D[@]}" exec "$G" node --input-type=module -e 'import fs from "node:fs";const s=fs.readFileSync("/app/ai_home_vision_review.mjs","utf8");if((s.match(/num_ctx:4096/g)||[]).length!==2||!s.includes("num_thread:2"))process.exit(1);console.log("Gemma adapter context 4096, threads 2");'
+          "${D[@]}" exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1);console.log("Gemma selected for vision and planning");'
+          restore=0
+          echo "Gateway HTTP $code; backup $B"
+      - name: Increase Nextcloud APCu to 64 MiB and retain Redis
+        if: success() || failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          nc(){ sudo -n -u ubuntu env HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus /srv/nextcloud/setup/podman "$@"; }
+          C=nextcloud-app
+          p=/usr/local/etc/php/conf.d/zz-jh2-apcu.ini
+          nc exec "$C" php -r 'echo "Before APCu=",ini_get("apc.shm_size"),PHP_EOL;'
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;s=json.load(sys.stdin);assert s.get("installed") and not s.get("maintenance")'
+          had=0
+          backup="$(mktemp)"
+          if nc exec "$C" test -e "$p"; then nc exec "$C" cat "$p" > "$backup"; had=1; fi
+          rollback=1
+          cleanup(){
+            if [ "$rollback" = 1 ]; then
+              set +e
+              if [ "$had" = 1 ]; then nc exec -i -u 0 "$C" sh -c 'cat > "$1"' sh "$p" < "$backup";else nc exec -u 0 "$C" rm -f "$p";fi
+              nc restart "$C" >/dev/null
+              echo 'Nextcloud APCu rollback performed'
+            fi
+            rm -f "$backup"
+          }
+          trap cleanup EXIT
+          printf 'apc.shm_size=64M\n' | nc exec -i -u 0 "$C" sh -c 'umask 022; cat > "$1"' sh "$p"
+          nc exec "$C" php -r 'if(ini_get("apc.shm_size")!=="64M")exit(1);echo "APCu=64M\n";'
+          nc restart "$C" >/dev/null
+          healthy=0
+          for i in $(seq 1 25);do
+            if curl -fsS --max-time 4 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;s=json.load(sys.stdin);assert s.get("installed") and not s.get("maintenance")'; then healthy=1;break;fi
+            sleep 2
+          done
+          test "$healthy" = 1
+          nc exec "$C" php -r 'if(ini_get("apc.shm_size")!=="64M")exit(1);echo "Verified APCu=64M after restart\n";'
+          nc exec "$C" php -r 'include "/var/www/html/config/config.php";foreach(["memcache.distributed","memcache.locking"] as $k){echo $k,"=",($CONFIG[$k]??"(unset)"),PHP_EOL;}'
+          rollback=0
+          echo 'Nextcloud healthy; Redis configuration untouched'
+      - name: Verify services and final resource settings without benchmarks
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          D=(sudo -n docker)
+          free -m
+          swapon --show
+          zramctl
+          "${D[@]}" ps --format '{{.Names}} | {{.Status}}'
+          "${D[@]}" inspect -f 'Ollama NanoCPUs={{.HostConfig.NanoCpus}} Running={{.State.Running}}' jh2-ai-llm
+          "${D[@]}" exec jh2-ai-llm ollama list
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;s=json.load(sys.stdin);assert s.get("installed") and not s.get("maintenance");print("Nextcloud healthy")'
+          curl -sS --max-time 8 -o /dev/null -w 'Gateway HTTP %{http_code}\n' http://127.0.0.1:8081/
