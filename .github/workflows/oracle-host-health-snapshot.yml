@@ -42,3 +42,12 @@ jobs:
           sudo -n docker exec jh2-ai-llm ollama list || true
           echo '=== Recent kernel OOM event count ==='
           sudo -n journalctl -k --since '24 hours ago' --no-pager | grep -Eic 'out of memory|oom-kill|killed process' || true
+          echo '=== OOM event details (last 24 hours) ==='
+          sudo -n journalctl -k --since '24 hours ago' --no-pager | grep -Ei 'invoked oom-killer|oom-kill:|out of memory|killed process|oom_reaper' | tail -40 || true
+          echo '=== Gateway model selection (allowlisted fields only) ==='
+          sudo -n docker exec jason-home-2-web node --input-type=module -e 'import fs from "node:fs";const p="/app/ai_home_vision_model.json";if(fs.existsSync(p)){const c=JSON.parse(fs.readFileSync(p));console.log(JSON.stringify({model:c.model,qualified:c.qualified}))};for(const k of ["JH2_LOCAL_AI_MODEL","JH2_AI_MODEL","OLLAMA_MODEL"]){if(process.env[k])console.log(k+"="+process.env[k])};try{const m=await import("/app/ai_home_vision_review.mjs");console.log(JSON.stringify({vision:m.visionModel?.(),planning:m.preferredPlanningModel?.()}))}catch(e){console.log("Model adapter inspection unavailable")}' || true
+          echo '=== Model references in deployed application source (names only) ==='
+          for c in jason-home jason-home-2-web; do
+            echo "$c"
+            sudo -n docker exec "$c" sh -c 'grep -RIlE "qwen3-vl:2b|qwen2.5:1.5b-instruct|moondream|gemma4:12b-it-qat" /app --include="*.mjs" --include="*.js" --exclude-dir=node_modules --exclude-dir=.git 2>/dev/null | head -25' || true
+          done
