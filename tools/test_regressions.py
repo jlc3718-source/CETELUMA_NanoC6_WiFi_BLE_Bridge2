@@ -21,10 +21,13 @@ assert 'manualPendingSettings' in web and 'manualPendingSettings[key]' in web
 assert 'n.value=e,n.dispatchEvent(new Event("change",{bubbles:!0}))' in mock
 assert 'Math.floor(phase)%count' in mock
 assert 'normalized.effect==Effect::Breath' not in ble
-assert 'case Effect::Breath: return "Breath";' in types
-assert 'if (s=="Breath" || s=="Pulse") return Effect::Breath;' in types
-assert '<option value="Breath">Breath</option>' in web
-assert ('const e=["Jump","Breath","Strobe","Solid"]' in mock or "const e=['Jump','Breath','Strobe','Solid']" in mock)
+assert 'case Effect::Breath: return "Flash";' in types
+assert 'if (s=="Breath" || s=="Pulse") return Effect::Strobe;' in types
+assert 'if (s=="Flash" || s=="Strobe" || s=="Twinkle") return Effect::Strobe;' in types
+assert '<option value="Breath">' not in web and '<option value="Flash">Flash</option>' in web
+assert 'Test Breath' not in web and 'Test Flash' in web
+assert '["Jump","Flash","Solid"]' in web
+assert 'const e=["Jump","Flash","Solid"]' in mock
 assert 'v3EffectPicker' in mock and 'v3EffectButton' in mock and 'v3EffectNative' in mock
 assert 'EFFECT_BUTTON_VALUES' not in web and 'enhanceEffectSelect' not in web and 'enhanceEffectButtons' not in web
 assert 'const SEMANTIC_COLOR_VISUAL=' in web and 'semanticColorName' in web and 'semanticColorVisual' in web
@@ -37,7 +40,7 @@ speed_values=[int(x) for x in re.findall(r'\b\d+\b',speed_block.group(1))]; asse
 assert 'EVENT_SPEEDS[index]>2?2:EVENT_SPEEDS[index]' in ev
 assert 'scheduledEventSpeedHint=constrain(o.speed,1,2)' in main and 'next.speed=constrain(sp,1,2)' in main
 assert 'sp=min((uint8_t)2,qs)' in main
-assert 'String raw=String("v5|")' in main and '!head.startsWith("v4|")&&o.effect==Effect::Breath' in main
+assert 'String raw=String("v5|")' in main and 'if(runningTheme.effect==Effect::Breath)runningTheme.effect=Effect::Strobe;' in main
 assert re.search(r'\.max=["\']2["\']', web) and 'id="eventsSpeed" type="range" min="1" max="2"' in web
 assert 'savedColorLabels' in web and re.search(r'\.name\|\|NAMED_COLOR_PALETTE\[[^\]]+\]\?\.name', web)
 
@@ -62,7 +65,7 @@ assert all(x in mock for x in ['/api/backup/settings','/api/backup/manual','/api
 assert '/api/backup/config' not in web+mock and '/api/backup/now' not in web+mock
 assert 'server.on("/api/backup/status"' in main and 'server.on("/api/backup/settings"' in main and 'server.on("/api/backup/manual"' in main and 'server.on("/api/backup/restore"' in main
 assert 'maybeWeeklySettingsBackup();' in main and 'SETTINGS_BACKUP_WEEK_SECONDS=7UL*24UL*60UL*60UL' in main
-assert ("const values=['Jump','Breath','Strobe','Solid'];" in mock or '["Jump","Breath","Strobe","Solid"]' in mock)
+assert '["Jump","Flash","Solid"]' in mock and '["Jump","Breath","Strobe","Solid"]' not in mock
 assert re.search(r'("Breath"===|==="Breath"|effect===\'Breath\')', mock) and '__REMOVED_BREATH__' not in mock
 assert '.anderson-no-plain-effect-buttons' not in web and 'enhanceEffectButtons' not in web
 
@@ -199,7 +202,7 @@ import subprocess, json
 subprocess.run(['node','--check','firmware/web/v3_mockup.js'],check=True)
 frame=mock.split('function effectPreviewFrame(',1)[1].split('const miniatureEffectInterval=',1)[0]
 blend=web.split('function blendHex(',1)[1].split('function paint(',1)[0]
-subprocess.run(['node','-e','const assert=require("node:assert/strict");function blendHex('+blend+'\nfunction effectPreviewFrame('+frame+'''\nconst colors=["#FF0000","#00FF00"];const step=1000;\nassert.deepEqual(effectPreviewFrame("Solid",colors,9000,step),{color:colors[0],opacity:1});\nassert.equal(effectPreviewFrame("Jump",colors,1000,step).color,colors[1]);\nassert.equal(effectPreviewFrame("Strobe",colors,0,step).opacity,0);\nassert.equal(effectPreviewFrame("Strobe",colors,500,step).opacity,1);\nassert.equal(effectPreviewFrame("Strobe",colors,1500,step).color,colors[1]);\nassert.ok(effectPreviewFrame("Breath",colors,4000,step).opacity>.99);\nassert.equal(effectPreviewFrame("Breath",colors,2000,step).color.replace(/\s/g,""),"rgb(128,128,0)");\n'''],check=True)
+subprocess.run(['node','-e','const assert=require("node:assert/strict");function blendHex('+blend+'\nfunction effectPreviewFrame('+frame+'''\nconst colors=["#FF0000","#00FF00"];const step=1000;\nassert.deepEqual(effectPreviewFrame("Solid",colors,9000,step),{color:colors[0],opacity:1});\nassert.equal(effectPreviewFrame("Jump",colors,1000,step).color,colors[1]);\nassert.equal(effectPreviewFrame("Flash",colors,0,step).opacity,0);\nassert.deepEqual(effectPreviewFrame("Flash",colors,500,step),effectPreviewFrame("Strobe",colors,500,step));\nassert.equal(effectPreviewFrame("Strobe",colors,500,step).opacity,1);\nassert.equal(effectPreviewFrame("Strobe",colors,1500,step).color,colors[1]);\nassert.ok(effectPreviewFrame("Breath",colors,4000,step).opacity>.99);\nassert.equal(effectPreviewFrame("Breath",colors,2000,step).color.replace(/\s/g,""),"rgb(128,128,0)");\n'''],check=True)
 
 # Accelerated, always-live miniature previews; actual speed remains untouched.
 assert 'const miniatureEffectInterval=interval=>' in mock

@@ -63,18 +63,18 @@ struct AppSettings {
 inline const char* effectName(Effect e) {
   switch(e) {
     case Effect::Jump: return "Jump";
-    case Effect::Breath: return "Breath";
-    case Effect::Strobe: return "Strobe";
+    case Effect::Breath: return "Flash"; // Temporarily retired: present as Flash.
+    case Effect::Strobe: return "Flash";
     case Effect::Solid: return "Solid";
   }
   return "Jump";
 }
 
 inline Effect effectFromString(const String& s) {
-  // Current Anderson Home effect set. Breath is supported again; unrelated retired
+  // Breath rendering is retained but temporarily unavailable; unrelated retired
   // legacy names remain mapped to safe supported effects.
-  if (s=="Breath" || s=="Pulse") return Effect::Breath;
-  if (s=="Strobe" || s=="Twinkle") return Effect::Strobe;
+  if (s=="Breath" || s=="Pulse") return Effect::Strobe;
+  if (s=="Flash" || s=="Strobe" || s=="Twinkle") return Effect::Strobe;
   if (s=="Gradient" || s=="Fade" || s=="Rainbow" || s=="Fire" || s=="Water") return Effect::Jump;
   if (s=="Solid" || s=="Static") return Effect::Solid;
   // Jump remains the safe replacement for Chase/Meteor/Candy Cane and unknown names.
