@@ -59,6 +59,8 @@ jobs:
           trap rollback ERR
           "${D[@]}" cp "$B/core.js" "$C:/app/dist/server.js"
           "${D[@]}" cp "$B/gateway.mjs" "$G:/app/server.mjs"
+          "${D[@]}" exec -u 0 "$C" chmod 644 /app/dist/server.js
+          "${D[@]}" exec -u 0 "$G" chmod 644 /app/server.mjs
           "${D[@]}" restart "$C" "$G" >/dev/null
           for i in {1..25}; do
             code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)
