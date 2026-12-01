@@ -152,10 +152,11 @@ jobs:
           if sudo -n docker exec "$G" test -f /app/ai_home_vision_model.json;then sudo -n docker cp "$G:/app/ai_home_vision_model.json" "$backup/model.json";fi
           grep -F "GEMMA='gemma4:12b'" "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs"
           grep -F "draft_num_predict:0" "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs"
+          grep -F "num_batch:128" "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs"
           sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs" "$G:/app/ai_home_vision_review_gemma_candidate.mjs"
           sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review_gemma_candidate.mjs
           sudo -n docker exec "$G" node --check /app/ai_home_vision_review_gemma_candidate.mjs
-          echo 'Testing original 12B Q4 with no custom RAM cap or reserve; speculative drafting disabled'
+          echo 'Testing original 12B Q4 with no RAM cap or reserve; restored vision-compatible batch 128'
           sudo -n docker exec -i "$G" node --input-type=module <<'NODE'
           import fs from 'node:fs';
           import assert from 'node:assert/strict';

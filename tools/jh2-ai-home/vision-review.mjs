@@ -18,7 +18,7 @@ export async function gemmaRequest(input,init={}){
  let body;try{body=JSON.parse(init.body)}catch{return fetch(input,init)}
  if(body.model!==GEMMA)return fetch(input,init);
  return gemmaInference(async()=>{
-  const opts={...body.options,num_ctx:Math.min(2048,Number(body.options?.num_ctx)||2048),draft_num_predict:0,num_batch:64,num_thread:2,num_predict:Math.min(512,Number(body.options?.num_predict||body.max_tokens||body.max_completion_tokens)||400)};
+  const opts={...body.options,num_ctx:Math.min(2048,Number(body.options?.num_ctx)||2048),draft_num_predict:0,num_batch:128,num_thread:2,num_predict:Math.min(512,Number(body.options?.num_predict||body.max_tokens||body.max_completion_tokens)||400)};
   if(u.pathname.endsWith('/v1/chat/completions')){
    u.pathname='/api/chat';
    const format=body.response_format?.json_schema?.schema||(body.response_format?.type==='json_object'?'json':undefined);
