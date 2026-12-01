@@ -7,18 +7,36 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: jh2-ai-home-production
+  group: jh2-oracle-read-only-audit
   cancel-in-progress: false
 jobs:
   check:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Read-only production health and show audit
         shell: bash
         run: |
           set -euo pipefail
+          echo '=== Oracle host resource report (read only) ==='
+          date -u
+          uptime
+          free -m
+          df -h /
+          df -h /opt
+          echo 'CPU and load:'
+          nproc
+          cat /proc/loadavg
+          echo 'Containers (all running services):'
+          sudo -n docker ps --format '{{.Names}} | {{.Status}}'
+          timeout 20 sudo -n docker stats --no-stream --format '{{.Name}} | CPU {{.CPUPerc}} | RAM {{.MemUsage}} | {{.MemPerc}}' || true
+          echo 'Ollama memory configuration:'
+          sudo -n docker inspect --format 'running={{.State.Running}} oom={{.State.OOMKilled}} restartCount={{.RestartCount}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}' jh2-ai-llm
+          timeout 15 sudo -n docker exec jh2-ai-llm ollama ps || true
+          timeout 15 sudo -n docker exec jh2-ai-llm ollama list || true
+          sudo -n docker exec jason-home-2-web node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs"; console.log("Active AI vision="+visionModel()+" planning="+preferredPlanningModel())' || true
+          echo '=== Application audit ==='
           sudo -n docker inspect --format '{{.Name}} running={{.State.Running}} restarts={{.RestartCount}}' jason-home jason-home-2-web
           curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance");print("Nextcloud healthy")'
           sudo -n docker exec -i jason-home-2-web node --input-type=module <<'NODE'
@@ -37,7 +55,7 @@ jobs:
           let found=false;
           for(const p of paths){
             let db;try{
-              db=new DatabaseSync(p,{readOnly:true});
+              db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=3000; PRAGMA query_only=ON');
               const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name);
               if(!tables.includes('curtain_assets')||!tables.includes('meta'))continue;
               found=true;
@@ -83,7 +101,7 @@ jobs:
           try {
             const {DatabaseSync}=await import('node:sqlite');
             for(const p of paths){let db;try{
-              db=new DatabaseSync(p,{readOnly:true});
+              db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=3000; PRAGMA query_only=ON');
               const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name);
               if(!tables.includes('meta'))continue;
               const cols=db.prepare('PRAGMA table_info(meta)').all().map(x=>x.name);
