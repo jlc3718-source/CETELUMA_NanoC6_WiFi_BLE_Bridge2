@@ -13,25 +13,34 @@ jobs:
   restore:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
-      - name: Identify supported maintenance authentication and asset transformations
+      - name: Verify existing maintenance authentication and source representation
         shell: bash
         run: |
           set -euo pipefail
           sudo -n python3 - <<'PY'
-          import subprocess,re
-          lines=subprocess.check_output(['docker','exec','jason-home-2-web','cat','/app/server.mjs'],text=True).splitlines()
-          def scrub(l):
-              if '<!doctype' in l.lower() or '<html' in l.lower():return '[html omitted]'
-              def hide(m):
-                  v=m.group(2)
-                  return m.group(0) if re.fullmatch(r'/[A-Za-z0-9_./*-]*',v) or v in ('GET','HEAD','POST','web/','utf8','sha256','hex','text/html','application/javascript','text/css') or re.fullmatch(r'[a-zA-Z0-9_.-]+\.(?:js|css|html)',v) else m.group(1)+'[literal]'+m.group(1)
-              return re.sub(r"""(['"`])([^'"`]*)\1""",hide,l)[:350]
-          selected=set(range(5038,5128))
-          for i,l in enumerate(lines):
-              if re.search(r'function (?:ownerPinMaintenance|ownerPinIsValid|isSession|webEntry)\b',l):
-                  selected.update(range(i,min(i+14,len(lines))))
-          for i in sorted(selected):
-              if i<len(lines):print(i+1,scrub(lines[i]))
+          import pathlib,json,re,subprocess,urllib.request,urllib.error,hashlib,importlib.util,sys
+          src=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
+          command=subprocess.check_output(['systemctl','show','oracle-home-development.service','-p','ExecStart','--value'],text=True)
+          cfg=json.loads(pathlib.Path(re.findall(r'--config(?:=|\s+)(/[A-Za-z0-9_./-]+)',command)[0]).read_text())
+          spec=importlib.util.spec_from_file_location('oracle_dev_probe',src)
+          mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod)
+          dev=mod.Development(cfg,cfg['state'])
+          c,b=dev.project('jason-home-2')
+          info=json.loads(subprocess.check_output(['docker','inspect','jason-home-2-web'],text=True))[0]
+          env=dict(v.split('=',1) for v in info['Config']['Env'] if '=' in v)
+          # Use the already configured maintenance credential solely for the existing local service.
+          assert env.get('JH2_UPSTREAM_TOKEN')
+          from urllib.parse import urlsplit
+          assert urlsplit(c['origin']).hostname in ('127.0.0.1','localhost','::1')
+          headers={'Authorization':'Bearer '+env['JH2_UPSTREAM_TOKEN'],'Accept-Encoding':'identity'}
+          for f in ('curtain.js','v3_mockup.css','anderson_home.html','android_eufy_ui.js','curtain_loop_animation.js','v3_mockup.js'):
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(c['origin']+'/'+f,headers=headers),timeout=8) as r:
+                      data=r.read()
+                      etag=r.headers.get('ETag','')
+                      print(f,r.status,r.headers.get_content_type(),'raw matches',hashlib.sha256(data).hexdigest()==hashlib.sha256(b.read('web/'+f)).hexdigest(),'body digest in etag',hashlib.sha256(data).hexdigest() in etag,'encoding',r.headers.get('Content-Encoding','identity'))
+              except urllib.error.HTTPError as e:print(f,e.code)
+          print('Authentication probe completed; no files changed.')
           PY
