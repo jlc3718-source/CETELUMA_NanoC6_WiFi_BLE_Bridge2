@@ -15,25 +15,26 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 3
     steps:
-      - name: Inspect web authentication flow without exposing credentials
+      - name: Locate the web-only gate and verify API access remains protected
         shell: bash
         run: |
           set -euo pipefail
           sudo -n python3 - <<'PY'
-          import subprocess,re,json
+          import subprocess,re,urllib.request,urllib.error
           s=subprocess.check_output(['docker','exec','jason-home-2-web','cat','/app/server.mjs'],text=True)
           lines=s.splitlines()
-          patterns=[r'(?i)login',r'(?i)auth.*cookie',r'(?i)cookie.*auth',r'(?i)password',r'(?i)session',r'(?i)set-cookie']
-          hits={i for i,l in enumerate(lines) if any(re.search(p,l) for p in patterns)}
-          for i in sorted(hits):
-              l=lines[i]
-              # Emit only structured names, routes, and authentication indicators, not arbitrary code or secret values.
-              env=re.findall(r'process\.env\.([A-Z][A-Z0-9_]+)',l)
-              routes=re.findall(r"""['"](/[A-Za-z0-9_./-]*(?:login|auth|session|logout)[A-Za-z0-9_./-]*)['"]""",l,re.I)
-              fields=re.findall(r'\b(?:req|request|body|form|data|payload)\.(\w+)',l)
-              funcs=re.findall(r'\b(?:function|async function)\s+(\w+)',l)
-              cookie=re.findall(r"""['"]([A-Za-z0-9_-]*(?:session|auth|cookie)[A-Za-z0-9_-]*)['"]""",l,re.I)
-              if env or routes or fields or funcs or cookie: print(i+1,'env names',env,'routes',routes,'fields',fields,'functions',funcs,'cookie names',cookie)
-          info=json.loads(subprocess.check_output(['docker','inspect','jason-home-2-web'],text=True))[0]
-          print('Web environment variable names:', sorted(v.split('=',1)[0] for v in info['Config']['Env'] if '=' in v and re.search(r'(?i)auth|pass|login|session|token|secret|user',v.split('=',1)[0])))
+          # Inspect only gate and routing statements; redact every string except route paths.
+          def scrub(l):
+              l=re.sub(r'(?s)<(?:!doctype|html|form).*','[html omitted]',l,flags=re.I)
+              def hide(m):
+                  v=m.group(2)
+                  return m.group(0) if re.fullmatch(r'/[A-Za-z0-9_./*-]*',v) else m.group(1)+'[literal]'+m.group(1)
+              return re.sub(r"""(['"])([^'"]*)\1""",hide,l)[:320]
+          for i,l in enumerate(lines):
+              if re.search(r'(?i)password|loginpage|loginform|webauth|web.*gate|gate.*web|pin.session|/api/session|authrequired|authenticated|hasauth|isauth|unauthoriz',l) and (i>4900 or i<2650):
+                  print(i+1,scrub(l))
+          for path in ('/','/curtain.js','/api/curtain/status','/api/session'):
+              try:
+                  with urllib.request.urlopen('http://127.0.0.1:8081'+path,timeout=5) as r:print('Anonymous',path,r.status,r.headers.get_content_type())
+              except urllib.error.HTTPError as e:print('Anonymous',path,e.code)
           PY
