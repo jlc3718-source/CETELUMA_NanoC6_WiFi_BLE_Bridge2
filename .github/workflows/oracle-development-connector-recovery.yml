@@ -15,40 +15,25 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 3
     steps:
-      - name: Identify authenticated web verification response
+      - name: Inspect web authentication flow without exposing credentials
         shell: bash
         run: |
           set -euo pipefail
           sudo -n python3 - <<'PY'
-          import pathlib,ast,re,subprocess,json,importlib.util,sys,hashlib,urllib.request,urllib.error,urllib.parse
-          p=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
-          tree=ast.parse(p.read_text())
-          for a in ast.walk(tree):
-              if isinstance(a,ast.FunctionDef) and a.name in ('app','health','project'):
-                  class Scrub(ast.NodeTransformer):
-                      def visit_Constant(self,node):
-                          v=node.value
-                          if isinstance(v,str) and (len(v)>120 or re.search(r'(?i)bearer |password|secret|token=|credential|https?://',v)):return ast.copy_location(ast.Constant(value='[redacted]'),node)
-                          return node
-                  print(ast.unparse(Scrub().visit(a)))
-          command=subprocess.check_output(['systemctl','show','oracle-home-development.service','-p','ExecStart','--value'],text=True)
-          matches=re.findall(r'--config(?:=|\s+)(/[A-Za-z0-9_./-]+)',command)
-          assert len(matches)==1
-          config=json.loads(pathlib.Path(matches[0]).read_text())
-          spec=importlib.util.spec_from_file_location('oracle_dev_probe',p)
-          mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod)
-          dev=mod.Development(config,config['state'])
-          c,b=dev.project('jason-home-2')
-          dev.app('/api/curtain/status')
-          print('Origin scheme:',urllib.parse.urlsplit(c['origin']).scheme,'origin path:',urllib.parse.urlsplit(c['origin']).path)
-          print('Session value type:',type(dev.session).__name__)
-          for path in ('/','/api/curtain/status','/curtain.js','/anderson_home.html','/login'):
-              try:
-                  req=urllib.request.Request(c['origin']+path,headers={'cookie':dev.session,'Accept-Encoding':'identity'})
-                  with urllib.request.urlopen(req,timeout=5) as r:
-                      data=r.read()
-                      body=data[:8192].lower()
-                      markers=[x for x in ('login','sign in','password','authenticate','access denied','not found','cloudflare','jason home','anderson home','<form','<script','<!doctype') if x.encode() in body]
-                      print(path,r.status,r.headers.get_content_type(),len(data),'markers',markers,'set-cookie present',bool(r.headers.get('Set-Cookie')),'final path',urllib.parse.urlsplit(r.geturl()).path)
-              except urllib.error.HTTPError as e:print(path,e.code)
+          import subprocess,re,json
+          s=subprocess.check_output(['docker','exec','jason-home-2-web','cat','/app/server.mjs'],text=True)
+          lines=s.splitlines()
+          patterns=[r'(?i)login',r'(?i)auth.*cookie',r'(?i)cookie.*auth',r'(?i)password',r'(?i)session',r'(?i)set-cookie']
+          hits={i for i,l in enumerate(lines) if any(re.search(p,l) for p in patterns)}
+          for i in sorted(hits):
+              l=lines[i]
+              # Emit only structured names, routes, and authentication indicators, not arbitrary code or secret values.
+              env=re.findall(r'process\.env\.([A-Z][A-Z0-9_]+)',l)
+              routes=re.findall(r"""['"](/[A-Za-z0-9_./-]*(?:login|auth|session|logout)[A-Za-z0-9_./-]*)['"]""",l,re.I)
+              fields=re.findall(r'\b(?:req|request|body|form|data|payload)\.(\w+)',l)
+              funcs=re.findall(r'\b(?:function|async function)\s+(\w+)',l)
+              cookie=re.findall(r"""['"]([A-Za-z0-9_-]*(?:session|auth|cookie)[A-Za-z0-9_-]*)['"]""",l,re.I)
+              if env or routes or fields or funcs or cookie: print(i+1,'env names',env,'routes',routes,'fields',fields,'functions',funcs,'cookie names',cookie)
+          info=json.loads(subprocess.check_output(['docker','inspect','jason-home-2-web'],text=True))[0]
+          print('Web environment variable names:', sorted(v.split('=',1)[0] for v in info['Config']['Env'] if '=' in v and re.search(r'(?i)auth|pass|login|session|token|secret|user',v.split('=',1)[0])))
           PY
