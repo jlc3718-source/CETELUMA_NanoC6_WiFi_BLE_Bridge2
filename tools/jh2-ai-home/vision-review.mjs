@@ -42,7 +42,7 @@ export async function gemmaRequest(input,init={}){
  return gemmaInference(async()=>{
   const chat=u.pathname.endsWith('/v1/chat/completions');
   const planning=chat&&Array.isArray(body.messages)&&body.messages.some(m=>m.role==='system'&&String(m.content).includes('nightly show director'));
-  const opts={...body.options,num_ctx:2048,draft_num_predict:0,num_batch:128,num_thread:2,num_predict:chat?(planning?1024:Math.min(1200,Math.max(512,Number(body.max_tokens||body.max_completion_tokens||body.options?.num_predict)||800))):Math.min(512,Number(body.options?.num_predict)||400)};
+  const opts={...body.options,num_ctx:4096,draft_num_predict:0,num_batch:128,num_thread:2,num_predict:chat?(planning?1024:Math.min(1200,Math.max(512,Number(body.max_tokens||body.max_completion_tokens||body.options?.num_predict)||800))):Math.min(512,Number(body.options?.num_predict)||400)};
   if(chat){
    u.pathname='/api/chat';
    const format=body.response_format?.json_schema?.schema||(body.response_format?.type==='json_object'?'json':undefined);
@@ -189,7 +189,7 @@ export function singleFrameImage(frames){
  return png(w,w,rgb);
 }
 export async function seeAnimation(image,item={},selected=visionModel()){
- const r=await (selected===GEMMA?gemmaRequest:fetch)('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:selected,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:0,options:{temperature:0,num_predict:32,num_thread:2,num_ctx:2048}}),signal:AbortSignal.timeout(180000)});
+ const r=await (selected===GEMMA?gemmaRequest:fetch)('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:selected,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:0,options:{temperature:0,num_predict:32,num_thread:2,num_ctx:4096}}),signal:AbortSignal.timeout(180000)});
  if(!r.ok)throw Error('Vision model HTTP '+r.status);const j=await r.json();return {...interpretCaption(j.response),visualModel:selected};
 }
 export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
