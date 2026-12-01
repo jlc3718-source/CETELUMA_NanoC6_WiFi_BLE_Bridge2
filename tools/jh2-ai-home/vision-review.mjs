@@ -33,12 +33,22 @@ export async function gemmaRequest(input,init={}){
   return new Response(bytes,{status:res.status,headers:{'content-type':'application/json'}});
  });
 }
-const ANALYSIS_VERSION=2;
+const ANALYSIS_VERSION=3;
 const SHA=/^[a-f0-9]{64}$/;
 const clean=(v,n=120)=>String(v??'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,n);
 const hash=x=>createHash('sha256').update(x).digest('hex');
 const fail=(message,status=400)=>Object.assign(Error(message),{status});
 const HOLIDAYS=[
+ ['Veterans Day',/\b(?:veterans?['’]?\s+day|thank\s+(?:you\s+)?veterans?|pow\s*[\/-]?\s*mia)\b/i],
+ ['Memorial Day',/\bmemorial\s+day\b/i],
+ ['Independence Day',/\b(?:independence\s+day|fourth\s+of\s+july|4th\s+of\s+july)\b/i],
+ ['Labor Day',/\blabou?r\s+day\b/i],
+ ['Mother’s Day',/\bmothers?['’]?\s+day\b/i],
+ ['Father’s Day',/\bfathers?['’]?\s+day\b/i],
+ ['Earth Day',/\bearth\s+day\b/i],
+ ['Juneteenth',/\bjuneteenth\b/i],
+ ['Hanukkah',/\b(?:hanukkah|chanukah|menorah)\b/i],
+ ['Kwanzaa',/\bkwanzaa\b/i],
  ['Christmas',/\b(?:christmas|santa claus|santa hat|reindeer|christmas tree|candy cane|snowman|christmas wreath)\b/i],
  ['Halloween',/\b(?:halloween|jack.o.lantern|ghost|witch|skeleton|pumpkin lantern)\b/i],
  ['Valentine',/\b(?:valentine|heart shape|hearts|romantic heart)\b/i],
@@ -51,6 +61,8 @@ const HOLIDAYS=[
 ];
 const normalize=x=>clean(x,500).replace(/[_-]+/g,' ').replace(/\s+/g,' ').trim();
 const SUBJECTS=[
+ ['POW/MIA Flag',/\bpow\s*[\/-]?\s*mia\b/i],
+ ['Thank You Veterans',/\bthank\s+(?:you\s+)?veterans?\b/i],
  ['Pot of gold',/\b(?:pots?\s+(?:of\s+)?gold|gold(?:en)?\s+(?:pot|cauldron)|cauldron\s+of\s+gold)\b/i],
  ['Shamrock',/\b(?:shamrocks?|clovers?)\b/i],
  ['Leprechaun',/\bleprechauns?\b/i],
@@ -75,18 +87,41 @@ export function interpretCaption(caption){
  if(!label&&valid){const short=raw.replace(/^(?:the image (?:shows|depicts)|this is|there is|a picture of)\s+/i,'').split(/[.;\n]/)[0].trim();if(short.split(/\s+/).length<=7&&short.length<=58)label=short;}
  return {label:label||'Unidentified animation',holiday,description:valid?raw:'Visual model returned no usable object label.',confidence:holiday!=='Unclassified'&&subject&&!uncertain?'high':uncertain?'low':'medium',visualValid:valid};
 }
+// Catalog title segments use "holiday · subject · original filename".
+// A semantic subject is evidence, not something the vision model must guess.
+function titleSubject(item,holiday){
+ const raw=clean(item.name,500);
+ const parts=raw.split(/\s*[·|]\s*/).map(normalize).filter(Boolean);
+ const isGeneric=x=>!x||/^(?:smartdawn\s+e\s*\d+|unknown|unidentified|none|unclear|n\/a|untitled|animation|animated|gif|image|effect|art|miscellaneous|other|unclassified|internet art|funimada)$/i.test(x)||/^\d+(?:\s+\d+)*$/.test(x)||/^\d{4}\b/.test(x)||/\b(?:animated\s+gif|gif)\s+\d+$/i.test(x);
+ const useful=x=>{const t=normalize(x).replace(/^(?:animated|animation)\s+/i,'').replace(/\s+(?:animated|animation|gif)(?:\s+\d+)?$/i,'').trim();return !isGeneric(t)&&t.length<=90&&t.split(/\s+/).length<=10?t:null;};
+ const explicit=useful(item.subject);
+ if(explicit&&holidayOf(explicit)!==explicit)return explicit;
+ if(parts.length>=2){
+   const firstHoliday=holidayOf(parts[0]);
+   const candidates=parts.slice(firstHoliday!=='Unclassified'?1:0);
+   for(const part of candidates){const t=useful(part);if(t&&holidayOf(t)!==t)return t;}
+ }
+ return null;
+}
 export function classifyAnimation(item,visual={}){
  const name=normalize(item.name),metadata=[item.holiday,item.subject,item.category,item.tags,name].filter(Boolean).map(normalize).join(' ');
- const explicit=holidayOf(item.holiday)||'Unclassified';
- const metaHoliday=explicit!=='Unclassified'?explicit:holidayOf(metadata);
- const metaSubject=subjectOf([item.subject,name,item.tags].filter(Boolean).join(' '))||(!invalidCaption(normalize(item.subject))&&normalize(item.subject).length<=58&&normalize(item.subject).split(/\s+/).length<=7?normalize(item.subject):null);
+ const declared=normalize(item.holiday),explicit=holidayOf(declared);
+ const firstTitle=clean(item.name,500).split(/\s*[·|]\s*/)[0];
+ const titleHoliday=holidayOf(firstTitle);
+ const metaHoliday=explicit!=='Unclassified'?explicit:declared&&!/^(?:unclassified|unknown|none|other|general|n\/a)$/i.test(declared)?declared:titleHoliday!=='Unclassified'?titleHoliday:holidayOf(metadata);
+ const structured=titleSubject(item,metaHoliday);
+ const knownSubject=subjectOf([item.subject,item.name,item.tags].filter(Boolean).join(' '));
+ let metaSubject=knownSubject||structured;
+ if(metaHoliday==='Veterans Day'&&structured&&/^thank\s+you$/i.test(structured))metaSubject='Thank You Veterans';
+ if(metaHoliday==='Veterans Day'&&/^pow\s*[\/-]?\s*mia$/i.test(structured||''))metaSubject='POW/MIA Flag';
  const visualHoliday=visual.holiday||'Unclassified',visualSubject=visual.label&&visual.label!=='Unidentified animation'?visual.label:null;
- const conflict=metaHoliday!=='Unclassified'&&visualHoliday!=='Unclassified'&&metaHoliday!==visualHoliday;
- const subjectConflict=!!(metaSubject&&visualSubject&&SUBJECTS.some(([n])=>n===visualSubject)&&metaSubject!==visualSubject);
+ const authoritative=!!metaSubject&&metaHoliday!=='Unclassified';
+ const conflict=metaHoliday!=='Unclassified'&&visualHoliday!=='Unclassified'&&metaHoliday!==visualHoliday&&visual.confidence==='high';
+ const subjectConflict=!!(metaSubject&&visualSubject&&SUBJECTS.some(([n])=>n===visualSubject)&&metaSubject!==visualSubject&&visual.confidence==='high');
  const holiday=metaHoliday!=='Unclassified'?metaHoliday:visualHoliday;
  const label=metaSubject||visualSubject||'Unidentified animation';
- const automatic=!conflict&&!subjectConflict&&holiday!=='Unclassified'&&label!=='Unidentified animation'&&(!!metaSubject&&metaHoliday!=='Unclassified'||visual.confidence==='high');
- return {label,holiday,description:visual.description||'',confidence:conflict||subjectConflict?'low':automatic?'high':visual.confidence||'low',classification:conflict||subjectConflict?'conflicting evidence':metaHoliday!=='Unclassified'?(visualHoliday===metaHoliday?'Metadata + image':'Filename / catalog metadata'):'Image recognition',needsReview:!automatic,visualValid:visual.visualValid===true,analysisVersion:ANALYSIS_VERSION};
+ const automatic=!conflict&&!subjectConflict&&holiday!=='Unclassified'&&label!=='Unidentified animation'&&(authoritative||visual.confidence==='high');
+ return {label,holiday,description:authoritative?label+' — '+holiday+' (catalog title/metadata).':visual.description||'',visualDescription:visual.description||'',confidence:conflict||subjectConflict?'low':automatic?'high':visual.confidence||'low',classification:conflict||subjectConflict?'conflicting evidence':authoritative?'Catalog title / metadata':metaHoliday!=='Unclassified'?'Catalog metadata + image':'Image recognition',metadataAuthoritative:authoritative,needsReview:!automatic,visualValid:visual.visualValid===true,analysisVersion:ANALYSIS_VERSION};
 }
 const COLORS=[['red',[255,0,0]],['orange',[255,128,0]],['yellow',[255,255,0]],['green',[0,255,0]],['cyan',[0,255,255]],['blue',[0,0,255]],['purple',[155,0,255]],['pink',[255,80,160]],['white',[255,255,255]]];
 export function frameMetrics(frames){
@@ -138,7 +173,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   const f=db.prepare("SELECT 'factory-'||effect_id id,sha256 sha,'SmartDawn' source, 'SmartDawn E-'||effect_id name FROM curtain_factory_gifs WHERE frame_count>1 AND effect_id BETWEEN 0 AND 50").all();
   const cols=new Set(db.prepare('PRAGMA table_info(curtain_internet_art)').all().map(c=>c.name));
   const tagCols=new Set(db.prepare('PRAGMA table_info(curtain_internet_tags)').all().map(c=>c.name));
-  const fields=['holiday','subject','category','tags'].map(k=>tagCols.has(k)&&cols.has(k)?'coalesce(t.'+k+',a.'+k+') '+k:tagCols.has(k)?'t.'+k:cols.has(k)?'a.'+k:'NULL '+k).join(',');
+  const fields=['holiday','subject','category','tags'].map(k=>tagCols.has(k)&&cols.has(k)?'coalesce(nullif(t.'+k+',\'\'),a.'+k+') '+k:tagCols.has(k)?'t.'+k:cols.has(k)?'a.'+k:'NULL '+k).join(',');
   const i=db.prepare("SELECT a.id,a.sha256 sha,CASE WHEN f.id IS NOT NULL OR lower(a.source||' '||a.name) LIKE '%funimada%' THEN 'Funimada' ELSE 'Internet Art' END source,a.name,"+fields+" FROM curtain_internet_art a LEFT JOIN curtain_funimada_optimization f ON f.id=a.id "+(tagCols.has('id')?'LEFT JOIN curtain_internet_tags t ON t.id=a.id ':'')+"WHERE a.kind='gif' AND a.frame_count>1 AND a.parent_sequence IS NULL AND a.id NOT IN (SELECT id FROM curtain_internet_hidden_gallery) AND a.id NOT IN (SELECT id FROM curtain_internet_to_import WHERE state='pending')").all();
   const a=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ai_home_imported_art'").get()?db.prepare("SELECT id,name,gif FROM ai_home_imported_art LIMIT 200").all().map(x=>({id:x.id,name:x.name,source:'Internet Art',sha:hash(x.gif)})):[];
   return [...new Map([...f,...i,...a].filter(x=>SHA.test(x.sha||'')).map(x=>[x.sha,x])).values()];
@@ -149,8 +184,8 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   const items=new Map(all.map(x=>[x.sha,x]));
   for(const row of rows){let a;try{a=JSON.parse(row.analysis)}catch{continue}
    if(a.analysisVersion===ANALYSIS_VERSION)continue;const item=items.get(row.sha);if(!item)continue;
-   const revised=classifyAnimation(item,interpretCaption(a.description||a.label));
-   db.prepare("UPDATE ai_home_vision_v1 SET analysis=?,review=?,updated=? WHERE sha=? AND review IN ('pending','auto')").run(JSON.stringify({...a,...revised,visualRecheck:true}),revised.needsReview?'pending':'auto',clock(),row.sha);
+   const revised=classifyAnimation(item,interpretCaption(a.visualDescription||a.description||a.label));
+   db.prepare("UPDATE ai_home_vision_v1 SET analysis=?,review=?,updated=? WHERE sha=? AND review IN ('pending','auto')").run(JSON.stringify({...a,...revised,visualRecheck:!revised.metadataAuthoritative}),revised.needsReview?'pending':'auto',clock(),row.sha);
   }
  }
  function lookup(sha){
@@ -167,15 +202,15 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   try{
    const all=inventory();refreshLegacy(all);
    const rows=db.prepare('SELECT sha,review,analysis FROM ai_home_vision_v1').all(),done=new Set(rows.map(x=>x.sha));
-   const redo=new Set(rows.filter(x=>{try{return ['pending','auto'].includes(x.review)&&(JSON.parse(x.analysis).visualRecheck===true||(visionModel()!==MODEL&&JSON.parse(x.analysis).model!==visionModel()))}catch{return false}}).map(x=>x.sha));
+   const redo=new Set(rows.filter(x=>{try{return ['pending','auto'].includes(x.review)&&(JSON.parse(x.analysis).visualRecheck===true||(!JSON.parse(x.analysis).metadataAuthoritative&&visionModel()!==MODEL&&JSON.parse(x.analysis).model!==visionModel()))}catch{return false}}).map(x=>x.sha));
    item=all.find(x=>requested.has(x.sha))||all.find(x=>redo.has(x.sha))||all.find(x=>!done.has(x.sha));if(!item)return;
    const bytes=bytesFor(item);if(!bytes||hash(bytes)!==item.sha)throw Error('Source asset changed');
    const a=decodeGif40(bytes,8),metrics=frameMetrics(a.frames);
-   let visual;try{visual=await infer(singleFrameImage(a.frames),item)}catch(e){visual={label:'Unidentified animation',holiday:'Unclassified',confidence:'low',description:'Visual recognition unavailable: '+clean(e.message,100)};}
+   const catalogOnly=classifyAnimation(item);let visual={};try{if(!catalogOnly.metadataAuthoritative||requested.has(item.sha))visual=await infer(singleFrameImage(a.frames),item)}catch(e){visual={label:'Unidentified animation',holiday:'Unclassified',confidence:'low',description:'Visual recognition unavailable: '+clean(e.message,100)};}
    const result=classifyAnimation(item,visual);
    const previous=rowFor(item.sha);if(previous?.review==='confirmed'&&!requested.has(item.sha))return;
    const preview=a.frames.map(f=>'data:image/png;base64,'+encode40PNG(f).toString('base64'));
-   const analysis={...result,...metrics,preview,delays:a.delays,model:visual.visualModel||visionModel(),originalName:item.name};
+   const analysis={...result,...metrics,preview,delays:a.delays,model:visual.visualModel||(catalogOnly.metadataAuthoritative&&!requested.has(item.sha)?'catalog-metadata':visionModel()),originalName:item.name};
    db.prepare("INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,review,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(sha) DO UPDATE SET analysis=excluded.analysis,review=excluded.review,updated=excluded.updated WHERE ai_home_vision_v1.review NOT IN ('confirmed','rejected')").run(item.sha,item.id,item.source,JSON.stringify(analysis),result.needsReview?'pending':'auto',clock());
    requested.delete(item.sha);
    lastError=null;next=clock()+60000;

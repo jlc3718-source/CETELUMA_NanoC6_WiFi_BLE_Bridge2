@@ -1,0 +1,78 @@
+name: AI Home catalog title classification correction
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-catalog-title-classification.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  fix:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Test and deploy metadata-first classifier only
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=jason-home-2-web
+          B="$(mktemp -d)"
+          C=/app/ai_home_vision_review_metadata_candidate.mjs
+          changed=0
+          cleanup(){
+            rc=$?
+            if [ "$rc" -ne 0 ] && [ "$changed" = 1 ];then
+              sudo -n docker cp "$B/original.mjs" "$G:/app/ai_home_vision_review.mjs"
+              sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review.mjs
+              sudo -n docker restart "$G" >/dev/null
+            fi
+            sudo -n docker exec -u 0 "$G" rm -f "$C" || true
+            rm -rf "$B"
+            return "$rc"
+          }
+          trap cleanup EXIT
+          sudo -n docker cp "$G:/app/ai_home_vision_review.mjs" "$B/original.mjs"
+          sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs" "$G:$C"
+          sudo -n docker exec -u 0 "$G" chmod 644 "$C"
+          sudo -n docker exec "$G" node --check "$C"
+          sudo -n docker exec -i "$G" node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict';
+          import {DatabaseSync} from 'node:sqlite';
+          import {classifyAnimation,interpretCaption,createVisionReview} from '/app/ai_home_vision_review_metadata_candidate.mjs';
+          const examples=[
+            ['Veterans Day · pow/mia · 2024 veterans day animated gif 00014','unknown','POW/MIA Flag','Veterans Day'],
+            ['Veterans Day · Thank You animated · 2024 veterans day animated gif 00019','urn','Thank You Veterans','Veterans Day'],
+            ["St. Patrick's Day · pot of gold animated · 2018 pot gold animated",'[0.17, 0.39, 0.83, 0.81]','Pot of gold','St. Patrick'],
+            ['Memorial Day · Fallen soldier silhouette · 2024 memorial day animated gif 00001','urn','Fallen soldier silhouette','Memorial Day']
+          ];
+          for(const [name,visual,label,holiday] of examples){const x=classifyAnimation({name},interpretCaption(visual));assert.equal(x.label,label);assert.equal(x.holiday,holiday);assert.equal(x.needsReview,false);console.log('Metadata classification:',name,'=>',x.label,x.holiday);}
+          assert.equal(classifyAnimation({name:'SmartDawn E-12'},interpretCaption('unknown')).needsReview,true);
+          assert.equal(classifyAnimation({name:"St. Patrick's Day · animated clover"},interpretCaption('Christmas tree')).needsReview,true);
+          const db=new DatabaseSync(':memory:');
+          db.exec("CREATE TABLE curtain_factory_gifs(effect_id INTEGER,frame_count INTEGER,sha256 TEXT,gif BLOB);CREATE TABLE curtain_internet_art(id TEXT,sha256 TEXT,source TEXT,name TEXT,kind TEXT,frame_count INTEGER,parent_sequence TEXT,holiday TEXT,subject TEXT);CREATE TABLE curtain_funimada_optimization(id TEXT);CREATE TABLE curtain_internet_hidden_gallery(id TEXT);CREATE TABLE curtain_internet_to_import(id TEXT,state TEXT);CREATE TABLE curtain_internet_tags(id TEXT,holiday TEXT,subject TEXT)");
+          const v=createVisionReview({db});
+          for(let i=0;i<3;i++){const sha=String(i+1).repeat(64);db.prepare("INSERT INTO curtain_internet_art VALUES(?,?,?,?,?,?,?,?,?)").run('x'+i,sha,'Internet Art',examples[i][0],'gif',2,null,'','');db.prepare("INSERT INTO curtain_internet_tags VALUES(?,?,?)").run('x'+i,'','');db.prepare("INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,review,user_label,user_holiday,updated) VALUES(?,?,?,?,?,?,?,?)").run(sha,'x'+i,'Internet Art',JSON.stringify({label:'urn',description:'urn',holiday:'Unclassified',analysisVersion:2}),i===2?'confirmed':'pending',i===2?'Human correction':null,i===2?'Human holiday':null,1);}
+          const result=v.status();assert.equal(result.automatic,2);assert.equal(result.confirmed,1);assert.equal(result.pending,0);assert.equal(v.lookup('1'.repeat(64)).label,'POW/MIA Flag');assert.equal(v.lookup('2'.repeat(64)).label,'Thank You Veterans');assert.equal(v.lookup('3'.repeat(64)).label,'Human correction');
+          console.log('Existing pending entries migrated; human-confirmed labels preserved');
+          NODE
+          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          changed=1
+          sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs" "$G:/app/ai_home_vision_review.mjs"
+          sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review.mjs
+          sudo -n docker restart "$G" >/dev/null
+          for i in $(seq 1 30);do
+            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            [ "$code" = "$before" ] && break
+            sleep 2
+          done
+          test "$code" = "$before"
+          sudo -n docker exec "$G" node --input-type=module -e 'import {classifyAnimation,visionModel} from "/app/ai_home_vision_review.mjs";const x=classifyAnimation({name:"Veterans Day · Thank You animated · 2024 veterans day animated gif 00019"},{label:"urn"});if(x.label!=="Thank You Veterans"||x.needsReview)process.exit(1);console.log("LIVE CATALOG CLASSIFIER VERIFIED; active vision model:",visionModel())'
+          echo 'METADATA CLASSIFICATION DEPLOYED'
