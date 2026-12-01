@@ -15,27 +15,31 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 3
     steps:
-      - name: Examine transaction recovery logic and conflict evidence
+      - name: Identify conflicted manifests and current file hashes
         shell: bash
         run: |
           set -euo pipefail
           sudo -n python3 - <<'PY'
-          import ast,pathlib,re,subprocess
-          p=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
-          tree=ast.parse(p.read_text())
-          allowed={'restore','recover'}
-          for a in ast.walk(tree):
-              if isinstance(a,(ast.FunctionDef,ast.AsyncFunctionDef)) and a.name in allowed:
-                  # Only recover/restore logic, never OAuth source, config values, or state contents.
-                  class Scrub(ast.NodeTransformer):
-                      def visit_Constant(self,node):
-                          v=node.value
-                          if isinstance(v,str) and (len(v)>150 or re.search(r'(?i)(bearer|password|secret|token|credential|private.key|https?://)',v)):return ast.copy_location(ast.Constant(value='[redacted]'),node)
-                          return node
-                  print(ast.unparse(Scrub().visit(a)))
-          # Only print filenames of recognized transaction records and counts; never contents.
+          import pathlib,json,ast,hashlib,re,subprocess
           root=pathlib.Path('/var/lib/oracle-home-development')
-          for d in ('journals','journal','releases','stages','transactions'):
-              q=root/d
-              if q.is_dir():print(d,'entries',sum(1 for _ in q.iterdir()))
+          source=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
+          tree=ast.parse(source.read_text())
+          for c in tree.body:
+              if isinstance(c,ast.ClassDef) and any(isinstance(a,ast.FunctionDef) and a.name=='recover' for a in c.body):
+                  print('Recovery class:',c.name)
+                  for a in c.body:
+                      if isinstance(a,ast.FunctionDef) and a.name in ('__init__','project','manifest','locked','verify','deployment_history'):
+                          print(a.name, ast.unparse(a.args))
+                          for n in ast.walk(a):
+                              if isinstance(n,ast.Attribute) and n.attr in ('root','config','projects','read','write','restart','health','verify'):print('attribute:',n.attr)
+          for p in sorted((root/'releases').glob('*/manifest.json')):
+              m=json.loads(p.read_text())
+              if m.get('state') not in ('prepared','deploying','rollback_failed'):continue
+              print('Pending release:',p.parent.name,'state:',m['state'],'project:',m.get('project'),'files:',len(m['files']))
+              for e in m['files']:
+                  q=pathlib.PurePosixPath(e['path'])
+                  if q.is_absolute() or '..' in q.parts or not re.fullmatch(r'[A-Za-z0-9_./-]+',str(q)):raise ValueError('Unexpected manifest path')
+                  b=p.parent/'before'/q
+                  print('File:',q,'backup-valid:',b.is_file() and hashlib.sha256(b.read_bytes()).hexdigest()==e['before'])
+          print('Source syntax:', 'valid')
           PY
