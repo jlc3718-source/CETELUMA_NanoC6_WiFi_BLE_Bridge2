@@ -1,0 +1,27 @@
+name: Lighting authority diagnostic
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-lighting-authority-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 3
+    steps:
+      - name: Inspect exact scheduling and command boundaries
+        run: |
+          sudo -n docker exec -i jason-home node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const lines=fs.readFileSync('/app/dist/server.js','utf8').split('\n');
+          const safe=l=>/password|credential|secret|authorization|api.?key|cookie|token|process\.env/i.test(l)?'[redacted]':l.slice(0,800);
+          const selected=new Set();
+          for(let i=0;i<lines.length;i++){
+            if(/async function reconcile\(|async function applyScheduled\(|function aiHomeScene\(/.test(lines[i]))for(let j=i;j<Math.min(i+115,lines.length);j++){if(j>i&&/^\s*(?:async )?function [a-zA-Z]/.test(lines[j]))break;selected.add(j)}
+            if(/white.override|applyScheduled\(|reconcile\(|function buildStatus/i.test(lines[i]))for(let j=Math.max(0,i-3);j<Math.min(i+4,lines.length);j++)selected.add(j);
+          }
+          for(const i of [...selected].sort((a,b)=>a-b))console.log((i+1)+': '+safe(lines[i]));
+          NODE
+          sudo -n docker logs --since 4m jason-home 2>&1 | grep -Ei 'white.override|AI Home autonomous schedule|scheduled|reconcil|streamlight' | sed -E 's/(token|password|secret|authorization)=[^ ]+/[redacted]/Ig' | tail -35 | cut -c1-450 || true
