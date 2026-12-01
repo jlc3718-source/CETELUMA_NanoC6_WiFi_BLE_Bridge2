@@ -1,0 +1,37 @@
+name: Gemma queue diagnostics
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-gemma-queue-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 4
+    steps:
+      - name: Read-only queue and model health
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=jason-home-2-web
+          sudo -n docker exec -i "$G" node --input-type=module <<'NODE'
+          import {DatabaseSync} from 'node:sqlite';
+          import {resolve} from 'node:path';
+          import {createHash} from 'node:crypto';
+          import {decodeGif40} from '/app/ai_home_autonomous.mjs';
+          import {contactSheet,frameMetrics} from '/app/ai_home_vision_review.mjs';
+          const db=new DatabaseSync(resolve(process.env.JH2_DATA_DIR||'./data','jason-home-2.sqlite'),{readOnly:true});
+          const f=db.prepare("SELECT 'factory-'||effect_id id,sha256 sha FROM curtain_factory_gifs WHERE frame_count>1 AND effect_id BETWEEN 0 AND 50").all();
+          const i=db.prepare("SELECT a.id,a.sha256 sha FROM curtain_internet_art a LEFT JOIN curtain_funimada_optimization f ON f.id=a.id LEFT JOIN curtain_internet_tags t ON t.id=a.id WHERE a.kind='gif' AND a.frame_count>1 AND a.parent_sequence IS NULL AND a.id NOT IN (SELECT id FROM curtain_internet_hidden_gallery) AND a.id NOT IN (SELECT id FROM curtain_internet_to_import WHERE state='pending')").all();
+          const rows=db.prepare('SELECT sha,review,analysis,updated FROM ai_home_vision_v1').all();
+          const complete=r=>{try{const a=JSON.parse(r.analysis);return a.analysisVersion===4&&a.model==='gemma4:12b'&&a.visualValid===true}catch{return false}};
+          const redo=new Set(rows.filter(r=>['pending','auto'].includes(r.review)&&!complete(r)).map(r=>r.sha)),done=new Set(rows.map(r=>r.sha));
+          const all=[...new Map([...f,...i].map(x=>[x.sha,x])).values()];
+          const next=all.find(x=>redo.has(x.sha))||all.find(x=>!done.has(x.sha));
+          console.log('QUEUE',JSON.stringify({total:all.length,confirmed:rows.filter(x=>x.review==='confirmed').length,gemmaCompleted:rows.filter(complete).length,unreadable:rows.filter(x=>x.review==='unreadable').length,redo:redo.size,nextId:next?.id}));
+          if(next){try{const bytes=next.id.startsWith('factory-')?db.prepare('SELECT gif FROM curtain_factory_gifs WHERE effect_id=?').get(Number(next.id.slice(8)))?.gif:db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?').get(next.id)?.gif;const match=!!bytes&&createHash('sha256').update(bytes).digest('hex')===next.sha;console.log('SOURCE',JSON.stringify({size:bytes?.length,match}));if(!match)throw Error('Source hash mismatch');const a=decodeGif40(bytes,8);const m=frameMetrics(a.frames);console.log('DECODE',JSON.stringify({frames:a.frames.length,pngBytes:contactSheet(a.frames).length,motion:m.motion}));}catch(e){console.log('DECODE_ERROR',e.message)}}
+          for(const route of ['tags','ps']){try{const r=await fetch('http://127.0.0.1:11434/api/'+route,{signal:AbortSignal.timeout(5000)});const j=await r.json();console.log('OLLAMA_'+route,JSON.stringify({http:r.status,models:j.models?.map(m=>({name:m.name,size:m.size,expires_at:m.expires_at}))}));}catch(e){console.log('OLLAMA_ERROR',e.message)}}
+          NODE
+          sudo -n docker logs --since 15m --tail 120 jh2-ai-llm 2>&1 | grep -Ei 'error|warn|runner|load|generate|memory|signal|timeout|panic|POST' | tail -35 || true
