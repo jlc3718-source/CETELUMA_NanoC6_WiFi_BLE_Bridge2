@@ -28,7 +28,7 @@ jobs:
           mkdir -p "$R/backup" "$R/staged"
           files=(ai_home_gateway_authority.mjs ai_home_vision_review.mjs)
           sources=(gateway-authority.mjs vision-review.mjs)
-          bases=(19e9cab1f5e9a646e39df88d4e8f6482438e13ee 8cb1266be5f644a3245f10d14ae02cae5e32aecd)
+          bases=(f1cfcf8206d6e518e8d13674af9cb058042597c7 e82fe80324f50c4baf99359581b461c1c31947a6)
           for i in 0 1; do
             f="${files[$i]}"
             sudo -n docker cp "$G:/app/$f" "$R/backup/$f"
@@ -46,6 +46,8 @@ jobs:
             sudo -n docker run --rm --user 0:0 --network none --read-only --entrypoint "$NODE" --mount "type=bind,source=$R/staged,target=/stage,readonly" "$IMAGE" --check "/stage/$f"
           done
           grep -Fq "keep_alive:'5m'" "$R/staged/ai_home_vision_review.mjs"
+          grep -Fq 'ANALYSIS_VERSION=4' "$R/staged/ai_home_vision_review.mjs"
+          grep -Fq 'infer(contactSheet(a.frames),item,GEMMA)' "$R/staged/ai_home_vision_review.mjs"
           grep -Fq "AI-HOME-DIRECTOR-TICK" "$R/staged/ai_home_gateway_authority.mjs"
           before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
           case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
@@ -79,5 +81,5 @@ jobs:
           test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
           curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
           success=1
-          echo 'AI backlog recovery deployed; Gemma retained for five minutes after inference. Existing analysis database preserved.'
+          echo 'Gemma-only visual classification deployed; legacy automatic results requeued, manual confirmations preserved.'
           echo 'Worker uses the existing one-minute periodic scheduler; progress is verified separately.'
