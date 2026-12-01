@@ -47,7 +47,7 @@ jobs:
             const ai={enabled:jh2AiEnabled()};
             try{const d=await jh2AiHomeDispatch('status');const v=d.vision||{};Object.assign(ai,{model:d.model||v.model,modelReady:d.modelReady===true,analyzed:num(v.analyzed),total:num(v.total),automatic:num(v.automatic),confirmed:num(v.confirmed),pending:num(v.pending),busy:v.busy===true,preparedNights:Array.isArray(d.plans)?d.plans.length:null});}catch{ai.error=true}
             try{const r=await fetch('http://127.0.0.1:11434/api/ps',{signal:AbortSignal.timeout(2500)});if(r.ok){const j=await r.json();if(Array.isArray(j.models)){ai.residentModels=j.models.map(m=>({name:String(m.name||m.model||'').slice(0,100),size:num(m.size)}));ai.residentBytes=ai.residentModels.reduce((a,m)=>a+(m.size||0),0);}}}catch{}
-            return send(res,200,{ok:true,at:Date.now(),oracle,ai,curtainNano,andersonNano:{online:null,note:'No authenticated live Anderson telemetry available to Oracle'}});
+            return send(res,200,{ok:true,at:Date.now(),oracle,ai,curtainNano});
            }
           """
               s=s.replace(anchor,handler+anchor,1)
@@ -59,7 +59,10 @@ jobs:
           done
           grep -q 'drawRocker' "$B/dashboard.js"
           grep -q 'installSystemHealth' "$B/dashboard.js"
-          before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)
+          ! grep -q 'andersonNano' "$B/dashboard.js"
+          ! grep -q 'andersonNano' "$B/server.mjs"
+          before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/api/health)
+          echo "Initial health HTTP: $before"
           rollback(){
             "${D[@]}" cp "$B/server.orig.mjs" "$G:/app/server.mjs"
             "${D[@]}" cp "$B/dashboard.orig.js" "$G:/app/web/ai-home.js"
@@ -71,11 +74,12 @@ jobs:
           "${D[@]}" cp "$B/dashboard.js" "$G:/app/web/ai-home.js"
           "${D[@]}" restart "$G" >/dev/null
           for i in {1..30};do
-            code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)
+            code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/api/health || true)
             [[ "$code" == "$before" ]] && break
             sleep 2
           done
-          test "$code" = "$before"
+          echo "Final health HTTP: $code"
+          test "$code" = 200
           "${D[@]}" exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1)'
           sudo -n systemctl is-active jh2-daily-oracle-reboot.timer
           trap - ERR
