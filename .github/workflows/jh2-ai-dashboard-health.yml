@@ -1,0 +1,82 @@
+name: AI Home rocker and system health release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ai-dashboard-health.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate and deploy read-only system health UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D=(sudo -n docker)
+          G=jason-home-2-web
+          B=$(mktemp -d "$HOME/jh2-health.XXXXXXXX")
+          "${D[@]}" cp "$G:/app/server.mjs" "$B/server.orig.mjs"
+          "${D[@]}" cp "$G:/app/web/ai-home.js" "$B/dashboard.orig.js"
+          sudo -n chown "$(id -u):$(id -g)" "$B/"*.*
+          cp tools/jh2-ai-home/dashboard.js "$B/dashboard.js"
+          python3 - "$B" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]);s=(p/'server.orig.mjs').read_text()
+          anchor='  if(path==="/api/ai-home"&&method==="POST")'
+          if 'path==="/api/system-health"' not in s:
+              assert s.count(anchor)==1
+              handler="""  if(path==="/api/system-health"&&method==="GET"){
+            const n=curtainRelay.status();
+            const num=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0?v:null;
+            let available=freemem(),disk=null;
+            try{const m=/^MemAvailable:\\s+(\\d+)\\s+kB/m.exec(readFileSync('/proc/meminfo','utf8'));if(m)available=Number(m[1])*1024;}catch{}
+            try{const f=statfsSync(dataDir);disk=Number(f.bavail)*Number(f.bsize);}catch{}
+            const oracle={uptimeSeconds:Math.floor(osUptime()),memoryTotalBytes:totalmem(),memoryAvailableBytes:available,memoryUsedBytes:Math.max(0,totalmem()-available),load1m:Math.round(loadavg()[0]*100)/100,cores:cpus().length,diskAvailableBytes:disk,processRssBytes:process.memoryUsage().rss};
+            const curtainNano={online:n.online===true&&Date.now()-Number(n.lastSeen||0)<90000,firmware:String(n.firmware||''),uptimeSeconds:num(n.uptimeSeconds),heapFree:num(n.heapFree??n.freeHeap),heapMin:num(n.heapMin??n.minFreeHeap),heapTotal:num(n.heapTotal??n.heapSize),connected:typeof n.curtain?.connected==='boolean'?n.curtain.connected:null,queued:num(n.queued),cacheAvailableBytes:num(n.curtain?.nanoLocalCacheAvailableBytes)};
+            const ai={enabled:jh2AiEnabled()};
+            try{const d=await jh2AiHomeDispatch('status');const v=d.vision||{};Object.assign(ai,{model:d.model||v.model,modelReady:d.modelReady===true,analyzed:num(v.analyzed),total:num(v.total),automatic:num(v.automatic),confirmed:num(v.confirmed),pending:num(v.pending),busy:v.busy===true,preparedNights:Array.isArray(d.plans)?d.plans.length:null});}catch{ai.error=true}
+            try{const r=await fetch('http://127.0.0.1:11434/api/ps',{signal:AbortSignal.timeout(2500)});if(r.ok){const j=await r.json();if(Array.isArray(j.models)){ai.residentModels=j.models.map(m=>({name:String(m.name||m.model||'').slice(0,100),size:num(m.size)}));ai.residentBytes=ai.residentModels.reduce((a,m)=>a+(m.size||0),0);}}}catch{}
+            return send(res,200,{ok:true,at:Date.now(),oracle,ai,curtainNano,andersonNano:{online:null,note:'No authenticated live Anderson telemetry available to Oracle'}});
+           }
+          """
+              s=s.replace(anchor,handler+anchor,1)
+          (p/'server.mjs').write_text(s)
+          PY
+          GI=$("${D[@]}" inspect -f '{{.Image}}' "$G")
+          for f in server.mjs dashboard.js; do
+            "${D[@]}" run --rm --user 0:0 --network none --read-only --entrypoint node -v "$B/$f:/stage.mjs:ro" "$GI" --check /stage.mjs
+          done
+          grep -q 'drawRocker' "$B/dashboard.js"
+          grep -q 'installSystemHealth' "$B/dashboard.js"
+          before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)
+          rollback(){
+            "${D[@]}" cp "$B/server.orig.mjs" "$G:/app/server.mjs"
+            "${D[@]}" cp "$B/dashboard.orig.js" "$G:/app/web/ai-home.js"
+            "${D[@]}" restart "$G" >/dev/null
+            echo 'Restored gateway and dashboard backup.'
+          }
+          trap rollback ERR
+          "${D[@]}" cp "$B/server.mjs" "$G:/app/server.mjs"
+          "${D[@]}" cp "$B/dashboard.js" "$G:/app/web/ai-home.js"
+          "${D[@]}" restart "$G" >/dev/null
+          for i in {1..30};do
+            code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)
+            [[ "$code" == "$before" ]] && break
+            sleep 2
+          done
+          test "$code" = "$before"
+          "${D[@]}" exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1)'
+          sudo -n systemctl is-active jh2-daily-oracle-reboot.timer
+          trap - ERR
+          echo 'Rocker, System Health and reboot countdowns deployed. No lighting or model changes.'
