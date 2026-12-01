@@ -37,4 +37,14 @@ jobs:
           sudo -n docker inspect --format 'OLLAMA_STATE {{.State.Status}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} memory_limit={{.HostConfig.Memory}}' jh2-ai-llm
           sudo -n docker stats --no-stream --format '{{.Name}} CPU={{.CPUPerc}} RAM={{.MemUsage}}' jh2-ai-llm jason-home-2-web
           free -m
+          echo 'ZRAM AND SWAP HEALTH'
+          swapon --show --bytes
+          zramctl --bytes || true
+          for d in /sys/block/zram*; do
+            [ -r "$d/mm_stat" ] || continue
+            echo "$d mm_stat"; cat "$d/mm_stat"
+            echo "$d io_stat"; cat "$d/io_stat"
+            echo "$d algorithm"; cat "$d/comp_algorithm"
+          done
+          sysctl vm.swappiness
           sudo -n docker logs --timestamps --since 20m jh2-ai-llm 2>&1 | grep -Ei 'level=(WARN|ERROR)|POST.*generate|runner.*(start|stop|fail|error|exit|ready)|out of memory|memory.required|loading model tensors|CPU_REPACK model buffer|load time|llama_context|context size|signal: killed' | tail -45 || true
