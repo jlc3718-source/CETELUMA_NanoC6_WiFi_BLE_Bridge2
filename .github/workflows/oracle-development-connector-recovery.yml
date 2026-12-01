@@ -15,31 +15,35 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 3
     steps:
-      - name: Identify conflicted manifests and current file hashes
+      - name: Compare pending rollback records with production and later releases
         shell: bash
         run: |
           set -euo pipefail
           sudo -n python3 - <<'PY'
-          import pathlib,json,ast,hashlib,re,subprocess
+          import pathlib,json,hashlib,subprocess,collections,re,ast
           root=pathlib.Path('/var/lib/oracle-home-development')
-          source=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
-          tree=ast.parse(source.read_text())
-          for c in tree.body:
-              if isinstance(c,ast.ClassDef) and any(isinstance(a,ast.FunctionDef) and a.name=='recover' for a in c.body):
-                  print('Recovery class:',c.name)
-                  for a in c.body:
-                      if isinstance(a,ast.FunctionDef) and a.name in ('__init__','project','manifest','locked','verify','deployment_history'):
-                          print(a.name, ast.unparse(a.args))
-                          for n in ast.walk(a):
-                              if isinstance(n,ast.Attribute) and n.attr in ('root','config','projects','read','write','restart','health','verify'):print('attribute:',n.attr)
-          for p in sorted((root/'releases').glob('*/manifest.json')):
-              m=json.loads(p.read_text())
-              if m.get('state') not in ('prepared','deploying','rollback_failed'):continue
-              print('Pending release:',p.parent.name,'state:',m['state'],'project:',m.get('project'),'files:',len(m['files']))
+          records=[(p,json.loads(p.read_text())) for p in (root/'releases').glob('*/manifest.json')]
+          print('Release states:',dict(collections.Counter(m.get('state') for p,m in records)))
+          pending=[(p,m) for p,m in records if m.get('state') in ('prepared','deploying','rollback_failed')]
+          hashes={}
+          for p,m in pending:
+              assert m['project']=='jason-home-2'
               for e in m['files']:
-                  q=pathlib.PurePosixPath(e['path'])
-                  if q.is_absolute() or '..' in q.parts or not re.fullmatch(r'[A-Za-z0-9_./-]+',str(q)):raise ValueError('Unexpected manifest path')
-                  b=p.parent/'before'/q
-                  print('File:',q,'backup-valid:',b.is_file() and hashlib.sha256(b.read_bytes()).hexdigest()==e['before'])
-          print('Source syntax:', 'valid')
+                  f=e['path']
+                  assert re.fullmatch(r'[A-Za-z0-9_./-]+',f) and not f.startswith('/') and '..' not in pathlib.PurePosixPath(f).parts
+                  if f not in hashes:
+                      hashes[f]=subprocess.check_output(['docker','exec','jason-home-2-web','sha256sum','/app/'+f],text=True).split()[0]
+          for p,m in sorted(pending):
+              print('Release',p.parent.name,'state',m['state'],'time keys',[(k,v) for k,v in m.items() if k in ('created','started','finished','timestamp') and isinstance(v,(int,float))])
+              for e in m['files']:
+                  h=hashes[e['path']]
+                  relation='before' if h==e['before'] else 'after' if h==e['after'] else 'independent'
+                  later=[r.parent.name for r,n in records if r!=p and n.get('state') in ('deployed','committed','verified','succeeded','rolled_back') and n.get('project')==m['project'] and any(x.get('path')==e['path'] and (x.get('before')==h or x.get('after')==h) for x in n.get('files',[]))]
+                  print(e['path'],relation,'other verified record matches:',len(later))
+          tree=ast.parse(pathlib.Path('/opt/oracle-home-development/oracle_dev.py').read_text())
+          for a in ast.walk(tree):
+              if isinstance(a,ast.FunctionDef) and a.name in ('main','verify','manifest','locked'):
+                  print('Method',a.name)
+                  for l in ast.unparse(a).splitlines():
+                      if any(t in l for t in ('add_argument','Development(','self.root','flock','self.project','health','digest','require','atomic','write','read','config','state')) and not re.search(r'(?i)secret|token|password|credential|bearer|https?://',l):print(l[:250])
           PY
