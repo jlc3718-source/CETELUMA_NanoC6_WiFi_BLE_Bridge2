@@ -22,8 +22,8 @@ jobs:
           for p in /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io; do echo "$p"; cat "$p"; done
           df -h /
           echo '=== Container resources, health, restart and logging ==='
-          for c in $("${D[@]}" ps -a --format '{{.Names}}'); do
-            "${D[@]}" inspect --format '{{.Name}} cpuShares={{.HostConfig.CpuShares}} cpuQuota={{.HostConfig.CpuQuota}} cpuPeriod={{.HostConfig.CpuPeriod}} nanoCPUs={{.HostConfig.NanoCpus}} cpuset={{.HostConfig.CpusetCpus}} memory={{.HostConfig.Memory}} memorySwap={{.HostConfig.MemorySwap}} restart={{.HostConfig.RestartPolicy.Name}} retries={{.HostConfig.RestartPolicy.MaximumRetryCount}} restarts={{.RestartCount}} status={{.State.Status}} oom={{.State.OOMKilled}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} logDriver={{.HostConfig.LogConfig.Type}} maxSize={{index .HostConfig.LogConfig.Config "max-size"}} maxFile={{index .HostConfig.LogConfig.Config "max-file"}}' "$c"
+          for c in $("${D[@]}" ps --format '{{.Names}}'); do
+            "${D[@]}" inspect "$c" | python3 -c 'import sys,json;d=json.load(sys.stdin)[0];h=d.get("HostConfig",{});s=d.get("State",{});l=h.get("LogConfig",{});print(json.dumps({"name":d.get("Name"),"cpuShares":h.get("CpuShares"),"cpuQuota":h.get("CpuQuota"),"cpuPeriod":h.get("CpuPeriod"),"nanoCPUs":h.get("NanoCpus"),"memory":h.get("Memory"),"memorySwap":h.get("MemorySwap"),"restart":h.get("RestartPolicy"),"restartCount":d.get("RestartCount"),"health":s.get("Health",{}).get("Status","none"),"oom":s.get("OOMKilled"),"logging":l}))'
           done
           "${D[@]}" stats --no-stream --format '{{.Name}} CPU={{.CPUPerc}} RAM={{.MemUsage}}'
           echo '=== Ollama allowlisted runtime settings ==='
@@ -59,7 +59,7 @@ jobs:
           echo '=== Rootless Nextcloud status and config ==='
           U=$(getent passwd 1001 | cut -d: -f1)
           if [ -n "$U" ]; then
-            P=(sudo -n -u "$U" env XDG_RUNTIME_DIR=/run/user/1001 podman)
+            P=(sudo -n -u "$U" env HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus /srv/nextcloud/setup/podman)
             "${P[@]}" ps --format '{{.Names}} {{.Status}}'
             for c in $("${P[@]}" ps --format '{{.Names}}'); do
               "${P[@]}" inspect --format '{{.Name}} restart={{.HostConfig.RestartPolicy.Name}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null
@@ -76,4 +76,18 @@ jobs:
           fi
           echo '=== Nextcloud HTTP ==='
           curl -fsS --max-time 6 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);print({k:d.get(k) for k in ("installed","maintenance","needsDbUpgrade","versionstring")})'
+          echo '=== Nextcloud user timers ==='
+          sudo -n -u ubuntu env XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus systemctl --user list-timers --all --no-pager
+          echo '=== Nextcloud PHP web SAPI and Redis ==='
+          nc() { sudo -n -u ubuntu env HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus /srv/nextcloud/setup/podman "$@"; }
+          nc exec nextcloud-app php --ini
+          nc exec nextcloud-app sh -c 'ls /usr/local/etc/php/conf.d; php -m | grep -Ei "apcu|redis|opcache"; grep -hE "^[[:space:]]*(memory_limit|opcache[.](enable|memory_consumption|interned_strings_buffer|max_accelerated_files|validate_timestamps|revalidate_freq)|apc.shm_size)[[:space:]]*=" /usr/local/etc/php/conf.d/*.ini 2>/dev/null'
+          nc exec nextcloud-app php -r '$c=[];include "/var/www/html/config/config.php";foreach(["memcache.local","memcache.distributed","memcache.locking","dbtype"] as $k){echo $k,"=",($CONFIG[$k]??"(unset)"),PHP_EOL;}echo "redis host configured=",isset($CONFIG["redis"]["host"])?"yes":"no",PHP_EOL;'
+          nc ps --format '{{.Names}}' | grep -i redis | while read -r c; do nc exec "$c" redis-cli info memory | grep -E '^(used_memory_human|maxmemory_human|maxmemory_policy):'; nc exec "$c" redis-cli info stats | grep -E '^(keyspace_hits|keyspace_misses|evicted_keys):'; done
+          echo '=== ZRAM support ==='
+          command -v zramctl; lsmod | grep -E '^zram|^zsmalloc' || true; modinfo -F filename zram 2>/dev/null || true
+          dpkg-query -W zram-tools systemd-zram-generator 2>/dev/null || true
+          echo '=== Firewall rule counts (no addresses) ==='
+          sudo -n nft list ruleset 2>/dev/null | awk '/hook (input|forward|output)/{print} /counter/{n++} END{print "counter rules:",n+0}'
+          sudo -n iptables -S INPUT 2>/dev/null | awk '/^-P/{print} /^-A/{n++} END{print "INPUT rules:",n+0}'
           echo '=== Audit complete ==='
