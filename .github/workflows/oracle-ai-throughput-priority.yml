@@ -1,0 +1,90 @@
+name: Oracle AI throughput priority
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/oracle-ai-throughput-priority.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  optimize:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 10
+    steps:
+      - name: Prioritize Gemma CPU and retire ZRAM safely
+        shell: bash
+        run: |
+          set -euo pipefail
+          D=(sudo -n docker)
+          G=jason-home-2-web
+          C=jh2-ai-llm
+          UNIT=jh2-zram-swap.service
+          test "$(nproc)" = 2
+          swapon --noheadings --raw --bytes --show=NAME,SIZE | awk '$1=="/swapfile" && $2>=12884897792 {ok=1} END{exit !ok}'
+          test "$("${D[@]}" inspect -f '{{.State.Running}}' "$G")" = true
+          test "$("${D[@]}" inspect -f '{{.State.Running}}' "$C")" = true
+          "${D[@]}" exec "$C" ollama list | grep -F 'gemma4:12b'
+          oldshares="$("${D[@]}" inspect -f '{{.HostConfig.CpuShares}}' "$C")"
+          oldcpu="$("${D[@]}" inspect -f '{{.HostConfig.NanoCpus}}' "$C")"
+          test "$oldcpu" = 0 || test "$oldcpu" = 2000000000
+          oldenabled="$(systemctl is-enabled "$UNIT" || true)"
+          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
+          echo 'Before changes:'
+          free -m
+          swapon --show
+          vmstat 1 3
+          mapfile -t devs < <(swapon --noheadings --raw --show=NAME | grep -E '^/dev/zram[0-9]+$' || true)
+          test "${#devs[@]}" -le 1
+          success=0
+          touched=0
+          rollback(){
+            if [ "$success" = 1 ];then return;fi
+            set +e
+            if [ "$touched" = 1 ];then
+              if [ "$oldenabled" = enabled ];then sudo -n systemctl enable --now "$UNIT";fi
+              "${D[@]}" start "$C" "$G" >/dev/null
+            fi
+            "${D[@]}" update --cpu-shares "$oldshares" "$C" >/dev/null || "${D[@]}" update --cpu-shares 1024 "$C" >/dev/null
+            echo 'Rollback attempted; service state follows'
+            "${D[@]}" inspect -f '{{.Name}} running={{.State.Running}}' "$C" "$G"
+            swapon --show
+          }
+          trap rollback EXIT
+          "${D[@]}" update --cpu-shares 4096 "$C"
+          test "$("${D[@]}" inspect -f '{{.HostConfig.CpuShares}}' "$C")" = 4096
+          if [ "${#devs[@]}" -eq 1 ];then
+            test "$oldenabled" = enabled
+            touched=1
+            # Preserve the database and stop the queue only long enough to release model memory.
+            "${D[@]}" stop -t 30 "$G" >/dev/null
+            "${D[@]}" stop -t 30 "$C" >/dev/null
+            avail="$(awk '/MemAvailable/{print $2}' /proc/meminfo)"
+            used="$(swapon --noheadings --raw --bytes --show=NAME,USED | awk '$1 ~ /^\/dev\/zram/ {print int($2/1024)}')"
+            test "$avail" -gt "$((used+1048576))"
+            sudo -n systemctl disable --now "$UNIT"
+            sudo -n timeout 90 swapoff "${devs[0]}"
+            sudo -n zramctl --reset "${devs[0]}"
+            "${D[@]}" start "$C" >/dev/null
+            "${D[@]}" start "$G" >/dev/null
+          fi
+          swapon --noheadings --raw --show=NAME | grep -Fx /swapfile
+          if swapon --noheadings --raw --show=NAME | grep -q '^/dev/zram';then exit 1;fi
+          test "$(systemctl is-enabled "$UNIT" || true)" = disabled
+          for i in $(seq 1 30);do
+            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            [ "$code" = "$before" ] && "${D[@]}" exec "$C" ollama list | grep -F 'gemma4:12b' && break
+            sleep 2
+          done
+          test "$code" = "$before"
+          "${D[@]}" exec "$C" ollama list | grep -F 'gemma4:12b'
+          "${D[@]}" inspect -f '{{.Name}} running={{.State.Running}} oom={{.State.OOMKilled}} CPU shares={{.HostConfig.CpuShares}} CPU limit={{.HostConfig.NanoCpus}}' "$C" "$G"
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;s=json.load(sys.stdin);assert s.get("installed") and not s.get("maintenance");print("Nextcloud healthy")'
+          success=1
+          free -m
+          swapon --show
+          echo 'AI throughput priority applied; disk swap retained; no classification data or model changes.'
