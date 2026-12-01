@@ -72,6 +72,7 @@ jobs:
               s=cut(s,'  previewAiEdits.onclick=async()=>{','  function refreshEditorPreview()')
               s=cut(s,'function renderAiChat(thread){','function refreshVisibleState()')
               s=s.replace('let aiStateCache=null;','')
+              s=s.replace("document.querySelector('.tab[data-tab=\"ai\"]')?.click()","editEventInline(e,n,u)")
           f.write_text(s)
           f=p/'web/v3_mockup.js';s=f.read_text()
           if 'function buildAi(){' in s:s=cut(s,'function buildAi(){','function buildFactory(){').replace('installNav();buildHome();buildAi();','installNav();buildHome();')
