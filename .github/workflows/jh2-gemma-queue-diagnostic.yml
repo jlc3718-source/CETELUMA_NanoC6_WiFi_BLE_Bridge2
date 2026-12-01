@@ -16,13 +16,13 @@ jobs:
         run: |
           set -euo pipefail
           G=jason-home-2-web
-          sudo -n docker exec -i "$G" node --input-type=module <<'NODE'
+          sudo -n docker exec -i "$G" node --input-type=module <<'NODE' || true
           import {DatabaseSync} from 'node:sqlite';
           import {resolve} from 'node:path';
           import {createHash} from 'node:crypto';
           import {decodeGif40} from '/app/ai_home_autonomous.mjs';
           import {contactSheet,frameMetrics} from '/app/ai_home_vision_review.mjs';
-          const db=new DatabaseSync(resolve(process.env.JH2_DATA_DIR||'./data','jason-home-2.sqlite'),{readOnly:true});
+          const db=new DatabaseSync(resolve(process.env.JH2_DATA_DIR||'./data','jason-home-2.sqlite'),{readOnly:true});db.exec('PRAGMA busy_timeout=5000');
           const f=db.prepare("SELECT 'factory-'||effect_id id,sha256 sha FROM curtain_factory_gifs WHERE frame_count>1 AND effect_id BETWEEN 0 AND 50").all();
           const i=db.prepare("SELECT a.id,a.sha256 sha FROM curtain_internet_art a LEFT JOIN curtain_funimada_optimization f ON f.id=a.id LEFT JOIN curtain_internet_tags t ON t.id=a.id WHERE a.kind='gif' AND a.frame_count>1 AND a.parent_sequence IS NULL AND a.id NOT IN (SELECT id FROM curtain_internet_hidden_gallery) AND a.id NOT IN (SELECT id FROM curtain_internet_to_import WHERE state='pending')").all();
           const rows=db.prepare('SELECT sha,review,analysis,updated FROM ai_home_vision_v1').all();
