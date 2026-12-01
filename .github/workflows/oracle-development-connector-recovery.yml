@@ -65,7 +65,16 @@ jobs:
               try:
                   dev.verify('jason-home-2',checks)
               except Exception as exc:
-                  print('Live verification rejected:',type(exc).__name__)
+                  safe=('Running file hash mismatch','Served web asset differs from deployed source','health','Nano','HTTP','timeout','offline','online','status','Unauthorized','Forbidden','connection','login','not ready','unhealthy')
+                  print('Live verification rejected:',type(exc).__name__,[x for x in safe if x.lower() in str(exc).lower()])
+                  import traceback
+                  print('Verification trace:',[(x.name,x.lineno) for x in traceback.extract_tb(exc.__traceback__) if x.filename.endswith('oracle_dev.py')])
+                  for item in checks:
+                      try:
+                          dev.verify('jason-home-2',[item])
+                          print('Verified',item['path'])
+                      except Exception as error:
+                          print('Failed',item['path'],type(error).__name__,[x for x in safe if x.lower() in str(error).lower()])
                   raise SystemExit(1)
               print('Current production health, hashes and served assets verified')
               audit=root/'recovery-audit'/('reconcile-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime()))
