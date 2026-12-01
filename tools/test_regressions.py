@@ -209,3 +209,9 @@ assert 'reduce.matches' not in mock.split('function effectPreviews()',1)[1].spli
 assert 'v3EffectAllColors' in mock and 'for(const color of colors)' in mock
 mini=mock.split('const miniatureEffectInterval=',1)[1].split('const previewSource=',1)[0]
 subprocess.run(['node','-e','const assert=require("node:assert/strict");const miniatureEffectInterval='+mini+'\nassert.equal(miniatureEffectInterval(15000),1400);assert.equal(miniatureEffectInterval(1000),600);'],check=True)
+
+# Favorite scenes hold through intervening calendar changes and survive maintenance boots.
+assert "static bool favoriteOverride=false;" in main
+assert "nextFavoritePowerBoundary" in main and "restoreFavoriteOverride();" in main
+assert 'p.putString("active",raw)' in main and 'p.getString("active","")' in main
+assert "favoriteOverride:true" in web
