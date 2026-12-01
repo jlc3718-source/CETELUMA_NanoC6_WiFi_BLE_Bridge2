@@ -21,7 +21,7 @@ function nativeGemma(url,body){
  if(url.protocol!=='http:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.port!=='11434')throw Error('Gemma endpoint must be local Ollama');
  return new Promise((resolve,reject)=>{
   const payload=JSON.stringify({...body,stream:true});
-  const abort=AbortSignal.timeout(20*60*1000);
+  const abort=AbortSignal.timeout(40*60*1000);
   const req=httpRequest(url,{method:'POST',headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)},signal:abort},res=>{
    let line='',error='',content='',thinking='',last={},done=false;
    res.setEncoding('utf8');
