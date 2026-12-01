@@ -1,0 +1,73 @@
+name: AI Home lighting authority repair
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-lighting-authority-repair.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Stage authority guards, check syntax, deploy and reapply with rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          G=jason-home-2-web
+          C=jason-home
+          D=(sudo -n docker)
+          B=$(mktemp -d "$HOME/jh2-lighting-authority-backup.XXXXXXXX")
+          "${D[@]}" cp "$G:/app/server.mjs" "$B/gateway.orig.mjs"
+          "${D[@]}" cp "$C:/app/dist/server.js" "$B/core.orig.js"
+          sudo -n chown "$(id -u):$(id -g)" "$B/"*.*
+          python3 - "$B" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          def edit(s,a,b):
+              if b in s:return s
+              if s.count(a)!=1:raise RuntimeError('Missing unique anchor: '+a[:80])
+              return s.replace(a,b,1)
+          s=(p/'gateway.orig.mjs').read_text()
+          s=edit(s,'async function scheduleOffGuardTick(){\n','async function scheduleOffGuardTick(){\n if(jh2AiEnabled())return; // Legacy off schedule cannot resume/reconcile during AI ownership.\n')
+          s=edit(s,'async function whiteOverrideAudit(){\n  try{','async function whiteOverrideAudit(){\n  try{\n    if(jh2AiEnabled())return; // Suppress legacy white-only recovery and misleading calendar audit while AI owns playback.')
+          (p/'gateway.mjs').write_text(s)
+          s=(p/'core.orig.js').read_text()
+          s=edit(s,'async function applyScheduled(name, scene, reason) {\n    const r = await sendScene(name, scene);','async function applyScheduled(name, scene, reason) {\n    const allowed=()=>{const a=aiHomeAuthority();return !a.enabled || (reason==="AI Home autonomous schedule" && sceneKey(scene)===sceneKey(aiHomeScene(a,Date.now())));};\n    if(!allowed())return;\n    const r = await sendScene(name, scene, false, false, allowed);\n    if(r?.authoritySkipped || !allowed())return;')
+          s=edit(s,'async function sendScene(name, scene, brightnessOnly = false, previewFast = false) {\n    return serializedForDevice(name, async () => {\n        try {','async function sendScene(name, scene, brightnessOnly = false, previewFast = false, schedulerAllowed = null) {\n    return serializedForDevice(name, async () => {\n        if(schedulerAllowed && !schedulerAllowed())return {authoritySkipped:true};\n        try {')
+          s=edit(s,'void reconcile(false, true).catch(e => console.error("[calendar reconcile]", e?.message || e));','if(!aiHomeAuthority().enabled)void reconcile(false, true).catch(e => console.error("[calendar reconcile]", e?.message || e));')
+          (p/'core.js').write_text(s)
+          print('Staged: stale scheduled sends rejected at device queue; legacy calendar edits no longer reapply AI scenes; legacy off/white timers suspended in AI mode.')
+          PY
+          # Validate with the same Node runtimes, no production changes yet.
+          GI=$("${D[@]}" inspect -f '{{.Image}}' "$G")
+          CI=$("${D[@]}" inspect -f '{{.Image}}' "$C")
+          "${D[@]}" run --rm --network none --read-only --entrypoint node -v "$B/gateway.mjs:/stage.mjs:ro" "$GI" --check /stage.mjs
+          "${D[@]}" run --rm --network none --read-only --entrypoint node -v "$B/core.js:/stage.js:ro" "$CI" --check /stage.js
+          before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)
+          rollback() {
+            "${D[@]}" cp "$B/gateway.orig.mjs" "$G:/app/server.mjs"
+            "${D[@]}" cp "$B/core.orig.js" "$C:/app/dist/server.js"
+            "${D[@]}" restart "$C" "$G" >/dev/null
+          }
+          trap rollback ERR
+          "${D[@]}" cp "$B/core.js" "$C:/app/dist/server.js"
+          "${D[@]}" cp "$B/gateway.mjs" "$G:/app/server.mjs"
+          "${D[@]}" restart "$C" "$G" >/dev/null
+          for i in {1..25}; do
+            code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)
+            [[ "$code" == "$before" ]] && break
+            sleep 2
+          done
+          test "$code" = "$before"
+          test "$("${D[@]}" inspect -f '{{.State.Running}}' "$C")" = true
+          "${D[@]}" exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs"; if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1)'
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;s=json.load(sys.stdin);assert s.get("installed") and not s.get("maintenance")'
+          trap - ERR
+          echo 'Authority guards deployed and gateway/core health verified. Startup reconciliation reapplies the effective AI scene. Original schedules preserved.'
