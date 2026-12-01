@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {deflateSync} from 'node:zlib';
 import {readFileSync} from 'node:fs';
+import {request as httpRequest} from 'node:http';
 import {decodeGif40} from './ai_home_autonomous.mjs';
 import {encode40PNG} from './local_ai.mjs';
 
@@ -12,25 +13,50 @@ export function gemmaInference(task){
  const run=inferenceChain.then(task);
  inferenceChain=run.catch(()=>{});return run;
 }
+// Node fetch imposes a 300-second response-header timeout even when an
+// AbortSignal permits more time. Use a local-only HTTP transport with an
+// explicit end-to-end deadline instead. Stream tokens so the server can
+// report progress and aggregate its native response for existing adapters.
+function nativeGemma(url,body){
+ if(url.protocol!=='http:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.port!=='11434')throw Error('Gemma endpoint must be local Ollama');
+ return new Promise((resolve,reject)=>{
+  const payload=JSON.stringify({...body,stream:true});
+  const abort=AbortSignal.timeout(20*60*1000);
+  const req=httpRequest(url,{method:'POST',headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)},signal:abort},res=>{
+   let line='',error='',content='',thinking='',last={},done=false;
+   res.setEncoding('utf8');
+   const consume=x=>{if(!x.trim())return;const j=JSON.parse(x);if(j.error)throw Error(j.error);content+=j.message?.content||j.response||'';thinking+=j.message?.thinking||j.thinking||'';last=j;if(j.done)done=true;};
+   res.on('data',chunk=>{try{if(res.statusCode<200||res.statusCode>=300){error+=chunk;if(error.length>65536)req.destroy(Error('Oversized Ollama error'));return;}line+=chunk;let i;while((i=line.indexOf('\n'))>=0){consume(line.slice(0,i));line=line.slice(i+1);}if(line.length>1048576||content.length+thinking.length>2097152)throw Error('Oversized Ollama response');}catch(e){req.destroy(e);reject(e);}});
+   res.on('error',reject);
+   res.on('end',()=>{try{if(res.statusCode<200||res.statusCode>=300){resolve(new Response(error,{status:res.statusCode,headers:{'content-type':'application/json'}}));return;}consume(line);if(!done)throw Error('Incomplete Ollama inference stream');resolve(new Response(JSON.stringify({...last,response:content,message:{role:'assistant',content,thinking}}),{status:200,headers:{'content-type':'application/json'}}));}catch(e){reject(e);}});
+  });
+  req.on('error',reject);
+  req.end(payload);
+ });
+}
 export async function gemmaRequest(input,init={}){
  const u=new URL(typeof input==='string'?input:input.url||String(input));
  if(!/\/(?:api\/chat|api\/generate|v1\/chat\/completions)$/.test(u.pathname)||!init.body)return fetch(input,init);
  let body;try{body=JSON.parse(init.body)}catch{return fetch(input,init)}
  if(body.model!==GEMMA)return fetch(input,init);
  return gemmaInference(async()=>{
-  const opts={...body.options,num_ctx:Math.min(2048,Number(body.options?.num_ctx)||2048),draft_num_predict:0,num_batch:128,num_thread:2,num_predict:Math.min(512,Number(body.options?.num_predict||body.max_tokens||body.max_completion_tokens)||400)};
-  if(u.pathname.endsWith('/v1/chat/completions')){
+  const chat=u.pathname.endsWith('/v1/chat/completions');
+  const planning=chat&&Array.isArray(body.messages)&&body.messages.some(m=>m.role==='system'&&String(m.content).includes('nightly show director'));
+  const opts={...body.options,num_ctx:2048,draft_num_predict:0,num_batch:128,num_thread:2,num_predict:chat?(planning?1024:Math.min(1200,Math.max(512,Number(body.max_tokens||body.max_completion_tokens||body.options?.num_predict)||800))):Math.min(512,Number(body.options?.num_predict)||400)};
+  if(chat){
    u.pathname='/api/chat';
    const format=body.response_format?.json_schema?.schema||(body.response_format?.type==='json_object'?'json':undefined);
-   const native={model:GEMMA,messages:body.messages,format,stream:false,think:false,keep_alive:0,options:{...opts,temperature:body.temperature??0.2}};
-   const res=await fetch(u,{...init,signal:AbortSignal.timeout(420000),body:JSON.stringify(native)});
+   const native={model:GEMMA,messages:body.messages,format,think:planning,keep_alive:0,options:{...opts,temperature:body.temperature??0.2}};
+   let res=await nativeGemma(u,native);
    if(!res.ok)return res;
-   const x=await res.json();
+   let x=await res.json();
+   // A thinking budget can exhaust the context before emitting JSON.
+   // Retry once with direct structured decoding rather than publishing an
+   // invalid or incomplete plan. Normal plan validation remains mandatory.
+   if(planning&&!x.message?.content?.trim()){res=await nativeGemma(u,{...native,think:false});if(!res.ok)return res;x=await res.json();}
    return new Response(JSON.stringify({model:GEMMA,choices:[{message:{role:'assistant',content:x.message?.content||''},finish_reason:'stop'}],usage:{prompt_tokens:x.prompt_eval_count||0,completion_tokens:x.eval_count||0}}),{status:200,headers:{'content-type':'application/json'}});
   }
-  const res=await fetch(u,{...init,signal:AbortSignal.timeout(420000),body:JSON.stringify({...body,stream:false,think:false,keep_alive:0,options:opts})});
-  const bytes=await res.arrayBuffer();
-  return new Response(bytes,{status:res.status,headers:{'content-type':'application/json'}});
+  return nativeGemma(u,{...body,think:false,keep_alive:0,options:opts});
  });
 }
 const ANALYSIS_VERSION=3;
