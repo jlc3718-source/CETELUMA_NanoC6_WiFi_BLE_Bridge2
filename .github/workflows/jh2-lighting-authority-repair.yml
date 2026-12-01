@@ -48,8 +48,8 @@ jobs:
           # Validate with the same Node runtimes, no production changes yet.
           GI=$("${D[@]}" inspect -f '{{.Image}}' "$G")
           CI=$("${D[@]}" inspect -f '{{.Image}}' "$C")
-          "${D[@]}" run --rm --network none --read-only --entrypoint node -v "$B/gateway.mjs:/stage.mjs:ro" "$GI" --check /stage.mjs
-          "${D[@]}" run --rm --network none --read-only --entrypoint node -v "$B/core.js:/stage.js:ro" "$CI" --check /stage.js
+          "${D[@]}" run --rm --user 0:0 --network none --read-only --entrypoint node -v "$B/gateway.mjs:/stage.mjs:ro" "$GI" --check /stage.mjs
+          "${D[@]}" run --rm --user 0:0 --network none --read-only --entrypoint node -v "$B/core.js:/stage.js:ro" "$CI" --check /stage.js
           before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)
           rollback() {
             "${D[@]}" cp "$B/gateway.orig.mjs" "$G:/app/server.mjs"
