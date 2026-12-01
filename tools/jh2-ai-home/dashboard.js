@@ -38,7 +38,20 @@ function drawReview(v){
  }
 }
 
+let currentKey='',currentTimer=null;
+function drawCurrent(s){
+ const host=by('aihCurrentCurtain');if(!host)return;
+ const c=s.curtain||{},p=(s.plans||[]).find(x=>x.assetSha===c.sha256&&x.night===c.night);
+ const delivered=c.active&&c.online&&c.connected&&c.commandState==='applied'&&c.bleTransmitted===true;
+ const frames=delivered?(p?.animationPreview||[]).filter(x=>/^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(x)):[];
+ const key=JSON.stringify([c.phase,c.sha256,c.night,c.active,c.online,c.connected,c.commandState,c.bleTransmitted,c.physicalPlaybackConfirmed,p?.artwork,frames.length]);
+ if(key===currentKey)return;currentKey=key;clearTimeout(currentTimer);host.replaceChildren();
+ const row=element('div','aihCardTop'),copy=element('div');copy.append(element('h3','','Current Curtain'),element('p','sub',!s.enabled?'Original scheduler controls the curtain':!c.active?'No AI curtain show currently scheduled':!delivered?'Awaiting live playback acknowledgment':p?.artwork||'Current AI curtain animation'),element('p','sub',delivered?(c.physicalPlaybackConfirmed?'Controller playback confirmed':'Bluetooth delivery acknowledged · not a camera feed'):(c.phase||'Checking device')));row.append(copy);
+ if(frames.length){const img=element('img','aihPreview');img.alt='Preview of the acknowledged current curtain animation';img.src=frames[0];img.style.width='140px';img.style.height='140px';img.style.imageRendering='pixelated';row.append(img);let i=0;const advance=()=>{if(!img.isConnected)return;i=(i+1)%frames.length;img.src=frames[i];currentTimer=setTimeout(advance,Math.max(100,Number(p.animationDelays?.[i])||180))};currentTimer=setTimeout(advance,Math.max(100,Number(p.animationDelays?.[0])||180))}
+ host.append(row);
+}
 function draw(s){
+ drawCurrent(s);
  drawReview(s.vision);
  state=s;
  text(by('aihState'),s.enabled?'AI ENABLED':'AI DISABLED');by('aihState').dataset.on=String(s.enabled);
@@ -86,6 +99,7 @@ async function action(op,input){
 }
 function init(){
  if(!by('aihToggle'))return;
+ if(!by('aihCurrentCurtain')){const section=element('section','aihCard');section.id='aihCurrentCurtain';section.append(element('p','sub','Checking current curtain playback…'));by('aihProgress').after(section);}
  if(!by('aihReview')){const section=element('section','aihCard');section.id='aihReview';const status=element('p','sub','Checking local vision…');status.id='aihReviewStatus';const items=element('div','aihPlans');items.id='aihReviewItems';section.append(element('h3','','AI Animation Review'),element('p','sub','Only uncertain or conflicting classifications need review. Clear filename/catalog matches are classified automatically; visual recognition runs independently.'),status,items);by('aiHomeDashboard').append(section);}
  by('aihToggle').addEventListener('click',()=>action('enable',{enabled:!state?.enabled}));
  by('aihStop').addEventListener('click',()=>action('stop',{}));
