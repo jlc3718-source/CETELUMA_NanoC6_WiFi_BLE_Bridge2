@@ -53,6 +53,10 @@ jobs:
               s=s.replace(anchor,handler+anchor,1)
           (p/'server.mjs').write_text(s)
           PY
+          # Newly created files inherit umask 077; preserve deployed file modes so the non-root Node process can read them.
+          chmod --reference="$B/server.orig.mjs" "$B/server.mjs"
+          chmod --reference="$B/dashboard.orig.js" "$B/dashboard.js"
+          stat -c '%a %n' "$B/server.orig.mjs" "$B/server.mjs" "$B/dashboard.orig.js" "$B/dashboard.js"
           GI=$("${D[@]}" inspect -f '{{.Image}}' "$G")
           for f in server.mjs dashboard.js; do
             "${D[@]}" run --rm --user 0:0 --network none --read-only --entrypoint node -v "$B/$f:/stage.mjs:ro" "$GI" --check /stage.mjs
@@ -72,6 +76,7 @@ jobs:
           trap rollback ERR
           "${D[@]}" cp "$B/server.mjs" "$G:/app/server.mjs"
           "${D[@]}" cp "$B/dashboard.js" "$G:/app/web/ai-home.js"
+          "${D[@]}" exec "$G" sh -c "test -r /app/server.mjs && test -r /app/web/ai-home.js"
           "${D[@]}" restart "$G" >/dev/null
           for i in {1..30};do
             code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/api/health || true)
@@ -79,7 +84,10 @@ jobs:
             sleep 2
           done
           echo "Final health HTTP: $code"
-          test "$code" = 200
+          if [[ "$code" != 200 ]];then
+            "${D[@]}" logs --since 2m "$G" 2>&1 | grep -E "EACCES|ERR_|ReferenceError|TypeError|SyntaxError|Error:|Cannot find module" | tail -15 || true
+            false
+          fi
           "${D[@]}" exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1)'
           sudo -n systemctl is-active jh2-daily-oracle-reboot.timer
           trap - ERR
