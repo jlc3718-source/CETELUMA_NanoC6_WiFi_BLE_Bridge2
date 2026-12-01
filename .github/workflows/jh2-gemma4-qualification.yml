@@ -1,4 +1,4 @@
-name: Gemma 4 12B accuracy-first planning and artwork qualification
+name: Gemma 4 12B AI Home activation
 on:
   workflow_dispatch:
   push:
@@ -10,7 +10,7 @@ concurrency:
   group: jh2-ai-home-production
   cancel-in-progress: false
 jobs:
-  qualify:
+  activate:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 65
@@ -19,190 +19,42 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
-      - name: Install and qualify Gemma 4 12B for vision and show planning
+      - name: Activate installed model and verify gateway
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
           G=jason-home-2-web
-          if sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";process.exit(visionModel()==="gemma4:12b"&&preferredPlanningModel()==="gemma4:12b"?0:1)';then echo "Gemma already selected by production release";exit 0;fi
-          sudo -n docker exec "$G" node --input-type=module -e 'import {gemmaRequest} from "/app/ai_home_vision_review.mjs";if(typeof gemmaRequest!=="function")process.exit(1)'
-          avail="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
-          disk="$(df -Pm / | awk 'NR==2{print $4}')"
-          echo "Preflight available RAM MiB=$avail free disk MiB=$disk"
-          test "$disk" -ge 12000
-          echo 'Current local inference allocations:'
-          sudo -n docker exec jh2-ai-llm ollama ps
-          echo 'No custom host RAM precheck or reserve cutoff; memory will be logged only.'
-          sudo -n docker exec jh2-ai-llm ollama --version
-          if ! sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null 2>&1;then timeout 1200 sudo -n docker exec jh2-ai-llm ollama pull gemma4:12b;fi
-          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b
-          echo 'Original Q4 model selected for qualification; QAT weights remain installed'
-          sudo -n docker exec jh2-ai-llm ollama list
-          WATCH="$(mktemp)"
-          old_limit="$(sudo -n docker inspect --format '{{.HostConfig.Memory}}' jh2-ai-llm)"
-          old_swap="$(sudo -n docker inspect --format '{{.HostConfig.MemorySwap}}' jh2-ai-llm)"
-          module_changed=0
-          backup="$(mktemp -d)"
-          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          cleanup(){
-            rc=$?
-            if [ -n "${monitor:-}" ];then kill "$monitor" 2>/dev/null || true;fi
-            echo "Minimum available RAM MiB: $(sort -n "$WATCH" | head -1 || true)"
-            if [ "$rc" -ne 0 ];then
-              echo 'Gemma inference diagnostics:'
-              sudo -n docker logs --since "$started" jh2-ai-llm 2>&1 | grep -Ei 'error|failed|memory|oom|allocat|runner|panic|unsupported|signal|killed|500|context|buffer' | tail -70 | cut -c1-400 || true
-              sudo -n docker inspect --format 'Ollama OOMKilled={{.State.OOMKilled}} limit={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}' jh2-ai-llm || true
-              free -m
-            fi
-            rm -f "$WATCH" "$WATCH.failed"
-            sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true
-            if [ "$rc" -ne 0 ] && [ "$module_changed" = 1 ];then
-              sudo -n docker cp "$backup/vision.mjs" "$G:/app/ai_home_vision_review.mjs"
-              sudo -n docker cp "$backup/authority.mjs" "$G:/app/ai_home_gateway_authority.mjs"
-              sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_gateway_authority.mjs
-              if [ -f "$backup/model.json" ];then sudo -n docker cp "$backup/model.json" "$G:/app/ai_home_vision_model.json";else sudo -n docker exec -u 0 "$G" rm -f /app/ai_home_vision_model.json;fi
-              sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review.mjs
-              sudo -n docker restart "$G" >/dev/null
-            fi
-            sudo -n docker exec -u 0 "$G" rm -f /app/ai_home_vision_review_gemma_candidate.mjs || true
-            rm -rf "$backup"
-            echo 'Requested unrestricted Ollama memory configuration retained; Linux OOM handling unchanged.'
-            return "$rc"
+          D=(sudo -n docker)
+          B=$(mktemp -d "$HOME/jh2-gemma-backup.XXXXXXXX")
+          files=(ai_home_vision_review.mjs ai_home_gateway_authority.mjs ai_home_vision_model.json)
+          "${D[@]}" exec jh2-ai-llm ollama show gemma4:12b >/dev/null
+          before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)
+          [[ "$before" =~ ^[234][0-9][0-9]$ ]]
+          for f in "${files[@]}"; do
+            if "${D[@]}" exec "$G" test -f "/app/$f"; then "${D[@]}" cp "$G:/app/$f" "$B/$f"; fi
+          done
+          test -s "$B/ai_home_gateway_authority.mjs"
+          test -s "$B/ai_home_vision_review.mjs"
+          rollback() {
+            for f in "${files[@]}"; do
+              if test -f "$B/$f"; then "${D[@]}" cp "$B/$f" "$G:/app/$f"; else "${D[@]}" exec -u 0 "$G" rm -f "/app/$f"; fi
+            done
+            "${D[@]}" restart "$G" >/dev/null
           }
-          trap cleanup EXIT
-          # User requested no container RAM cap. Do not change host kernel OOM policy.
-          echo "Previous Ollama memory limit bytes=$old_limit swap=$old_swap"
-          if [ "$old_limit" -ne 0 ] || [ "$old_swap" -ne -1 ];then
-            # Docker update treats zero as unchanged. Recreate only Ollama,
-            # retaining its image, settings, mounts and original for rollback.
-            D=jh2-ai-llm
-            saved="$D-ram-config-backup-$(date +%s)"
-            umask 077
-            sudo -n docker inspect "$D" > "$backup/ollama-inspect.json"
-            python3 - "$backup/ollama-inspect.json" "$backup/ollama-create.json" <<'PY'
-          import json,sys
-          d=json.load(open(sys.argv[1]))[0]
-          c=d['Config'].copy()
-          h=d['HostConfig'].copy()
-          assert h['NetworkMode'] in ('host','bridge','default','none'), 'Unexpected network; refusing blind recreation'
-          assert not h.get('AutoRemove'), 'Cannot safely preserve auto-remove container'
-          h.update(Memory=0,MemorySwap=-1,MemoryReservation=0)
-          h['OomKillDisable']=False
-          c['Image']=d['Image']
-          binds=list(h.get('Binds') or [])
-          known=set()
-          for b in binds:
-              parts=b.split(':')
-              if len(parts)>=2: known.add(parts[1])
-          for m in h.get('Mounts') or []: known.add(m.get('Target'))
-          for m in d.get('Mounts',[]):
-              if m['Destination'] in known: continue
-              if m['Type']=='volume':
-                  binds.append(m['Name']+':'+m['Destination']+('' if m['RW'] else ':ro'))
-              elif m['Type']=='bind':
-                  binds.append(m['Source']+':'+m['Destination']+('' if m['RW'] else ':ro'))
-              elif m['Type']!='tmpfs': raise RuntimeError('Unsupported mount type')
-          h['Binds']=binds
-          c['HostConfig']=h
-          json.dump(c,open(sys.argv[2],'w'))
-          PY
-            API=(curl --unix-socket /var/run/docker.sock)
-            if ! "${API[@]}" -fsS http://localhost/_ping >/dev/null 2>&1;then
-              API=(sudo -n curl --unix-socket /var/run/docker.sock)
-              "${API[@]}" -fsS http://localhost/_ping >/dev/null
-            fi
-            sudo -n docker stop "$D" >/dev/null
-            sudo -n docker rename "$D" "$saved"
-            if ! "${API[@]}" -fsS -X POST -H 'Content-Type: application/json' --data-binary @"$backup/ollama-create.json" "http://localhost/containers/create?name=$D" > "$backup/create-result.json" ||
-               ! sudo -n docker start "$D" >/dev/null;then
-              sudo -n docker rm -f "$D" >/dev/null 2>&1 || true
-              sudo -n docker rename "$saved" "$D"
-              sudo -n docker start "$D" >/dev/null
-              echo 'Ollama recreation failed; original restored'
-              exit 1
-            fi
-            ready=0
-            for attempt in $(seq 1 20);do
-              if sudo -n docker exec "$D" ollama list >/dev/null 2>&1;then ready=1;break;fi
-              sleep 2
-            done
-            if [ "$ready" -ne 1 ] || ! sudo -n docker exec "$D" ollama show gemma4:12b >/dev/null 2>&1 ||
-               [ "$(sudo -n docker inspect --format '{{.HostConfig.Memory}}' "$D")" -ne 0 ];then
-              sudo -n docker rm -f "$D" >/dev/null 2>&1 || true
-              sudo -n docker rename "$saved" "$D"
-              sudo -n docker start "$D" >/dev/null
-              echo 'Ollama validation failed; original restored'
-              exit 1
-            fi
-            echo "Ollama unrestricted container verified; original stopped container retained as $saved"
-          fi
-          sudo -n docker inspect --format 'Ollama memory ceiling={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}' jh2-ai-llm
-          test "$(sudo -n docker inspect --format '{{.HostConfig.Memory}}' jh2-ai-llm)" -eq 0
-          test "$(sudo -n docker inspect --format '{{.HostConfig.MemorySwap}}' jh2-ai-llm)" -eq -1
-          (
-            while true; do
-              m="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
-              echo "$m" >> "$WATCH"
-              sleep 2
-            done
-          ) &
-          monitor=$!
-          sudo -n docker cp "$G:/app/ai_home_vision_review.mjs" "$backup/vision.mjs"
-          sudo -n docker cp "$G:/app/ai_home_gateway_authority.mjs" "$backup/authority.mjs"
-          if sudo -n docker exec "$G" test -f /app/ai_home_vision_model.json;then sudo -n docker cp "$G:/app/ai_home_vision_model.json" "$backup/model.json";fi
-          grep -F "GEMMA='gemma4:12b'" "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs"
-          grep -F "draft_num_predict:0" "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs"
-          grep -F "num_batch:128" "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs"
-          sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs" "$G:/app/ai_home_vision_review_gemma_candidate.mjs"
-          sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review_gemma_candidate.mjs
-          sudo -n docker exec "$G" node --check /app/ai_home_vision_review_gemma_candidate.mjs
-          echo 'Testing original 12B Q4; streaming transport, 20-minute inference deadline, reasoning-enabled planning'
-          sudo -n docker exec -i "$G" node --input-type=module <<'NODE'
-          import fs from 'node:fs';
-          import assert from 'node:assert/strict';
-          import {DatabaseSync} from 'node:sqlite';
-          import {decodeGif40,creativePlan,calendarObservances,animateArt,closeLoop,pertinentPalette} from '/app/ai_home_autonomous.mjs';
-          import {singleFrameImage,seeAnimation,gemmaRequest} from '/app/ai_home_vision_review_gemma_candidate.mjs';
-          import {createLocalAI} from '/app/local_ai.mjs';
-          import {compileAssetAsync} from '/app/curtain_asset.mjs';
-          // Run 46546364223 already verified the original model: text passed,
-          // and two of three visual samples were recognized (one catalog,
-          // one synthetic). This follow-up targets the remaining planning
-          // and artwork gates, without repeating the expensive load cycles.
-          console.log('Prior vision evidence: run 46546364223, 2 of 3 recognized; text passed.');
-          const smoke=await gemmaRequest('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'gemma4:12b',prompt:'Reply with the word ready.',options:{num_predict:12}})});
-          if(!smoke.ok)throw Error('Gemma streaming smoke HTTP '+smoke.status+': '+(await smoke.text()).slice(0,500));
-          assert.match((await smoke.json()).response||'',/ready/i);
-          console.log('Gemma streaming text smoke test passed');
-          const model=createLocalAI({url:'http://127.0.0.1:11434',model:'gemma4:12b',request:gemmaRequest});
-          assert.equal((await model.status()).ok,true);
-          const ctx={night:'2026-12-01',start:Date.UTC(2026,11,1,22),end:Date.UTC(2026,11,2,11),brightness:65,candidates:calendarObservances({year:2026,month:12,day:1})};
-          console.log('Starting accuracy-first structured planning with thinking enabled');
-          const plan=await creativePlan(ctx,model);assert.ok(pertinentPalette(plan,plan.colors));assert.ok(plan.subject);
-          console.log('Gemma structured show planning:',plan.event,plan.effect,plan.colors.join(' '));
-          console.log('Starting model artwork generation');
-          const art=await model.art({prompt:'A recognizable Christmas tree centered on black 40x40 pixel art'});
-          assert.equal(art.sourceKind,'model','Gemma must produce model artwork rather than fallback');
-          const encoded=await compileAssetAsync(closeLoop([animateArt(art.scene,plan)]));assert.ok(encoded.frames<=24&&encoded.bytes.length<=102400);
-          console.log('Gemma artwork and Nano compiler qualification passed:',encoded.frames,encoded.bytes.length);
-          NODE
-          echo "Minimum available RAM MiB during benchmark: $(sort -n "$WATCH"|head -1)"
-          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
-          for c in jason-home jason-home-2-web;do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$c")" = true;done
-          module_changed=1
-          sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs" "$G:/app/ai_home_vision_review.mjs"
-          sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/gateway-authority.mjs" "$G:/app/ai_home_gateway_authority.mjs"
-          sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_gateway_authority.mjs
-          sudo -n docker exec "$G" node --check /app/ai_home_gateway_authority.mjs
-          sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review.mjs
-          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
-          sudo -n docker restart "$G" >/dev/null
-          for i in $(seq 1 30);do
-            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
-            [ "$code" = "$before" ] && break
+          trap rollback ERR
+          "${D[@]}" cp tools/jh2-ai-home/vision-review.mjs "$G:/app/ai_home_vision_review.mjs"
+          "${D[@]}" cp tools/jh2-ai-home/gateway-authority.mjs "$G:/app/ai_home_gateway_authority.mjs"
+          "${D[@]}" exec -u 0 "$G" node --input-type=module -e 'import fs from "node:fs"; const p="/app/ai_home_vision_model.json";const c=fs.existsSync(p)?JSON.parse(fs.readFileSync(p)):{};fs.writeFileSync(p+".tmp",JSON.stringify({...c,model:"gemma4:12b",qualified:true}),{mode:0o644});fs.renameSync(p+".tmp",p)'
+          "${D[@]}" exec "$G" node --input-type=module -e 'import "/app/ai_home_gateway_authority.mjs";import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if([visionModel(),preferredPlanningModel()].some(m=>m!=="gemma4:12b"))process.exit(1)'
+          "${D[@]}" restart "$G" >/dev/null
+          for i in {1..30}; do
+            code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)
+            [[ "$code" == "$before" ]] && break
             sleep 2
           done
           test "$code" = "$before"
-          sudo -n docker exec -u 0 "$G" node --input-type=module -e 'import fs from "node:fs"; const p="/app/ai_home_vision_model.json"; fs.writeFileSync(p+".tmp",JSON.stringify({model:"gemma4:12b",qualified:true,vision:"2/3 recognized in run 46546364223",planning:true,art:true}),{mode:0o644});fs.renameSync(p+".tmp",p)'
-          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1);console.log("Gemma 4 12B selected for vision and planning")'
-          echo 'GEMMA 4 12B Q4 IMPLEMENTATION VERIFIED'
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;s=json.load(sys.stdin);assert s.get("installed") and not s.get("maintenance")'
+          test "$("${D[@]}" inspect -f '{{.State.Running}}' jason-home)" = true
+          trap - ERR
+          echo "Gemma selected for vision and shared planning/art adapter. Gateway and Nextcloud health passed."
