@@ -4,14 +4,15 @@ import {readFileSync} from 'node:fs';
 import {decodeGif40} from './ai_home_autonomous.mjs';
 import {encode40PNG} from './local_ai.mjs';
 
-const MODEL='moondream',CANDIDATE='qwen3-vl:2b',GEMMA='gemma4:12b';
+const MODEL='moondream',CANDIDATE='qwen3-vl:2b',GEMMA='gemma4:12b-it-qat';
 export function visionModel(){try{const x=JSON.parse(readFileSync('/app/ai_home_vision_model.json','utf8'));if([CANDIDATE,GEMMA].includes(x.model)&&x.qualified===true)return x.model}catch{}return MODEL}
 export const preferredPlanningModel=()=>visionModel()===GEMMA?GEMMA:'qwen2.5:1.5b-instruct';
 let inferenceChain=Promise.resolve();
 export function gemmaInference(task){
  const run=inferenceChain.then(async()=>{
-  const mem=Number(readFileSync('/proc/meminfo','utf8').match(/MemAvailable:\s+(\d+)/)?.[1]||0)/1024;
-  if(mem<8500)throw Error('Gemma 4 paused: insufficient available server RAM');
+  const available=()=>Number(readFileSync('/proc/meminfo','utf8').match(/MemAvailable:\s+(\d+)/)?.[1]||0)/1024;
+  for(let i=0;i<12&&available()<8200;i++)await new Promise(resolve=>setTimeout(resolve,5000));
+  if(available()<8200)throw Error('Gemma 4 QAT paused: insufficient available server RAM');
   return task();
  });
  inferenceChain=run.catch(()=>{});return run;
@@ -22,7 +23,7 @@ export async function gemmaRequest(input,init={}){
  let body;try{body=JSON.parse(init.body)}catch{return fetch(input,init)}
  if(body.model!==GEMMA)return fetch(input,init);
  return gemmaInference(async()=>{
-  const opts={...body.options,num_ctx:Math.min(2048,Number(body.options?.num_ctx)||2048),draft_num_predict:0,num_batch:128,num_thread:2,num_predict:Math.min(512,Number(body.options?.num_predict||body.max_tokens||body.max_completion_tokens)||400)};
+  const opts={...body.options,num_ctx:Math.min(2048,Number(body.options?.num_ctx)||2048),draft_num_predict:0,num_batch:64,num_thread:2,num_predict:Math.min(512,Number(body.options?.num_predict||body.max_tokens||body.max_completion_tokens)||400)};
   if(u.pathname.endsWith('/v1/chat/completions')){
    u.pathname='/api/chat';
    const format=body.response_format?.json_schema?.schema||(body.response_format?.type==='json_object'?'json':undefined);

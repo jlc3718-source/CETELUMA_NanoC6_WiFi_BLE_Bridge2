@@ -1,4 +1,4 @@
-name: Gemma 4 12B focused qualification recovery
+name: Gemma 4 12B QAT compact-model qualification
 on:
   workflow_dispatch:
   push:
@@ -18,12 +18,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.sha }}
       - name: Install and qualify Gemma 4 12B for vision and show planning
         shell: bash
         run: |
           set -euo pipefail
           G=jason-home-2-web
-          if sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";process.exit(visionModel()==="gemma4:12b"&&preferredPlanningModel()==="gemma4:12b"?0:1)';then echo "Gemma already selected by production release";exit 0;fi
+          if sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";process.exit(visionModel()==="gemma4:12b-it-qat"&&preferredPlanningModel()==="gemma4:12b-it-qat"?0:1)';then echo "Gemma already selected by production release";exit 0;fi
           sudo -n docker exec "$G" node --input-type=module -e 'import {gemmaRequest} from "/app/ai_home_vision_review.mjs";if(typeof gemmaRequest!=="function")process.exit(1)'
           avail="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
           disk="$(df -Pm / | awk 'NR==2{print $4}')"
@@ -34,12 +35,12 @@ jobs:
           # Do not evict active workloads or restart any home services.
           for attempt in $(seq 1 24);do
             avail="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
-            if [ "$avail" -ge 8500 ];then break;fi
-            if [ "$((attempt % 4))" = 1 ];then echo "Waiting for RAM headroom: ${avail} MiB (minimum 8500 MiB)";fi
+            if [ "$avail" -ge 8200 ];then break;fi
+            if [ "$((attempt % 4))" = 1 ];then echo "Waiting for RAM headroom: ${avail} MiB (minimum 8200 MiB)";fi
             sleep 5
           done
           echo "Post-wait available RAM MiB=$avail"
-          if [ "$avail" -lt 8500 ];then
+          if [ "$avail" -lt 8200 ];then
             free -m
             sudo -n docker exec jh2-ai-llm ollama ps
             sudo -n docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' jh2-ai-llm jason-home jason-home-2-web
@@ -47,8 +48,10 @@ jobs:
             exit 1
           fi
           sudo -n docker exec jh2-ai-llm ollama --version
-          if ! sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null 2>&1;then timeout 1200 sudo -n docker exec jh2-ai-llm ollama pull gemma4:12b;fi
-          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b
+          if ! sudo -n docker exec jh2-ai-llm ollama show gemma4:12b-it-qat >/dev/null 2>&1;then timeout 1200 sudo -n docker exec jh2-ai-llm ollama pull gemma4:12b-it-qat;fi
+          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b-it-qat
+          echo 'Original Q4 model retained alongside official QAT model'
+          sudo -n docker exec jh2-ai-llm ollama list
           WATCH="$(mktemp)"
           old_limit="$(sudo -n docker inspect --format '{{.HostConfig.Memory}}' jh2-ai-llm)"
           old_swap="$(sudo -n docker inspect --format '{{.HostConfig.MemorySwap}}' jh2-ai-llm)"
@@ -67,9 +70,12 @@ jobs:
               free -m
             fi
             rm -f "$WATCH" "$WATCH.failed"
-            sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true
+            sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b-it-qat >/dev/null 2>&1 || true
             if [ "$rc" -ne 0 ] && [ "$module_changed" = 1 ];then
               sudo -n docker cp "$backup/vision.mjs" "$G:/app/ai_home_vision_review.mjs"
+              sudo -n docker cp "$backup/authority.mjs" "$G:/app/ai_home_gateway_authority.mjs"
+              sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_gateway_authority.mjs
+              if [ -f "$backup/model.json" ];then sudo -n docker cp "$backup/model.json" "$G:/app/ai_home_vision_model.json";else sudo -n docker exec -u 0 "$G" rm -f /app/ai_home_vision_model.json;fi
               sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review.mjs
               sudo -n docker restart "$G" >/dev/null
             fi
@@ -99,16 +105,20 @@ jobs:
             while true; do
               m="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
               echo "$m" >> "$WATCH"
-              if [ "$m" -lt 1150 ];then echo 'Memory safety threshold exceeded; unloading Gemma';touch "$WATCH.failed";sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b || true;break;fi
+              if [ "$m" -lt 1150 ];then echo 'Memory safety threshold exceeded; unloading Gemma';touch "$WATCH.failed";sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b-it-qat || true;break;fi
               sleep 2
             done
           ) &
           monitor=$!
           sudo -n docker cp "$G:/app/ai_home_vision_review.mjs" "$backup/vision.mjs"
+          sudo -n docker cp "$G:/app/ai_home_gateway_authority.mjs" "$backup/authority.mjs"
+          if sudo -n docker exec "$G" test -f /app/ai_home_vision_model.json;then sudo -n docker cp "$G:/app/ai_home_vision_model.json" "$backup/model.json";fi
+          grep -F "GEMMA='gemma4:12b-it-qat'" "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs"
+          grep -F "draft_num_predict:0" "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs"
           sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs" "$G:/app/ai_home_vision_review_gemma_candidate.mjs"
           sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review_gemma_candidate.mjs
           sudo -n docker exec "$G" node --check /app/ai_home_vision_review_gemma_candidate.mjs
-          echo 'Testing full 12B with speculative drafting disabled and bounded context/batch'
+          echo 'Testing official compact 12B QAT with speculative drafting disabled and bounded context/batch'
           sudo -n docker exec -i "$G" node --input-type=module <<'NODE'
           import fs from 'node:fs';
           import assert from 'node:assert/strict';
@@ -153,18 +163,18 @@ jobs:
             examples.push({expected,image:singleFrameImage([f]),source:'synthetic fixture'});
           }
           // Capture the native Ollama error body without exposing the artwork.
-          const smoke=await gemmaRequest('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'gemma4:12b',prompt:'Reply with the word ready.',stream:false,keep_alive:0,options:{num_ctx:1024,num_predict:12}})});
+          const smoke=await gemmaRequest('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:'gemma4:12b-it-qat',prompt:'Reply with the word ready.',stream:false,keep_alive:0,options:{num_ctx:1024,num_predict:12}})});
           if(!smoke.ok){const j=await smoke.json().catch(()=>({}));throw Error('Gemma text smoke test HTTP '+smoke.status+': '+String(j.error||'unknown').slice(0,500));}
           const smokeResult=await smoke.json();assert.match(smokeResult.response||'',/ready/i,'Gemma must return a real generated answer');console.log('Gemma text smoke test passed');
           let recognized=0;
           for(const e of examples){
-            const start=Date.now(),v=await seeAnimation(e.image,{},'gemma4:12b');
+            const start=Date.now(),v=await seeAnimation(e.image,{},'gemma4:12b-it-qat');
             console.log('Gemma vision:',e.source,e.expected,'=>',v.label,'seconds=',Math.round((Date.now()-start)/1000));
             if(v.visualValid&&v.label===e.expected)recognized++;
           }
           console.log('Vision qualification:',recognized,'of',examples.length,'recognized;',examples.filter(e=>e.source==='catalog').length,'real catalog samples');
           assert.ok(recognized>=2,'Gemma must recognize at least two independent known subjects');
-          const model=createLocalAI({url:'http://127.0.0.1:11434',model:'gemma4:12b',request:gemmaRequest});
+          const model=createLocalAI({url:'http://127.0.0.1:11434',model:'gemma4:12b-it-qat',request:gemmaRequest});
           assert.equal((await model.status()).ok,true);
           const ctx={night:'2026-12-01',start:Date.UTC(2026,11,1,22),end:Date.UTC(2026,11,2,11),brightness:65,candidates:calendarObservances({year:2026,month:12,day:1})};
           const plan=await creativePlan(ctx,model);assert.ok(pertinentPalette(plan,plan.colors));assert.ok(plan.subject);
@@ -180,6 +190,9 @@ jobs:
           for c in jason-home jason-home-2-web;do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$c")" = true;done
           module_changed=1
           sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/vision-review.mjs" "$G:/app/ai_home_vision_review.mjs"
+          sudo -n docker cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/gateway-authority.mjs" "$G:/app/ai_home_gateway_authority.mjs"
+          sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_gateway_authority.mjs
+          sudo -n docker exec "$G" node --check /app/ai_home_gateway_authority.mjs
           sudo -n docker exec -u 0 "$G" chmod 644 /app/ai_home_vision_review.mjs
           before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
           sudo -n docker restart "$G" >/dev/null
@@ -189,6 +202,6 @@ jobs:
             sleep 2
           done
           test "$code" = "$before"
-          sudo -n docker exec -u 0 "$G" node --input-type=module -e 'import fs from "node:fs"; const p="/app/ai_home_vision_model.json"; fs.writeFileSync(p+".tmp",JSON.stringify({model:"gemma4:12b",qualified:true,vision:"qualified by recovery benchmark",planning:true,art:true}),{mode:0o644});fs.renameSync(p+".tmp",p)'
-          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1);console.log("Gemma 4 12B selected for vision and planning")'
-          echo 'GEMMA 4 12B IMPLEMENTATION VERIFIED'
+          sudo -n docker exec -u 0 "$G" node --input-type=module -e 'import fs from "node:fs"; const p="/app/ai_home_vision_model.json"; fs.writeFileSync(p+".tmp",JSON.stringify({model:"gemma4:12b-it-qat",qualified:true,vision:"qualified by QAT benchmark",planning:true,art:true}),{mode:0o644});fs.renameSync(p+".tmp",p)'
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b-it-qat"||preferredPlanningModel()!=="gemma4:12b-it-qat")process.exit(1);console.log("Gemma 4 12B selected for vision and planning")'
+          echo 'GEMMA 4 12B QAT IMPLEMENTATION VERIFIED'
