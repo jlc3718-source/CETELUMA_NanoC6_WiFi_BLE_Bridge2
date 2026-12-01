@@ -42,6 +42,10 @@ jobs:
           s=edit(s,'async function applyScheduled(name, scene, reason) {\n    const r = await sendScene(name, scene);','async function applyScheduled(name, scene, reason) {\n    const allowed=()=>{const a=aiHomeAuthority();return !a.enabled || (reason==="AI Home autonomous schedule" && sceneKey(scene)===sceneKey(aiHomeScene(a,Date.now())));};\n    if(!allowed())return;\n    const r = await sendScene(name, scene, false, false, allowed);\n    if(r?.authoritySkipped || !allowed())return;')
           s=edit(s,'async function sendScene(name, scene, brightnessOnly = false, previewFast = false) {\n    return serializedForDevice(name, async () => {\n        try {','async function sendScene(name, scene, brightnessOnly = false, previewFast = false, schedulerAllowed = null) {\n    return serializedForDevice(name, async () => {\n        if(schedulerAllowed && !schedulerAllowed())return {authoritySkipped:true};\n        try {')
           s=edit(s,'void reconcile(false, true).catch(e => console.error("[calendar reconcile]", e?.message || e));','if(!aiHomeAuthority().enabled)void reconcile(false, true).catch(e => console.error("[calendar reconcile]", e?.message || e));')
+          # White overrides are explicit exceptions to creative AI control, but never to master-off.
+          old='const plan=a.holdUntil>now?null:a.plans.find(p=>p.start<=now&&now<p.end);\n    return plan?{...plan.scene,power:true}:offScene();'
+          new='if(a.holdUntil>now)return offScene();\n    const white=resolveCalendar(effectiveCalendarConfig(),new Date(now),LAT,LON,TZ);\n    if(white && /^white-override-[12](?:$|-)/.test(String(white.id)) && white.scene?.power!==false)return {...white.scene,power:true,effect:"Static",colors:[0xffffff],brightness:100};\n    const plan=a.plans.find(p=>p.start<=now&&now<p.end);\n    return plan?{...plan.scene,power:true}:offScene();'
+          s=edit(s,old,new)
           (p/'core.js').write_text(s)
           print('Staged: stale scheduled sends rejected at device queue; legacy calendar edits no longer reapply AI scenes; legacy off/white timers suspended in AI mode.')
           PY
@@ -72,4 +76,4 @@ jobs:
           "${D[@]}" exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs"; if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1)'
           curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;s=json.load(sys.stdin);assert s.get("installed") and not s.get("maintenance")'
           trap - ERR
-          echo 'Authority guards deployed and gateway/core health verified. Startup reconciliation reapplies the effective AI scene. Original schedules preserved.'
+          echo 'Authority guards and scheduled solid-white priority deployed; gateway/core health verified. Startup reconciliation applies the effective scene. Original schedules preserved.'
