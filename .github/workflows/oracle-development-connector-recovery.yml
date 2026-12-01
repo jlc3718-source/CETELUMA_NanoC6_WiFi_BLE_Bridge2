@@ -1,0 +1,46 @@
+name: Restore Oracle development connector
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/oracle-development-connector-recovery.yml']
+permissions:
+  contents: read
+concurrency:
+  group: oracle-development-connector-recovery
+  cancel-in-progress: false
+jobs:
+  restore:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Verify and recover only the existing connector service
+        shell: bash
+        run: |
+          set -euo pipefail
+          unit=oracle-home-development.service
+          local_url=http://127.0.0.1:8186/health
+          public_url=https://oracle-home-dev.150.136.245.51.sslip.io/health
+          code() { curl -s --max-time 5 -o /dev/null -w '%{http_code}' "$1" || true; }
+          sudo -n systemctl show "$unit" -p LoadState -p ActiveState -p SubState -p Result -p ExecMainStatus
+          test "$(sudo -n systemctl show "$unit" -p LoadState --value)" = loaded
+          before="$(code "$local_url")"
+          echo "Local health before: $before"
+          echo "Public health before: $(code "$public_url")"
+          if [ "$before" != 200 ]; then
+            sudo -n systemctl restart "$unit"
+          fi
+          for i in $(seq 1 12); do
+            local_code="$(code "$local_url")"
+            public_code="$(code "$public_url")"
+            echo "Health check $i: local=$local_code public=$public_code"
+            if [ "$local_code" = 200 ] && [ "$public_code" = 200 ]; then
+              echo "Connector restored; no production application or authorization state changed."
+              exit 0
+            fi
+            sleep 3
+          done
+          sudo -n systemctl show "$unit" -p ActiveState -p SubState -p Result -p ExecMainStatus
+          echo "Connector not yet healthy; no other services changed."
+          exit 1
