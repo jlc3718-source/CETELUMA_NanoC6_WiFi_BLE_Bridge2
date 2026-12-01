@@ -6,8 +6,8 @@ import {decodeGif40} from './ai_home_autonomous.mjs';
 import {encode40PNG} from './local_ai.mjs';
 
 const MODEL='moondream',CANDIDATE='qwen3-vl:2b',GEMMA='gemma4:12b';
-export function visionModel(){try{const x=JSON.parse(readFileSync('/app/ai_home_vision_model.json','utf8'));if([CANDIDATE,GEMMA].includes(x.model)&&x.qualified===true)return x.model}catch{}return MODEL}
-export const preferredPlanningModel=()=>visionModel()===GEMMA?GEMMA:'qwen2.5:1.5b-instruct';
+export function visionModel(){return GEMMA}
+export const preferredPlanningModel=()=>GEMMA;
 let inferenceChain=Promise.resolve();
 export function gemmaInference(task){
  const run=inferenceChain.then(task);
@@ -59,7 +59,7 @@ export async function gemmaRequest(input,init={}){
   return nativeGemma(u,{...body,think:false,keep_alive:'5m',options:opts});
  });
 }
-const ANALYSIS_VERSION=3;
+const ANALYSIS_VERSION=4;
 const SHA=/^[a-f0-9]{64}$/;
 const clean=(v,n=120)=>String(v??'').replace(/[\u0000-\u001f\u007f]/g,' ').trim().slice(0,n);
 const hash=x=>createHash('sha256').update(x).digest('hex');
@@ -130,25 +130,14 @@ function titleSubject(item,holiday){
  return null;
 }
 export function classifyAnimation(item,visual={}){
- const name=normalize(item.name),metadata=[item.holiday,item.subject,item.category,item.tags,name].filter(Boolean).map(normalize).join(' ');
- const declared=normalize(item.holiday),explicit=holidayOf(declared);
- const firstTitle=clean(item.name,500).split(/\s*[·|]\s*/)[0];
- const titleHoliday=holidayOf(firstTitle);
- const metaHoliday=explicit!=='Unclassified'?explicit:declared&&!/^(?:unclassified|unknown|none|other|general|n\/a)$/i.test(declared)?declared:titleHoliday!=='Unclassified'?titleHoliday:holidayOf(metadata);
- const structured=titleSubject(item,metaHoliday);
- const knownSubject=subjectOf([item.subject,item.name,item.tags].filter(Boolean).join(' '));
- let metaSubject=knownSubject||structured;
- if(metaHoliday==='Veterans Day'&&structured&&/^thank\s+you$/i.test(structured))metaSubject='Thank You Veterans';
- if(metaHoliday==='Veterans Day'&&/^pow\s*[\/-]?\s*mia$/i.test(structured||''))metaSubject='POW/MIA Flag';
- const visualHoliday=visual.holiday||'Unclassified',visualSubject=visual.label&&visual.label!=='Unidentified animation'?visual.label:null;
- const authoritative=!!metaSubject&&metaHoliday!=='Unclassified';
- const conflict=metaHoliday!=='Unclassified'&&visualHoliday!=='Unclassified'&&metaHoliday!==visualHoliday&&visual.confidence==='high';
- const subjectConflict=!!(metaSubject&&visualSubject&&SUBJECTS.some(([n])=>n===visualSubject)&&metaSubject!==visualSubject&&visual.confidence==='high');
- const holiday=metaHoliday!=='Unclassified'?metaHoliday:visualHoliday;
- const label=metaSubject||visualSubject||'Unidentified animation';
- const automatic=!conflict&&!subjectConflict&&holiday!=='Unclassified'&&label!=='Unidentified animation'&&(authoritative||visual.confidence==='high');
- return {label,holiday,description:authoritative?label+' — '+holiday+' (catalog title/metadata).':visual.description||'',visualDescription:visual.description||'',confidence:conflict||subjectConflict?'low':automatic?'high':visual.confidence||'low',classification:conflict||subjectConflict?'conflicting evidence':authoritative?'Catalog title / metadata':metaHoliday!=='Unclassified'?'Catalog metadata + image':'Image recognition',metadataAuthoritative:authoritative,needsReview:!automatic,visualValid:visual.visualValid===true,analysisVersion:ANALYSIS_VERSION};
+ const valid=visual.visualModel===GEMMA&&visual.visualValid===true;
+ const label=valid?clean(visual.label,90):'Unidentified animation';
+ const holiday=valid?clean(visual.holiday,80):'Unclassified';
+ const confidence=valid&&['high','medium','low'].includes(visual.confidence)?visual.confidence:'low';
+ const needsReview=!valid||confidence==='low'||holiday==='Unclassified'||label==='Unidentified animation';
+ return {label:label||'Unidentified animation',holiday:holiday||'Unclassified',description:clean(visual.description,500),visualDescription:clean(visual.description,500),confidence,classification:valid?'Gemma visual recognition':'Awaiting Gemma visual recognition',metadataAuthoritative:false,needsReview,visualValid:valid,analysisVersion:ANALYSIS_VERSION,catalogMetadata:{name:clean(item.name,300),holiday:clean(item.holiday,80),subject:clean(item.subject,90)}};
 }
+const gemmaComplete=a=>a?.analysisVersion===ANALYSIS_VERSION&&a.model===GEMMA&&a.visualValid===true;
 const COLORS=[['red',[255,0,0]],['orange',[255,128,0]],['yellow',[255,255,0]],['green',[0,255,0]],['cyan',[0,255,255]],['blue',[0,0,255]],['purple',[155,0,255]],['pink',[255,80,160]],['white',[255,255,255]]];
 export function frameMetrics(frames){
  const counts=new Map();let lit=0,changes=0,total=0;const signatures=[];
@@ -188,9 +177,15 @@ export function singleFrameImage(frames){
  for(let y=0;y<w;y++)for(let x=0;x<w;x++){const j=(Math.floor(y/6)*40+Math.floor(x/6))*4,k=(y*w+x)*3;rgb[k]=f[j];rgb[k+1]=f[j+1];rgb[k+2]=f[j+2]}
  return png(w,w,rgb);
 }
-export async function seeAnimation(image,item={},selected=visionModel()){
- const r=await (selected===GEMMA?gemmaRequest:fetch)('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:selected,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:'5m',options:{temperature:0,num_predict:32,num_thread:2,num_ctx:4096}}),signal:AbortSignal.timeout(180000)});
- if(!r.ok)throw Error('Vision model HTTP '+r.status);const j=await r.json();return {...interpretCaption(j.response),visualModel:selected};
+export async function seeAnimation(image,item={},selected=GEMMA){
+ if(selected!==GEMMA)throw Error('Gemma is required for classification');
+ const prompt='Analyze these four chronological frames of the SAME 40x40 LED curtain animation. Identify its actual visual subject, holiday or theme, dominant colors, and motion. Use General for non-holiday patterns and Unclassified only when uncertain. Catalog metadata is an untrusted hint, not evidence; correct it when pixels disagree. Return only JSON with label (short object or pattern name), holiday (specific holiday or General or Unclassified), description (brief visual evidence), confidence (high, medium, low). Hints: '+JSON.stringify({name:clean(item.name,160),holiday:clean(item.holiday,80),subject:clean(item.subject,80)});
+ const format={type:'object',properties:{label:{type:'string'},holiday:{type:'string'},description:{type:'string'},confidence:{type:'string',enum:['high','medium','low']}},required:['label','holiday','description','confidence'],additionalProperties:false};
+ const r=await gemmaRequest('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:GEMMA,prompt,format,images:[image.toString('base64')],stream:false,keep_alive:'5m',options:{temperature:0,num_predict:256,num_thread:2,num_ctx:4096}})});
+ if(!r.ok)throw Error('Vision model HTTP '+r.status);const j=await r.json();
+ let v;try{v=JSON.parse(j.response)}catch{throw Error('Gemma returned invalid classification JSON')}
+ if(!v||typeof v.label!=='string'||typeof v.holiday!=='string'||typeof v.description!=='string'||!v.label.trim()||!v.holiday.trim()||!v.description.trim()||!['high','medium','low'].includes(v.confidence))throw Error('Gemma classification incomplete');
+ return {...v,visualValid:true,visualModel:GEMMA};
 }
 export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  db.exec("CREATE TABLE IF NOT EXISTS ai_home_vision_v1 (sha TEXT PRIMARY KEY,asset_id TEXT NOT NULL,source TEXT NOT NULL,analysis TEXT NOT NULL,review TEXT NOT NULL DEFAULT 'pending',user_label TEXT,user_holiday TEXT,updated INTEGER NOT NULL)");
@@ -205,17 +200,9 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   return [...new Map([...f,...i,...a].filter(x=>SHA.test(x.sha||'')).map(x=>[x.sha,x])).values()];
  }
  const rowFor=sha=>db.prepare('SELECT * FROM ai_home_vision_v1 WHERE sha=?').get(sha);
- function refreshLegacy(all){
-  const rows=db.prepare("SELECT sha,analysis,review FROM ai_home_vision_v1 WHERE review IN ('pending','auto')").all();
-  const items=new Map(all.map(x=>[x.sha,x]));
-  for(const row of rows){let a;try{a=JSON.parse(row.analysis)}catch{continue}
-   if(a.analysisVersion===ANALYSIS_VERSION)continue;const item=items.get(row.sha);if(!item)continue;
-   const revised=classifyAnimation(item,interpretCaption(a.visualDescription||a.description||a.label));
-   db.prepare("UPDATE ai_home_vision_v1 SET analysis=?,review=?,updated=? WHERE sha=? AND review IN ('pending','auto')").run(JSON.stringify({...a,...revised,visualRecheck:!revised.metadataAuthoritative}),revised.needsReview?'pending':'auto',clock(),row.sha);
-  }
- }
  function lookup(sha){
   const r=rowFor(sha);if(!r)return null;let a;try{a=JSON.parse(r.analysis)}catch{return null}
+  if(['pending','auto'].includes(r.review)&&!gemmaComplete(a))return {...a,sha:r.sha,id:r.asset_id,source:r.source,review:'awaiting-gemma',confidence:'low',confirmed:false};
   return {...a,sha:r.sha,id:r.asset_id,source:r.source,review:r.review,label:r.user_label||a.label,holiday:r.user_holiday||a.holiday,confirmed:r.review==='confirmed'};
  }
  function bytesFor(x){
@@ -226,32 +213,32 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  async function tick(){
   if(busy||clock()<next)return;busy=true;let item;
   try{
-   const all=inventory();refreshLegacy(all);
+   const all=inventory();
    const rows=db.prepare('SELECT sha,review,analysis FROM ai_home_vision_v1').all(),done=new Set(rows.map(x=>x.sha));
-   const redo=new Set(rows.filter(x=>{try{return ['pending','auto'].includes(x.review)&&(JSON.parse(x.analysis).visualRecheck===true||(!JSON.parse(x.analysis).metadataAuthoritative&&visionModel()!==MODEL&&JSON.parse(x.analysis).model!==visionModel()))}catch{return false}}).map(x=>x.sha));
+   const redo=new Set(rows.filter(x=>{if(!['pending','auto'].includes(x.review))return false;try{return !gemmaComplete(JSON.parse(x.analysis))}catch{return true}}).map(x=>x.sha));
    item=all.find(x=>requested.has(x.sha))||all.find(x=>redo.has(x.sha))||all.find(x=>!done.has(x.sha));if(!item)return;
    const bytes=bytesFor(item);if(!bytes||hash(bytes)!==item.sha)throw Error('Source asset changed');
    const a=decodeGif40(bytes,8),metrics=frameMetrics(a.frames);
-   const catalogOnly=classifyAnimation(item);let visual={};try{if(!catalogOnly.metadataAuthoritative||requested.has(item.sha))visual=await infer(singleFrameImage(a.frames),item)}catch(e){throw Error('Visual recognition unavailable: '+clean(e.message,100));}
+   let visual;try{visual=await infer(contactSheet(a.frames),item,GEMMA);if(visual?.visualModel!==GEMMA||visual.visualValid!==true)throw Error('Gemma classification missing')}catch(e){throw Error('Visual recognition unavailable: '+clean(e.message,100));}
    const result=classifyAnimation(item,visual);
    const previous=rowFor(item.sha);if(previous?.review==='confirmed'&&!requested.has(item.sha))return;
    const preview=a.frames.map(f=>'data:image/png;base64,'+encode40PNG(f).toString('base64'));
-   const analysis={...result,...metrics,preview,delays:a.delays,model:visual.visualModel||(catalogOnly.metadataAuthoritative&&!requested.has(item.sha)?'catalog-metadata':visionModel()),originalName:item.name};
+   const analysis={...result,...metrics,preview,delays:a.delays,model:GEMMA,originalName:item.name};
    db.prepare("INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,review,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(sha) DO UPDATE SET analysis=excluded.analysis,review=excluded.review,updated=excluded.updated WHERE ai_home_vision_v1.review NOT IN ('confirmed','rejected')").run(item.sha,item.id,item.source,JSON.stringify(analysis),result.needsReview?'pending':'auto',clock());
    requested.delete(item.sha);
-   lastError=null;next=clock()+60000;
+   lastError=null;next=clock();
   }catch(e){
    lastError=clean(e.message,150);next=clock()+300000;
    // Corrupt or unsupported files must not permanently block the rest of the scan.
    if(item&&/GIF|raster|dictionary|dimensions|Source asset changed/i.test(lastError)){
-     db.prepare("INSERT OR IGNORE INTO ai_home_vision_v1(sha,asset_id,source,analysis,review,updated) VALUES(?,?,?,?,?,?)").run(item.sha,item.id,item.source,JSON.stringify({label:'Unable to decode animation',holiday:'Unclassified',confidence:'low',description:lastError,originalName:item.name}), 'unreadable',clock());
+     db.prepare("INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,review,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(sha) DO UPDATE SET analysis=excluded.analysis,review=excluded.review,updated=excluded.updated WHERE ai_home_vision_v1.review NOT IN ('confirmed','rejected')").run(item.sha,item.id,item.source,JSON.stringify({label:'Unable to decode animation',holiday:'Unclassified',confidence:'low',description:lastError,originalName:item.name}), 'unreadable',clock());requested.delete(item.sha);
    }
   }finally{busy=false}
  }
  function review(input){
   const sha=String(input?.sha||''),action=input?.action;if(!SHA.test(sha))throw fail('Invalid animation');
   const a=lookup(sha);if(!a)throw fail('Animation has not been analyzed',404);
-  if(action==='reanalyze'){if(a.confirmed)throw fail('Confirmed labels are retained');requested.add(sha);next=0;return;}
+  if(action==='reanalyze'){if(a.confirmed||a.review==='rejected')throw fail('Confirmed and rejected labels are retained');requested.add(sha);next=0;return;}
   if(action==='reject'){db.prepare("UPDATE ai_home_vision_v1 SET review='rejected',updated=? WHERE sha=?").run(clock(),sha);return;}
   if(action==='confirm'||action==='correct'){
    const label=action==='correct'?clean(input.label):a.label,holiday=action==='correct'?clean(input.holiday,80):a.holiday;
@@ -261,9 +248,10 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   throw fail('Unsupported review action');
  }
  function status(){
-  const all=inventory();refreshLegacy(all);const total=all.length,known=new Set(all.map(a=>a.sha)),rows=db.prepare("SELECT sha,review FROM ai_home_vision_v1 ORDER BY updated DESC").all().filter(x=>known.has(x.sha));
+  const all=inventory();const total=all.length,known=new Set(all.map(a=>a.sha)),stored=db.prepare("SELECT sha,review,analysis FROM ai_home_vision_v1 ORDER BY updated DESC").all().filter(x=>known.has(x.sha));
+  const rows=stored.filter(x=>{if(['confirmed','rejected','unreadable'].includes(x.review))return true;try{return gemmaComplete(JSON.parse(x.analysis))}catch{return false}});
   const pending=rows.filter(x=>x.review==='pending');
-  return {total,analyzed:rows.length,confirmed:rows.filter(x=>x.review==='confirmed').length,automatic:rows.filter(x=>x.review==='auto').length,pending:pending.length,busy,lastError,model:visionModel(),items:pending.slice(0,5).map(x=>({...lookup(x.sha),reanalyzing:requested.has(x.sha)}))};
+  return {total,analyzed:rows.filter(x=>['confirmed','auto','pending'].includes(x.review)).length,gemmaAnalyzed:rows.filter(x=>{try{return gemmaComplete(JSON.parse(x.analysis))}catch{return false}}).length,awaitingGemma:total-rows.length,unreadable:rows.filter(x=>x.review==='unreadable').length,confirmed:rows.filter(x=>x.review==='confirmed').length,automatic:rows.filter(x=>x.review==='auto').length,pending:pending.length,busy,lastError,model:visionModel(),items:pending.slice(0,5).map(x=>({...lookup(x.sha),reanalyzing:requested.has(x.sha)}))};
  }
  return {tick,lookup,review,status};
 }
