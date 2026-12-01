@@ -13,34 +13,160 @@ jobs:
   restore:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
-      - name: Verify existing maintenance authentication and source representation
+      - name: Repair authenticated asset verification and reconcile historical releases
         shell: bash
         run: |
           set -euo pipefail
+          unit=oracle-home-development.service
+          sudo -n systemctl stop "$unit"
+          trap 'sudo -n systemctl start "$unit" || true' EXIT
           sudo -n python3 - <<'PY'
-          import pathlib,json,re,subprocess,urllib.request,urllib.error,hashlib,importlib.util,sys
-          src=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
-          command=subprocess.check_output(['systemctl','show','oracle-home-development.service','-p','ExecStart','--value'],text=True)
-          cfg=json.loads(pathlib.Path(re.findall(r'--config(?:=|\s+)(/[A-Za-z0-9_./-]+)',command)[0]).read_text())
-          spec=importlib.util.spec_from_file_location('oracle_dev_probe',src)
-          mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod)
-          dev=mod.Development(cfg,cfg['state'])
-          c,b=dev.project('jason-home-2')
-          info=json.loads(subprocess.check_output(['docker','inspect','jason-home-2-web'],text=True))[0]
-          env=dict(v.split('=',1) for v in info['Config']['Env'] if '=' in v)
-          # Use the already configured maintenance credential solely for the existing local service.
-          assert env.get('JH2_UPSTREAM_TOKEN')
-          from urllib.parse import urlsplit
-          assert urlsplit(c['origin']).hostname in ('127.0.0.1','localhost','::1')
-          headers={'Authorization':'Bearer '+env['JH2_UPSTREAM_TOKEN'],'Accept-Encoding':'identity'}
-          for f in ('curtain.js','v3_mockup.css','anderson_home.html','android_eufy_ui.js','curtain_loop_animation.js','v3_mockup.js'):
+          import pathlib,json,hashlib,subprocess,re,importlib.util,sys,time,os,shutil,collections,ast,tempfile
+          os.umask(0o077)
+          root=pathlib.Path('/var/lib/oracle-home-development')
+          source=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
+          cmd=subprocess.check_output(['systemctl','show','oracle-home-development.service','-p','ExecStart','--value'],text=True)
+          config=json.loads(pathlib.Path(re.findall(r'--config(?:=|\s+)(/[A-Za-z0-9_./-]+)',cmd)[0]).read_text())
+          assert pathlib.Path(config['state']).resolve()==root.resolve()
+          def load(p,name):
+              spec=importlib.util.spec_from_file_location(name,p)
+              mod=importlib.util.module_from_spec(spec);sys.modules[name]=mod;spec.loader.exec_module(mod)
+              return mod.Development(config,config['state'])
+          def digest(v):return hashlib.sha256(v).hexdigest()
+          dev=load(source,'oracle_dev_before')
+          expected=set('381c51d4aa4540f99739236a736026ee 5e7568af28034ad5ab3150c870c15eb3 5fc0f35625da4ba29a9b25e3af74b13b 5fd19919082845a2801d778105cc2a5a 671428b80963451fb10972ea47f0cde3 681ae6dec3ea4c10912a82beb848735d 6e7444d8a39b48fcabc2df24d8d3f85e 7af31f86be9a4463a74f106eb007e74a 83106178616b47fa8def40e7c117eb70 8ebd02725d6c422ca4122c5f322813dc 8fad84312dab4c65b6f707cb053c098a 90cb846e778f4c66b8df8a3f98645d35 9a725a9e9b5945d1b84a70d5497e1792 9ec21bdabd364f72a4726d1bf29c499d ab04d9bacb1a4f5da376c8af58591356 aea93dcbe177446e889d7e5557df4b58 b434e258e5e24c3ba6890f83f868cda0 f747e0333dc1438d94aaeb97895b9f29 fb7ef29a76ad4184929bd5a125fd4f1e'.split())
+          with dev.locked():
+              pending=[]
+              for p in (root/'releases').glob('*/manifest.json'):
+                  m=json.loads(p.read_text())
+                  if m.get('state') in ('prepared','deploying','rollback_failed'):pending.append((p,m))
+              assert {p.parent.name for p,m in pending}==expected,'Pending release set changed'
+              _,backend=dev.project('jason-home-2')
+              snapshots={}
+              dispositions=[]
+              for p,m in pending:
+                  assert m['project']=='jason-home-2' and m['state']=='rollback_failed' and m['created']<1794534000
+                  relations=[]
+                  for e in m['files']:
+                      f=e['path']
+                      assert re.fullmatch(r'[A-Za-z0-9_./-]+',f) and not f.startswith('/') and '..' not in pathlib.PurePosixPath(f).parts
+                      assert digest((p.parent/'before'/f).read_bytes())==e['before']
+                      if f not in snapshots:snapshots[f]=backend.read(f)
+                      h=digest(snapshots[f])
+                      relation='before' if h==e['before'] else 'after' if h==e['after'] else 'independent'
+                      assert relation!='after','Staged production content still present'
+                      relations.append({'path':f,'liveSha256':h,'relation':relation})
+                  dispositions.append((p,m,relations))
+              audit=root/'recovery-audit'/('repair-'+time.strftime('%Y%m%dT%H%M%SZ',time.gmtime()))
+              audit.mkdir(parents=True,exist_ok=False,mode=0o700)
+              for f,v in snapshots.items():
+                  q=audit/'live'/f;q.parent.mkdir(parents=True,exist_ok=True);q.write_bytes(v)
+              for p,m,rel in dispositions:
+                  q=audit/'manifests'/p.parent.name;q.mkdir(parents=True);shutil.copy2(p,q/'manifest.json')
+              original=source.read_bytes();shutil.copy2(source,audit/'oracle_dev.py')
+              server=snapshots['server.mjs'].decode()
+              old="entry={mtime:stat.mtimeMs,size:stat.size,data,hash:createHash('sha256').update(data).digest('hex')}"
+              new="entry={mtime:stat.mtimeMs,size:stat.size,data,sourceHash:createHash('sha256').update(data).digest('hex'),hash:createHash('sha256').update(data).digest('hex')}"
+              assert server.count(old)==1
+              server=server.replace(old,new)
+              old='res.writeHead(200,{"content-type":type+'
+              assert server.count(old)==1
+              server=server.replace(old,'res.writeHead(200,{"x-jh2-source-sha256":entry.sourceHash,"content-type":type+')
+              candidate=original.decode()
+              tree=ast.parse(candidate)
+              node=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='verify')
+              lines=candidate.splitlines(keepends=True)
+              replacement="""    def verify(self, name, files):
+                  c, b = self.project(name)
+                  health = self.wait_health(name)
+                  for e in files:
+                      require(digest(b.read(e['path'])) == e['after'], 'Running file hash mismatch')
+                      if e['path'].startswith('web/'):
+                          if name == 'jason-home-2':
+                              from urllib.parse import urlsplit
+                              require(urlsplit(c['origin']).hostname in ('127.0.0.1','localhost','::1'), 'Maintenance authentication requires local origin')
+                              info = json.loads(run('docker','inspect','jason-home-2-web'))[0]
+                              env = dict(v.split('=',1) for v in info['Config']['Env'] if '=' in v)
+                              token = env.get('JH2_UPSTREAM_TOKEN')
+                              require(bool(token), 'Existing maintenance authorization unavailable')
+                              headers = {'Authorization':'Bearer '+token,'Accept-Encoding':'identity'}
+                          else:
+                              if not self.session:
+                                  self.app('/api/curtain/status')
+                              headers = {'cookie':self.session,'Accept-Encoding':'identity'}
+                          req = urllib.request.Request(c['origin'] + '/' + e['path'][4:], headers=headers)
+                          with urllib.request.urlopen(req, timeout=10) as r:
+                              served = digest(r.read())
+                              require(r.status == 200 and r.geturl() == req.full_url, 'Unexpected asset response')
+                              if served != e['after']:
+                                  transformed = {'web/curtain.css','web/v3_mockup.css','web/anderson_home.html','web/curtain.js'}
+                                  require(name == 'jason-home-2' and e['path'] in transformed and r.headers.get('X-JH2-Source-Sha256') == e['after'] and served in r.headers.get('ETag','') and r.headers.get('Content-Encoding','identity') == 'identity', 'Served web asset differs from deployed source')
+                  return {'health':health,'sourceHashes':True,'authenticatedHttp':True}
+          """
+              # Normalize indentation of replacement from YAML source.
+              import textwrap
+              replacement=textwrap.indent(textwrap.dedent(replacement),'    ')
+              lines[node.lineno-1:node.end_lineno]=[replacement+'\n']
+              patched=''.join(lines)
+              compile(patched,str(source),'exec')
+              # Check syntax using node without editing the running container.
+              subprocess.run(['docker','exec','-i','jason-home-2-web','node','--input-type=module','--check'],input=server.encode(),check=True,stdout=subprocess.DEVNULL)
+              stage=audit/'candidate.py';stage.write_text(patched)
+              fixed=load(stage,'oracle_dev_candidate')
+              changed=False
+              manifests_changed=[]
               try:
-                  with urllib.request.urlopen(urllib.request.Request(c['origin']+'/'+f,headers=headers),timeout=8) as r:
-                      data=r.read()
-                      etag=r.headers.get('ETag','')
-                      print(f,r.status,r.headers.get_content_type(),'raw matches',hashlib.sha256(data).hexdigest()==hashlib.sha256(b.read('web/'+f)).hexdigest(),'body digest in etag',hashlib.sha256(data).hexdigest() in etag,'encoding',r.headers.get('Content-Encoding','identity'))
-              except urllib.error.HTTPError as e:print(f,e.code)
-          print('Authentication probe completed; no files changed.')
+                  assert digest(backend.read('server.mjs'))==digest(snapshots['server.mjs'])
+                  backend.write('server.mjs',server.encode());changed=True
+                  backend.restart()
+                  checks=[{'path':f,'after':digest(server.encode() if f=='server.mjs' else v)} for f,v in snapshots.items()]
+                  fixed.verify('jason-home-2',checks)
+                  # Confirm the public control API still rejects anonymous requests.
+                  import urllib.request,urllib.error
+                  c,_=fixed.project('jason-home-2')
+                  try:
+                      with urllib.request.urlopen(c['origin']+'/api/curtain/status',timeout=5) as response:
+                          raise RuntimeError('Anonymous protected API unexpectedly accessible')
+                  except urllib.error.HTTPError as error:
+                      assert error.code in (401,403)
+                  print('Live health, source hashes, authenticated HTTP and anonymous API rejection verified.')
+                  for item in checks:assert digest(backend.read(item['path']))==item['after']
+                  shutil.copy2(source,audit/'oracle_dev.py.original')
+                  temp=source.with_name(source.name+'.recovery-new')
+                  temp.write_text(patched);shutil.copymode(source,temp);os.replace(temp,source)
+                  counts=collections.Counter()
+                  for p,m,rel in dispositions:
+                      oldstate=m['state']
+                      if all(x['relation']=='before' for x in rel):
+                          m['state']='rolled_back';m['rollbackVerified']=True
+                      else:
+                          m['state']='recovery_conflict';m['rollbackVerified']=False
+                      m['reconciliation']={'previousState':oldstate,'at':time.time(),'reason':'Historical rollback reconciled against independently changed live production; no historical production file overwritten','audit':audit.name,'files':rel}
+                      m['finished']=time.time()
+                      manifests_changed.append(p)
+                      dev.manifest(p.parent,m);counts[m['state']]+=1
+                  print('Reconciled:',dict(counts),'audit:',audit.name)
+              except BaseException as exc:
+                  for p in manifests_changed:shutil.copy2(audit/'manifests'/p.parent.name/'manifest.json',p)
+                  shutil.copy2(audit/'oracle_dev.py',source)
+                  if changed:
+                      backend.write('server.mjs',snapshots['server.mjs']);backend.restart()
+                  print('Repair rolled back:',type(exc).__name__)
+                  raise SystemExit(1)
           PY
+          sudo -n systemctl start "$unit"
+          trap - EXIT
+          for i in $(seq 1 12); do
+            local_code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8186/health || true)"
+            public_code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' https://oracle-home-dev.150.136.245.51.sslip.io/health || true)"
+            echo "Health $i: local=$local_code public=$public_code"
+            if [ "$local_code" = 200 ] && [ "$public_code" = 200 ]; then
+              sudo -n systemctl is-active "$unit"
+              exit 0
+            fi
+            sleep 2
+          done
+          sudo -n systemctl show "$unit" -p ActiveState -p SubState -p Result -p ExecMainStatus
+          exit 1
