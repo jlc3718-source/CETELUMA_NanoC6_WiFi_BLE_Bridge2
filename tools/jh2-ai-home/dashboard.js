@@ -116,12 +116,14 @@ async function action(op,input){
 }
 function installSystemHealth(){
  const settings=document.querySelector('.page[data-page="settings"]');if(!settings||by('aihHealthOpen'))return;
- const open=element('button','btn','System Health');open.id='aihHealthOpen';open.type='button';open.style.cssText='width:100%;font-weight:750;min-height:48px;margin:8px 0';
+ const open=element('button','v3SettingsTab','8 · Status');open.id='aihHealthOpen';open.type='button';open.dataset.settingsTab='health';open.setAttribute('aria-haspopup','dialog');
  const dialog=element('dialog');dialog.id='aihHealthDialog';dialog.style.cssText='width:min(94vw,760px);max-height:88vh;overflow:auto;background:#101923;color:#edf2fa;border:1px solid #415469;border-radius:16px;padding:16px;box-sizing:border-box';
  const header=element('div','aihCardTop'),heading=element('h2','','System Health'),close=element('button','btn','Close');close.type='button';close.onclick=()=>dialog.close();header.append(heading,close);
  const updated=element('p','sub','Checking systems…'),cards=element('div');cards.style.cssText='display:grid;gap:12px';
  const refresh=element('button','btn','Refresh now');refresh.type='button';refresh.style.marginTop='12px';
- dialog.append(header,updated,cards,refresh);document.body.append(dialog);settings.prepend(open);
+ dialog.append(header,updated,cards,refresh);document.body.append(dialog);
+ const mount=()=>{const tabs=by('v3SettingsTabs');if(!tabs)return false;if(open.parentNode!==tabs)tabs.append(open);return true};
+ if(!mount()){const observer=new MutationObserver(()=>{if(mount())observer.disconnect()});observer.observe(settings,{childList:true,subtree:true});}
  const bytes=v=>Number.isFinite(v)?v>=1073741824?(v/1073741824).toFixed(2)+' GiB':v>=1048576?(v/1048576).toFixed(1)+' MiB':(v/1024).toFixed(1)+' KiB':'Not reported';
  const duration=v=>{if(!Number.isFinite(v))return 'Not reported';v=Math.max(0,Math.floor(v));return Math.floor(v/86400)+'d '+Math.floor(v%86400/3600)+'h '+Math.floor(v%3600/60)+'m '+v%60+'s'};
  const nextAt=(h,m)=>{const clock=new Intl.DateTimeFormat('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});const start=Math.floor(Date.now()/60000)*60000+60000;for(let i=0;i<1500;i++){const t=start+i*60000;if(clock.format(t)===String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':00')return t}return null};
@@ -139,7 +141,7 @@ function installSystemHealth(){
  c=block('Jason Home 2 · Curtain Nano',n.online?'Online':'Offline / stale');fields(c,[['Firmware',n.firmware],['Uptime',duration(n.uptimeSeconds)],['Free heap RAM',bytes(n.heapFree)],['Minimum free heap',bytes(n.heapMin)],['Total heap',bytes(n.heapTotal)],['Curtain Bluetooth',n.connected===true?'Connected':n.connected===false?'Disconnected':'Not reported'],['Queued commands',n.queued],['Local artwork cache free',bytes(n.cacheAvailableBytes)]]);countdown(c,'Curtain controller reboot · 8:00 AM',nextAt(8,0));countdown(c,'Nano reboot · 8:15 AM',nextAt(8,15));
  updated.textContent='Updated '+new Date(d.at).toLocaleTimeString()+' · read-only monitoring';tick();
  }catch(e){updated.textContent='Unable to refresh health: '+e.message}finally{working=false;refresh.disabled=false}}
- open.onclick=()=>{if(!dialog.open)dialog.showModal();void load();interval=setInterval(load,15000);clockInterval=setInterval(tick,1000)};
+ open.onclick=()=>{if(dialog.open)return;dialog.showModal();void load();interval=setInterval(load,15000);clockInterval=setInterval(tick,1000)};
  refresh.onclick=load;dialog.addEventListener('close',()=>{clearInterval(interval);clearInterval(clockInterval);timers=[]});
 }
 function init(){
