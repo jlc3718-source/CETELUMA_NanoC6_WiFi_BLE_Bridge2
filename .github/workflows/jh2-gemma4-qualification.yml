@@ -73,7 +73,68 @@ jobs:
           # User requested no container RAM cap. Do not change host kernel OOM policy.
           echo "Previous Ollama memory limit bytes=$old_limit swap=$old_swap"
           if [ "$old_limit" -ne 0 ] || [ "$old_swap" -ne -1 ];then
-            sudo -n docker update --memory 0 --memory-swap -1 jh2-ai-llm
+            # Docker update treats zero as unchanged. Recreate only Ollama,
+            # retaining its image, settings, mounts and original for rollback.
+            D=jh2-ai-llm
+            saved="$D-ram-config-backup-$(date +%s)"
+            umask 077
+            sudo -n docker inspect "$D" > "$backup/ollama-inspect.json"
+            python3 - "$backup/ollama-inspect.json" "$backup/ollama-create.json" <<'PY'
+          import json,sys
+          d=json.load(open(sys.argv[1]))[0]
+          c=d['Config'].copy()
+          h=d['HostConfig'].copy()
+          assert h['NetworkMode'] in ('host','bridge','default','none'), 'Unexpected network; refusing blind recreation'
+          assert not h.get('AutoRemove'), 'Cannot safely preserve auto-remove container'
+          h.update(Memory=0,MemorySwap=-1,MemoryReservation=0)
+          h['OomKillDisable']=False
+          c['Image']=d['Image']
+          binds=list(h.get('Binds') or [])
+          known=set()
+          for b in binds:
+              parts=b.split(':')
+              if len(parts)>=2: known.add(parts[1])
+          for m in h.get('Mounts') or []: known.add(m.get('Target'))
+          for m in d.get('Mounts',[]):
+              if m['Destination'] in known: continue
+              if m['Type']=='volume':
+                  binds.append(m['Name']+':'+m['Destination']+('' if m['RW'] else ':ro'))
+              elif m['Type']=='bind':
+                  binds.append(m['Source']+':'+m['Destination']+('' if m['RW'] else ':ro'))
+              elif m['Type']!='tmpfs': raise RuntimeError('Unsupported mount type')
+          h['Binds']=binds
+          c['HostConfig']=h
+          json.dump(c,open(sys.argv[2],'w'))
+          PY
+            API=(curl --unix-socket /var/run/docker.sock)
+            if ! "${API[@]}" -fsS http://localhost/_ping >/dev/null 2>&1;then
+              API=(sudo -n curl --unix-socket /var/run/docker.sock)
+              "${API[@]}" -fsS http://localhost/_ping >/dev/null
+            fi
+            sudo -n docker stop "$D" >/dev/null
+            sudo -n docker rename "$D" "$saved"
+            if ! "${API[@]}" -fsS -X POST -H 'Content-Type: application/json' --data-binary @"$backup/ollama-create.json" "http://localhost/containers/create?name=$D" > "$backup/create-result.json" ||
+               ! sudo -n docker start "$D" >/dev/null;then
+              sudo -n docker rm -f "$D" >/dev/null 2>&1 || true
+              sudo -n docker rename "$saved" "$D"
+              sudo -n docker start "$D" >/dev/null
+              echo 'Ollama recreation failed; original restored'
+              exit 1
+            fi
+            ready=0
+            for attempt in $(seq 1 20);do
+              if sudo -n docker exec "$D" ollama list >/dev/null 2>&1;then ready=1;break;fi
+              sleep 2
+            done
+            if [ "$ready" -ne 1 ] || ! sudo -n docker exec "$D" ollama show gemma4:12b >/dev/null 2>&1 ||
+               [ "$(sudo -n docker inspect --format '{{.HostConfig.Memory}}' "$D")" -ne 0 ];then
+              sudo -n docker rm -f "$D" >/dev/null 2>&1 || true
+              sudo -n docker rename "$saved" "$D"
+              sudo -n docker start "$D" >/dev/null
+              echo 'Ollama validation failed; original restored'
+              exit 1
+            fi
+            echo "Ollama unrestricted container verified; original stopped container retained as $saved"
           fi
           sudo -n docker inspect --format 'Ollama memory ceiling={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}' jh2-ai-llm
           test "$(sudo -n docker inspect --format '{{.HostConfig.Memory}}' jh2-ai-llm)" -eq 0
