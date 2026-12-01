@@ -31,7 +31,7 @@ export function createGatewayAuthority({db,meta,put,config,location,relay,upstre
   let core=null;try{core=await upstream('/api/ai-home-authority')}catch{}
   return {...s,plans:s.plans.map(p=>({...p,visionLabels:(p.sourceHashes||[]).map(sha=>vision.lookup(sha)).filter(Boolean).map(({label,holiday,confidence,confirmed,review})=>({label,holiday,confidence,confirmed,review}))})),vision:vision.status(),curtain:r,core,authorityReady:core?.ok===true,authoritySynced:core?.revision===s.revision&&core?.enabled===s.enabled};
  };
- return {tick:async()=>{if(ticking)return;ticking=true;try{await director.tick();await vision.tick();}finally{ticking=false;}},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){
+ return {tick:async()=>{const review=vision.tick().catch(e=>console.error('[AI-HOME-VISION-TICK]',e.message));if(ticking){await review;return;}ticking=true;try{await director.tick();}catch(e){console.error('[AI-HOME-DIRECTOR-TICK]',e.message);}finally{ticking=false;}await review;},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){
   if(op==='status')return status();
   if(op==='enable'){await director.enable(input?.enabled);return status()}
   if(op==='stop'){await director.stop();return status()}
