@@ -15,30 +15,27 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
     timeout-minutes: 3
     steps:
-      - name: Locate the exact Python startup ValueError
+      - name: Examine transaction recovery logic and conflict evidence
         shell: bash
         run: |
           set -euo pipefail
           sudo -n python3 - <<'PY'
-          import ast, pathlib, re, subprocess
-          path=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
-          s=subprocess.check_output(['journalctl','-u','oracle-home-development.service','-n','100','--no-pager','-o','cat'],text=True)
-          traces=re.findall(r'File "/opt/oracle-home-development/oracle_dev.py", line (\d+), in ([A-Za-z_<>][A-Za-z0-9_<>]*)',s)
-          print('Trace frames:',list(dict.fromkeys(traces)))
-          tree=ast.parse(path.read_text())
-          lines={int(n) for n,_ in traces}
-          for n in sorted(lines):
-              candidates=[a for a in ast.walk(tree) if isinstance(a,ast.stmt) and getattr(a,'lineno',0)<=n<=getattr(a,'end_lineno',0)]
-              if not candidates:continue
-              a=min(candidates,key=lambda a:a.end_lineno-a.lineno)
-              # Print syntax only, omitting all literal values and source comments.
-              class Scrub(ast.NodeTransformer):
-                  def visit_Constant(self,node):return ast.copy_location(ast.Constant(value='[literal]'),node)
-              if isinstance(a,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef,ast.If,ast.Try,ast.With,ast.For,ast.While)): 
-                  print(n,type(a).__name__,getattr(a,'name',''));continue
-              print(n,ast.unparse(Scrub().visit(a))[:400])
-          msgs=re.findall(r'ValueError: ([^\n]+)',s)
-          patterns=['invalid literal for int','not enough values to unpack','too many values to unpack','badly formed hexadecimal','invalid port','invalid url','invalid origin','invalid issuer','invalid hostname','invalid configuration','invalid salt','invalid base64','invalid padding','invalid key','invalid token','invalid json','could not convert string to float','invalid mode','invalid format','embedded null byte','invalid path','unknown url type','port could not be cast','expected','missing','must be','not allowed','unsupported','does not match']
-          for m in set(msgs):
-              print('ValueError categories:',[p for p in patterns if p in m.lower()])
+          import ast,pathlib,re,subprocess
+          p=pathlib.Path('/opt/oracle-home-development/oracle_dev.py')
+          tree=ast.parse(p.read_text())
+          allowed={'restore','recover'}
+          for a in ast.walk(tree):
+              if isinstance(a,(ast.FunctionDef,ast.AsyncFunctionDef)) and a.name in allowed:
+                  # Only recover/restore logic, never OAuth source, config values, or state contents.
+                  class Scrub(ast.NodeTransformer):
+                      def visit_Constant(self,node):
+                          v=node.value
+                          if isinstance(v,str) and (len(v)>150 or re.search(r'(?i)(bearer|password|secret|token|credential|private.key|https?://)',v)):return ast.copy_location(ast.Constant(value='[redacted]'),node)
+                          return node
+                  print(ast.unparse(Scrub().visit(a)))
+          # Only print filenames of recognized transaction records and counts; never contents.
+          root=pathlib.Path('/var/lib/oracle-home-development')
+          for d in ('journals','journal','releases','stages','transactions'):
+              q=root/d
+              if q.is_dir():print(d,'entries',sum(1 for _ in q.iterdir()))
           PY
