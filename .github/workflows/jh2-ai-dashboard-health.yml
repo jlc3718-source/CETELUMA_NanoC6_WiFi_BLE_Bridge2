@@ -28,7 +28,17 @@ jobs:
           B=$(mktemp -d "$HOME/jh2-health.XXXXXXXX")
           "${D[@]}" cp "$G:/app/server.mjs" "$B/server.orig.mjs"
           "${D[@]}" cp "$G:/app/web/ai-home.js" "$B/dashboard.orig.js"
+          "${D[@]}" cp "$G:/app/web/anderson_home.html" "$B/home.orig.html"
           sudo -n chown "$(id -u):$(id -g)" "$B/"*.*
+          python3 - "$B" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]);h=(p/"home.orig.html").read_text()
+          import re
+          h,n=re.subn(r'src="\./ai-home\.js(?:\?[^"]*)?"','src="./ai-home.js?v=status-tile-20261130"',h)
+          assert n==1, "Expected AI dashboard script reference"
+          (p/"home.html").write_text(h)
+          PY
+          chmod --reference="$B/home.orig.html" "$B/home.html"
           cp tools/jh2-ai-home/dashboard.js "$B/dashboard.js"
           python3 - "$B" <<'PY'
           import pathlib,sys
@@ -63,6 +73,9 @@ jobs:
           done
           grep -q 'drawRocker' "$B/dashboard.js"
           grep -q 'installSystemHealth' "$B/dashboard.js"
+          grep -q "8 · Status" "$B/dashboard.js"
+          grep -q "v3SettingsTabs" "$B/dashboard.js"
+          grep -q "status-tile-20261130" "$B/home.html"
           ! grep -q 'andersonNano' "$B/dashboard.js"
           ! grep -q 'andersonNano' "$B/server.mjs"
           before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/api/health)
@@ -70,12 +83,14 @@ jobs:
           rollback(){
             "${D[@]}" cp "$B/server.orig.mjs" "$G:/app/server.mjs"
             "${D[@]}" cp "$B/dashboard.orig.js" "$G:/app/web/ai-home.js"
+            "${D[@]}" cp "$B/home.orig.html" "$G:/app/web/anderson_home.html"
             "${D[@]}" restart "$G" >/dev/null
             echo 'Restored gateway and dashboard backup.'
           }
           trap rollback ERR
           "${D[@]}" cp "$B/server.mjs" "$G:/app/server.mjs"
           "${D[@]}" cp "$B/dashboard.js" "$G:/app/web/ai-home.js"
+          "${D[@]}" cp "$B/home.html" "$G:/app/web/anderson_home.html"
           "${D[@]}" exec "$G" sh -c "test -r /app/server.mjs && test -r /app/web/ai-home.js"
           "${D[@]}" restart "$G" >/dev/null
           for i in {1..30};do
@@ -89,6 +104,7 @@ jobs:
             false
           fi
           "${D[@]}" exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="gemma4:12b"||preferredPlanningModel()!=="gemma4:12b")process.exit(1)'
+          "${D[@]}" exec "$G" sh -c 'grep -q "8 · Status" /app/web/ai-home.js && grep -q "status-tile-20261130" /app/web/anderson_home.html'
           sudo -n systemctl is-active jh2-daily-oracle-reboot.timer
           trap - ERR
           echo 'Rocker, System Health and reboot countdowns deployed. No lighting or model changes.'
