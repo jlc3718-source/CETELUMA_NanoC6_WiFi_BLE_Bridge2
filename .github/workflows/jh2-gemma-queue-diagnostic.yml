@@ -34,6 +34,9 @@ jobs:
           if(next){try{const bytes=next.id.startsWith('factory-')?db.prepare('SELECT gif FROM curtain_factory_gifs WHERE effect_id=?').get(Number(next.id.slice(8)))?.gif:db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?').get(next.id)?.gif;const match=!!bytes&&createHash('sha256').update(bytes).digest('hex')===next.sha;console.log('SOURCE',JSON.stringify({size:bytes?.length,match}));if(!match)throw Error('Source hash mismatch');const a=decodeGif40(bytes,8);const m=frameMetrics(a.frames);console.log('DECODE',JSON.stringify({frames:a.frames.length,pngBytes:contactSheet(a.frames).length,motion:m.motion}));}catch(e){console.log('DECODE_ERROR',e.message)}}
           for(const route of ['tags','ps']){try{const r=await fetch('http://127.0.0.1:11434/api/'+route,{signal:AbortSignal.timeout(5000)});const j=await r.json();console.log('OLLAMA_'+route,JSON.stringify({http:r.status,models:j.models?.map(m=>({name:m.name,size:m.size,expires_at:m.expires_at}))}));}catch(e){console.log('OLLAMA_ERROR',e.message)}}
           NODE
+          echo 'POST-OPTIMIZATION MODEL STATUS'
+          curl -fsS --max-time 10 http://127.0.0.1:11434/api/ps || true
+          sudo -n docker inspect --format 'STARTED {{.Name}} {{.State.StartedAt}}' jh2-ai-llm jason-home-2-web
           sudo -n docker inspect --format 'OLLAMA_STATE {{.State.Status}} oom={{.State.OOMKilled}} restarts={{.RestartCount}} memory_limit={{.HostConfig.Memory}}' jh2-ai-llm
           sudo -n docker stats --no-stream --format '{{.Name}} CPU={{.CPUPerc}} RAM={{.MemUsage}}' jh2-ai-llm jason-home-2-web
           free -m
