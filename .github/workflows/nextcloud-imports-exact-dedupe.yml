@@ -1,0 +1,156 @@
+name: Nextcloud Imports exact-content deduplication
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/nextcloud-imports-exact-dedupe.yml']
+permissions:
+  contents: read
+concurrency:
+  group: nextcloud-imports-exact-dedupe
+  cancel-in-progress: false
+jobs:
+  dedupe:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 120
+    steps:
+      - name: Verify service and remove only byte-identical Imports copies through Nextcloud
+        shell: bash
+        run: |
+          set -euo pipefail
+          nc() { sudo -n -u ubuntu env HOME=/home/ubuntu XDG_RUNTIME_DIR=/run/user/1001 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus /srv/nextcloud/setup/podman "$@"; }
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance") and not d.get("needsDbUpgrade");print("Nextcloud health verified")'
+          nc exec -i --user www-data --workdir /var/www/html nextcloud-app php -d display_errors=0 -d log_errors=0 -d memory_limit=512M <<'PHP'
+          <?php
+          define('OC_CONSOLE', true);
+          require_once '/var/www/html/lib/base.php';
+          $counts = ['outside_files'=>0,'imports_files'=>0,'size_candidates'=>0,'verified_duplicates'=>0,'deleted_to_trash'=>0,'bytes_removed'=>0,'read_errors'=>0,'changed_or_missing'=>0,'delete_errors'=>0,'remaining_verified_duplicates'=>0];
+          function report($counts) {
+              foreach ($counts as $key=>$value) { echo $key, ': ', $value, PHP_EOL; }
+              flush();
+          }
+          function fingerprint($file) {
+              $size = $file->getSize();
+              $mtime = $file->getMTime();
+              $id = $file->getId();
+              $s = $file->fopen('r');
+              if (!is_resource($s)) { throw new RuntimeException('read'); }
+              try {
+                  $h = hash_init('sha256');
+                  $n = hash_update_stream($h, $s);
+                  $hash = hash_final($h);
+                  if ($n !== $size || !feof($s)) { throw new RuntimeException('length'); }
+              } finally { fclose($s); }
+              if ($file->getSize() !== $size || $file->getMTime() !== $mtime || $file->getId() !== $id) {
+                  throw new RuntimeException('changed');
+              }
+              return [$size,$mtime,$id,$hash];
+          }
+          function collectFiles($folder, $prefix, &$rows) {
+              foreach ($folder->getDirectoryListing() as $node) {
+                  $path = $node->getPath();
+                  if (!str_starts_with($path,$prefix.'/')) { throw new RuntimeException('boundary'); }
+                  if ($node instanceof \OCP\Files\Folder) {
+                      collectFiles($node,$prefix,$rows);
+                  } elseif ($node instanceof \OCP\Files\File) {
+                      $size=$node->getSize();
+                      if (!is_int($size) || $size<0) { throw new RuntimeException('size'); }
+                      $rows[]=['path'=>$path,'size'=>$size,'id'=>$node->getId()];
+                  }
+              }
+          }
+          try {
+              $uid = 'jason';
+              $user=\OC::$server->get(\OCP\IUserManager::class)->get($uid);
+              if (!$user || !$user->isEnabled()) { throw new RuntimeException('user'); }
+              \OC::$server->getUserSession()->setUser($user);
+              \OC_Util::setupFS($uid);
+              if (!\OC::$server->getAppManager()->isEnabledForUser('files_trashbin',$user)) {
+                  throw new RuntimeException('trash unavailable');
+              }
+              $root=\OC::$server->getUserFolder($uid);
+              $base=$root->getPath();
+              $matches=[];
+              foreach ($root->getDirectoryListing() as $child) {
+                  if (strcasecmp($child->getName(),'Imports')===0) { $matches[]=$child; }
+              }
+              if (count($matches)!==1 || !($matches[0] instanceof \OCP\Files\Folder)) {
+                  throw new RuntimeException('Imports folder not uniquely identified');
+              }
+              $imports=$matches[0];
+              $boundary=$imports->getPath();
+              if ($boundary!==$base.'/'.$imports->getName()) { throw new RuntimeException('boundary'); }
+              $inside=[];$outside=[];
+              collectFiles($imports,$boundary,$inside);
+              foreach ($root->getDirectoryListing() as $child) {
+                  if ($child->getPath()===$boundary) { continue; }
+                  if (!str_starts_with($child->getPath(),$base.'/')) { throw new RuntimeException('boundary'); }
+                  if ($child instanceof \OCP\Files\Folder) {
+                      collectFiles($child,$child->getPath(),$outside);
+                  } elseif ($child instanceof \OCP\Files\File) {
+                      $size=$child->getSize();
+                      if (!is_int($size) || $size<0) { throw new RuntimeException('size'); }
+                      $outside[]=['path'=>$child->getPath(),'size'=>$size,'id'=>$child->getId()];
+                  }
+              }
+              $counts['outside_files']=count($outside);
+              $counts['imports_files']=count($inside);
+              $bySize=[];
+              foreach ($outside as $row) { $bySize[(string)$row['size']][]=$row; }
+              foreach ($inside as $row) { if (isset($bySize[(string)$row['size']])) { $counts['size_candidates']++; } }
+              echo "Inventory complete; beginning exact SHA-256 comparisons.",PHP_EOL;
+              report($counts);
+              $cached=[];
+              $resolve=function($row) use ($root,$base) {
+                  if (!str_starts_with($row['path'],$base.'/')) { throw new RuntimeException('boundary'); }
+                  $n=$root->get(substr($row['path'],strlen($base)+1));
+                  if (!($n instanceof \OCP\Files\File) || $n->getId()!==$row['id'] || $n->getSize()!==$row['size']) { throw new RuntimeException('changed'); }
+                  return $n;
+              };
+              foreach ($inside as $i=>$row) {
+                  if (!isset($bySize[(string)$row['size']])) { continue; }
+                  if (!str_starts_with($row['path'],$boundary.'/')) { throw new RuntimeException('boundary'); }
+                  try { $target=$resolve($row); $f=fingerprint($target); } catch (Throwable $e) { $counts['read_errors']++; continue; }
+                  foreach ($bySize[(string)$row['size']] as $candidate) {
+                      if (str_starts_with($candidate['path'],$boundary.'/') || $candidate['path']===$boundary || $candidate['id']===$row['id']) { continue; }
+                      try {
+                          $original=$resolve($candidate);
+                          $key=$candidate['path'];
+                          if (!isset($cached[$key])) { $cached[$key]=fingerprint($original); }
+                          if ($f[3]!==$cached[$key][3]) { continue; }
+                          // Freshly re-open and hash both copies immediately before any deletion.
+                          $original=$resolve($candidate);
+                          $target=$resolve($row);
+                          $originalNow=fingerprint($original);
+                          $targetNow=fingerprint($target);
+                          if ($originalNow[3]!==$targetNow[3] || $targetNow!==$f || $originalNow[0]!==$targetNow[0]) {
+                              $counts['changed_or_missing']++; continue;
+                          }
+                          if ($original->getPath()!==$candidate['path'] || $target->getPath()!==$row['path'] ||
+                              !str_starts_with($target->getPath(),$boundary.'/') || str_starts_with($original->getPath(),$boundary.'/') ||
+                              !$target->isDeletable()) { $counts['changed_or_missing']++; continue; }
+                      } catch (Throwable $e) { $counts['read_errors']++; continue; }
+                      $counts['verified_duplicates']++;
+                      try {
+                          $target->delete();
+                          if ($root->nodeExists(substr($row['path'],strlen($base)+1))) { throw new RuntimeException('still exists'); }
+                          // The surviving external copy must remain present.
+                          $resolve($candidate);
+                          $counts['deleted_to_trash']++;
+                          $counts['bytes_removed']+=$row['size'];
+                      } catch (Throwable $e) { $counts['delete_errors']++; $counts['remaining_verified_duplicates']++; }
+                      if ($counts['verified_duplicates']%10===0) { report($counts); }
+                      break;
+                  }
+              }
+              echo "Exact-content pass finished.",PHP_EOL;
+              report($counts);
+              if ($counts['read_errors'] || $counts['changed_or_missing'] || $counts['delete_errors']) { exit(2); }
+          } catch (Throwable $e) {
+              echo "Safety precondition or inventory failed; no further deletions.",PHP_EOL;
+              report($counts);
+              exit(1);
+          }
+          PHP
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import sys,json;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance");print("Nextcloud remains healthy")'
