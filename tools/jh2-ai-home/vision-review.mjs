@@ -46,7 +46,7 @@ export async function gemmaRequest(input,init={}){
   if(chat){
    u.pathname='/api/chat';
    const format=body.response_format?.json_schema?.schema||(body.response_format?.type==='json_object'?'json':undefined);
-   const native={model:GEMMA,messages:body.messages,format,think:planning,keep_alive:0,options:{...opts,temperature:body.temperature??0.2}};
+   const native={model:GEMMA,messages:body.messages,format,think:planning,keep_alive:'5m',options:{...opts,temperature:body.temperature??0.2}};
    let res=await nativeGemma(u,native);
    if(!res.ok)return res;
    let x=await res.json();
@@ -56,7 +56,7 @@ export async function gemmaRequest(input,init={}){
    if(planning&&!x.message?.content?.trim()){res=await nativeGemma(u,{...native,think:false});if(!res.ok)return res;x=await res.json();}
    return new Response(JSON.stringify({model:GEMMA,choices:[{message:{role:'assistant',content:x.message?.content||''},finish_reason:'stop'}],usage:{prompt_tokens:x.prompt_eval_count||0,completion_tokens:x.eval_count||0}}),{status:200,headers:{'content-type':'application/json'}});
   }
-  return nativeGemma(u,{...body,think:false,keep_alive:0,options:opts});
+  return nativeGemma(u,{...body,think:false,keep_alive:'5m',options:opts});
  });
 }
 const ANALYSIS_VERSION=3;
@@ -189,7 +189,7 @@ export function singleFrameImage(frames){
  return png(w,w,rgb);
 }
 export async function seeAnimation(image,item={},selected=visionModel()){
- const r=await (selected===GEMMA?gemmaRequest:fetch)('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:selected,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:0,options:{temperature:0,num_predict:32,num_thread:2,num_ctx:4096}}),signal:AbortSignal.timeout(180000)});
+ const r=await (selected===GEMMA?gemmaRequest:fetch)('http://127.0.0.1:11434/api/generate',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({model:selected,prompt:'What is the main recognizable object or pattern in this pixel art image? Answer with a short object name, maximum five words. Do not return bounding box coordinates. If unclear, say unknown.',images:[image.toString('base64')],stream:false,keep_alive:'5m',options:{temperature:0,num_predict:32,num_thread:2,num_ctx:4096}}),signal:AbortSignal.timeout(180000)});
  if(!r.ok)throw Error('Vision model HTTP '+r.status);const j=await r.json();return {...interpretCaption(j.response),visualModel:selected};
 }
 export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
@@ -232,7 +232,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
    item=all.find(x=>requested.has(x.sha))||all.find(x=>redo.has(x.sha))||all.find(x=>!done.has(x.sha));if(!item)return;
    const bytes=bytesFor(item);if(!bytes||hash(bytes)!==item.sha)throw Error('Source asset changed');
    const a=decodeGif40(bytes,8),metrics=frameMetrics(a.frames);
-   const catalogOnly=classifyAnimation(item);let visual={};try{if(!catalogOnly.metadataAuthoritative||requested.has(item.sha))visual=await infer(singleFrameImage(a.frames),item)}catch(e){visual={label:'Unidentified animation',holiday:'Unclassified',confidence:'low',description:'Visual recognition unavailable: '+clean(e.message,100)};}
+   const catalogOnly=classifyAnimation(item);let visual={};try{if(!catalogOnly.metadataAuthoritative||requested.has(item.sha))visual=await infer(singleFrameImage(a.frames),item)}catch(e){throw Error('Visual recognition unavailable: '+clean(e.message,100));}
    const result=classifyAnimation(item,visual);
    const previous=rowFor(item.sha);if(previous?.review==='confirmed'&&!requested.has(item.sha))return;
    const preview=a.frames.map(f=>'data:image/png;base64,'+encode40PNG(f).toString('base64'));
