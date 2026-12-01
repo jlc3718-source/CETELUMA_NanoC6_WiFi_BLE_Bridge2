@@ -114,7 +114,37 @@ async function action(op,input){
  text(by('aihProgress'),op==='regenerate'?'Requesting a new show for '+input.night+'…':op==='stop'?'Stopping tonight’s show…':input?.enabled?'Enabling autonomous control…':'Restoring original control…');
  try{draw(await api(op,input))}catch(e){text(by('aihProgress'),e.message)}finally{busy=false;if(state)draw(state);void refresh()}
 }
+function installSystemHealth(){
+ const settings=document.querySelector('.page[data-page="settings"]');if(!settings||by('aihHealthOpen'))return;
+ const open=element('button','btn','System Health');open.id='aihHealthOpen';open.type='button';open.style.cssText='width:100%;font-weight:750;min-height:48px;margin:8px 0';
+ const dialog=element('dialog');dialog.id='aihHealthDialog';dialog.style.cssText='width:min(94vw,760px);max-height:88vh;overflow:auto;background:#101923;color:#edf2fa;border:1px solid #415469;border-radius:16px;padding:16px;box-sizing:border-box';
+ const header=element('div','aihCardTop'),heading=element('h2','','System Health'),close=element('button','btn','Close');close.type='button';close.onclick=()=>dialog.close();header.append(heading,close);
+ const updated=element('p','sub','Checking systems…'),cards=element('div');cards.style.cssText='display:grid;gap:12px';
+ const refresh=element('button','btn','Refresh now');refresh.type='button';refresh.style.marginTop='12px';
+ dialog.append(header,updated,cards,refresh);document.body.append(dialog);settings.prepend(open);
+ const bytes=v=>Number.isFinite(v)?v>=1073741824?(v/1073741824).toFixed(2)+' GiB':v>=1048576?(v/1048576).toFixed(1)+' MiB':(v/1024).toFixed(1)+' KiB':'Not reported';
+ const duration=v=>{if(!Number.isFinite(v))return 'Not reported';v=Math.max(0,Math.floor(v));return Math.floor(v/86400)+'d '+Math.floor(v%86400/3600)+'h '+Math.floor(v%3600/60)+'m '+v%60+'s'};
+ const nextAt=(h,m)=>{const clock=new Intl.DateTimeFormat('en-GB',{timeZone:'America/New_York',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});const start=Math.floor(Date.now()/60000)*60000+60000;for(let i=0;i<1500;i++){const t=start+i*60000;if(clock.format(t)===String(h).padStart(2,'0')+':'+String(m).padStart(2,'0')+':00')return t}return null};
+ let timers=[],working=false,interval=null,clockInterval=null;
+ const block=(name,status)=>{const c=element('section','aihCard');c.append(element('h3','',name),element('p','sub',status));cards.append(c);return c};
+ const fields=(c,pairs)=>{for(const [k,v] of pairs){const row=element('div','aihCardTop');row.style.cssText='gap:8px;padding:5px 0;border-bottom:1px solid #ffffff12';row.append(element('span','sub',k),element('strong','',v??'Not reported'));c.append(row)}};
+ const bar=(c,used,total)=>{if(!(Number.isFinite(used)&&total>0))return;const track=element('div');track.style.cssText='height:9px;border-radius:7px;background:#263444;overflow:hidden;margin:8px 0';const fill=element('div');const pct=Math.max(0,Math.min(100,used/total*100));fill.style.cssText='height:100%;width:'+pct+'%;background:'+(pct>90?'#d79b51':'#5abca1');track.append(fill);c.append(track)};
+ const countdown=(c,label,time)=>{const row=element('p','sub'),value=element('strong');row.append(document.createTextNode(label+' · '),value);c.append(row);timers.push({value,time})};
+ const tick=()=>{for(const t of timers)t.value.textContent=t.time?duration((t.time-Date.now())/1000):'Not available'};
+ async function load(){if(working)return;working=true;refresh.disabled=true;try{
+ const response=await fetch('./api/system-health',{credentials:'same-origin',cache:'no-store'});const d=await response.json();if(!response.ok)throw Error(d.error||'Health unavailable');
+ cards.replaceChildren();timers=[];const o=d.oracle||{},n=d.curtainNano||{},a=d.ai||{},h=d.andersonNano||{};
+ let c=block('Oracle server','Live host metrics');fields(c,[['Memory used',bytes(o.memoryUsedBytes)],['Memory available',bytes(o.memoryAvailableBytes)],['Total RAM',bytes(o.memoryTotalBytes)],['CPU load (1 min)',o.load1m==null?'Not reported':o.load1m+' / '+o.cores+' cores'],['Disk available',bytes(o.diskAvailableBytes)],['Uptime',duration(o.uptimeSeconds)],['Gateway RAM',bytes(o.processRssBytes)]]);bar(c,o.memoryUsedBytes,o.memoryTotalBytes);countdown(c,'Daily reboot · 8:30 AM',nextAt(8,30));
+ c=block('AI Home / Ollama',a.error?'Status temporarily unavailable':a.modelReady?'AI available':'AI unavailable');fields(c,[['Primary model',a.model],['AI control',typeof a.enabled==='boolean'?(a.enabled?'ON':'OFF'):'Unknown'],['Animations analyzed',a.analyzed==null?'Not reported':a.analyzed+' / '+a.total],['Confirmed',a.confirmed],['Automatic',a.automatic],['Needs review',a.pending],['Interpretation',a.busy?'Working':a.busy===false?'Idle':'Unknown'],['Prepared nights',a.preparedNights],['Loaded models',a.residentModels?.length?a.residentModels.map(x=>x.name).join(', '):a.residentModels?'None (unloaded)':'Not reported'],['Loaded model RAM',bytes(a.residentBytes)]]);bar(c,a.analyzed,a.total);
+ c=block('Jason Home 2 · Curtain Nano',n.online?'Online':'Offline / stale');fields(c,[['Firmware',n.firmware],['Uptime',duration(n.uptimeSeconds)],['Free heap RAM',bytes(n.heapFree)],['Minimum free heap',bytes(n.heapMin)],['Total heap',bytes(n.heapTotal)],['Curtain Bluetooth',n.connected===true?'Connected':n.connected===false?'Disconnected':'Not reported'],['Queued commands',n.queued],['Local artwork cache free',bytes(n.cacheAvailableBytes)]]);countdown(c,'Curtain controller reboot · 8:00 AM',nextAt(8,0));countdown(c,'Nano reboot · 8:15 AM',nextAt(8,15));
+ c=block('Anderson Home · Nano',h.online?'Online':h.note||'No live telemetry available to Oracle');fields(c,[['Firmware',h.firmware],['Uptime',duration(h.uptimeSeconds)],['Free heap RAM',bytes(h.heapFree)],['Minimum free heap',bytes(h.heapMin)],['Total heap',bytes(h.heapTotal)],['CPU load',Number.isFinite(h.cpuLoad)?h.cpuLoad+'%':'Not reported'],['Wi-Fi RSSI',Number.isFinite(h.rssi)?h.rssi+' dBm':'Not reported']]);if(h.nextRebootEpoch)countdown(c,'Next reported reboot',h.nextRebootEpoch*1000);else c.append(element('p','sub','Reboot countdown requires a current Anderson device report. Anderson runs its own firmware maintenance schedule.'));
+ updated.textContent='Updated '+new Date(d.at).toLocaleTimeString()+' · read-only monitoring';tick();
+ }catch(e){updated.textContent='Unable to refresh health: '+e.message}finally{working=false;refresh.disabled=false}}
+ open.onclick=()=>{if(!dialog.open)dialog.showModal();void load();interval=setInterval(load,15000);clockInterval=setInterval(tick,1000)};
+ refresh.onclick=load;dialog.addEventListener('close',()=>{clearInterval(interval);clearInterval(clockInterval);timers=[]});
+}
 function init(){
+ installSystemHealth();
  if(!by('aihToggle'))return;
  drawRocker(null);
  if(!by('aihCurrentCurtain')){const section=element('section','aihCard');section.id='aihCurrentCurtain';section.append(element('p','sub','Checking current curtain playback…'));by('aihProgress').after(section);}
