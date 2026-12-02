@@ -1,0 +1,88 @@
+name: JH2 isolated Gemma 26B IQ3 benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-gemma26-iq3-benchmark.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 35
+    steps:
+      - name: Read host capacity and qualify candidate without changing production
+        shell: bash
+        run: |
+          set -euo pipefail
+          C=jh2-ai-llm
+          M=batiai/gemma4-26b:iq3
+          grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+          swapon --show
+          zramctl || true
+          df -h /
+          sudo -n docker inspect --format 'memory_limit={{.HostConfig.Memory}} memory_swap={{.HostConfig.MemorySwap}} cpus={{.HostConfig.NanoCpus}}' "$C"
+          sudo -n docker exec "$C" ollama --version
+          sudo -n docker exec "$C" ollama list
+          sudo -n docker exec "$C" ollama ps
+          disk=$(df -Pm / | awk 'NR==2{print $4}')
+          test "$disk" -ge 22000
+          timeout 1200 sudo -n docker exec "$C" ollama pull "$M"
+          sudo -n docker exec "$C" ollama show "$M"
+          avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
+          swap=$(awk '/^SwapFree:/{print int($2/1024)}' /proc/meminfo)
+          test "$avail" -ge 6000
+          test "$((avail+swap))" -ge 18000
+          # Do not evict a model serving production requests.
+          curl -fsS --max-time 5 http://127.0.0.1:11434/api/ps | python3 -c 'import json,sys; assert not json.load(sys.stdin).get("models"), "Production model is loaded; benchmark deferred"'
+          work=$(mktemp -d)
+          cleanup(){ sudo -n docker exec "$C" ollama stop "$M" >/dev/null 2>&1 || true; rm -rf "$work"; }
+          trap cleanup EXIT
+          export M work
+          python3 - <<'PY'
+          import json, os, urllib.request, subprocess, threading, time
+          model=os.environ['M']
+          stop=threading.Event()
+          failed=threading.Event()
+          minimum=[10**9]
+          def watchdog():
+              low=0
+              while not stop.wait(2):
+                  with open('/proc/meminfo') as f:
+                      info={line.split(':')[0]:int(line.split()[1]) for line in f if line.split()[0] in ('MemAvailable:','SwapFree:')}
+                  m=info['MemAvailable']//1024
+                  minimum[0]=min(minimum[0],m)
+                  low=low+1 if m<1200 else 0
+                  if low>=3 or info['SwapFree']<2048*1024:
+                      failed.set()
+                      subprocess.run(['sudo','-n','docker','exec','jh2-ai-llm','ollama','stop',model],timeout=20,check=False)
+                      return
+          t=threading.Thread(target=watchdog,daemon=True);t.start()
+          def generate(prompt, fmt=None):
+              payload={'model':model,'prompt':prompt,'stream':False,'keep_alive':'2m','think':False,'options':{'num_ctx':4096,'num_thread':2,'num_predict':256,'temperature':0}}
+              if fmt:payload['format']=fmt
+              req=urllib.request.Request('http://127.0.0.1:11434/api/generate',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=360) as res:d=json.load(res)
+              assert not failed.is_set(), 'Memory safety abort'
+              print(json.dumps({k:d.get(k) for k in ['model','response','total_duration','load_duration','prompt_eval_count','eval_count','eval_duration']},ensure_ascii=True),flush=True)
+              if d.get('eval_duration'):print('tokens_per_second',round(d['eval_count']*1e9/d['eval_duration'],2),flush=True)
+              return d
+          try:
+              d=generate('Return only a JSON object with event, subject and colors (array of two or three hex strings). Plan a Christmas display for December 2 with a 40x40 LED curtain and coordinated exterior lighting.', 'json')
+              result=json.loads(d['response'])
+              assert result.get('event') and result.get('subject') and len(result.get('colors',[]))>=2
+              d=generate('Return a JSON object with answer: What is 17 multiplied by 19?', 'json')
+              assert str(json.loads(d['response']).get('answer'))=='323'
+              print('TEXT BENCHMARK PASSED',flush=True)
+          finally:
+              stop.set();t.join(3)
+              print('Minimum available RAM MiB',minimum[0],flush=True)
+          PY
+          sudo -n docker exec "$C" ollama stop "$M"
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("installed") and not d.get("maintenance")'
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}} restarts={{.RestartCount}}' jason-home jason-home-2-web
+          echo 'Candidate retained on disk. No production configuration changed.'
