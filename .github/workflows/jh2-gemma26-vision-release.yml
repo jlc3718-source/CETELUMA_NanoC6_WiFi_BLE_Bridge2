@@ -1,0 +1,240 @@
+name: JH2 Gemma 26B vision qualification and production upgrade
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-gemma26-vision-release.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 120
+    steps:
+      - name: Prepare swap and qualify candidate without changing production
+        shell: bash
+        run: |
+          set -euo pipefail
+          C=jh2-ai-llm
+          M=mannix/gemma4-26b-agentic:vision-IQ3_XXS
+          grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+          swapon --show
+          zramctl || true
+          df -h /
+          sudo -n docker inspect --format 'memory_limit={{.HostConfig.Memory}} memory_swap={{.HostConfig.MemorySwap}} cpus={{.HostConfig.NanoCpus}}' "$C"
+          sudo -n docker exec "$C" ollama --version
+          sudo -n docker exec "$C" ollama list
+          sudo -n docker exec "$C" ollama ps
+          disk=$(df -Pm / | awk 'NR==2{print $4}')
+          test "$disk" -ge 26000
+          # Increase disk swap to at least 24 GiB only when enough disk exists.
+          # Keep existing zram active; never swapoff a busy device.
+          disk_swap=$(swapon --bytes --noheadings --raw --show=NAME,SIZE | awk '$1 !~ /^\/dev\/zram/ {s+=$2} END{printf "%.0f",s/1073741824}')
+          if [ "$disk_swap" -lt 24 ]; then
+            extra=$((24-disk_swap))
+            test "$extra" -le 24
+            test "$(df -Pm / | awk 'NR==2{print $4}')" -ge "$((extra*1024+30000))"
+            case "$(findmnt -no FSTYPE /)" in ext4|xfs) ;; *) echo 'Unsupported swapfile filesystem'; exit 1;; esac
+            swapfile=/jh2-gemma26-extra.swap
+            if ! sudo -n test -e "$swapfile"; then
+              sudo -n install -m 600 /dev/null "$swapfile"
+              sudo -n dd if=/dev/zero of="$swapfile" bs=1M count="$((extra*1024))" status=none conv=fsync
+              sudo -n mkswap "$swapfile"
+            fi
+            if ! swapon --noheadings --raw --show=NAME | grep -Fxq "$swapfile"; then
+              sudo -n swapon -p 10 "$swapfile"
+            fi
+            if ! grep -q '^/jh2-gemma26-extra.swap ' /etc/fstab; then
+              sudo -n cp -a /etc/fstab "/etc/fstab.jh2-gemma26.$(date +%s).bak"
+              printf '%s\n' '/jh2-gemma26-extra.swap none swap sw,pri=10 0 0' | sudo -n tee -a /etc/fstab >/dev/null
+            fi
+          fi
+          swapon --show
+          zramctl || true
+          timeout 1200 sudo -n docker exec "$C" ollama pull "$M"
+          sudo -n docker exec "$C" ollama show "$M"
+          avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
+          swap=$(awk '/^SwapFree:/{print int($2/1024)}' /proc/meminfo)
+          test "$avail" -ge 3500
+          test "$((avail+swap))" -ge 18000
+          # Do not evict a model serving production requests.
+          curl -fsS --max-time 5 http://127.0.0.1:11434/api/ps | python3 -c 'import json,sys; print("Previously loaded models:", [m.get("name") for m in json.load(sys.stdin).get("models",[])])'
+          work=$(mktemp -d)
+          cleanup(){ sudo -n docker exec "$C" ollama stop "$M" >/dev/null 2>&1 || true; rm -rf "$work"; }
+          trap cleanup EXIT
+          export M work
+          python3 - <<'PY'
+          import json, os, urllib.request, subprocess, threading, time
+          model=os.environ['M']
+          stop=threading.Event()
+          failed=threading.Event()
+          minimum=[10**9]
+          def watchdog():
+              low=0
+              while not stop.wait(2):
+                  with open('/proc/meminfo') as f:
+                      info={line.split(':')[0]:int(line.split()[1]) for line in f if line.split()[0] in ('MemAvailable:','SwapFree:')}
+                  m=info['MemAvailable']//1024
+                  minimum[0]=min(minimum[0],m)
+                  low=low+1 if m<1200 else 0
+                  if low>=3 or info['SwapFree']<2048*1024:
+                      failed.set()
+                      subprocess.run(['sudo','-n','docker','exec','jh2-ai-llm','ollama','stop',model],timeout=20,check=False)
+                      return
+          t=threading.Thread(target=watchdog,daemon=True);t.start()
+          def generate(prompt, fmt=None, images=None):
+              payload={'model':model,'prompt':prompt,'stream':False,'keep_alive':'2m','think':False,'options':{'num_ctx':4096,'num_thread':2,'num_predict':256,'temperature':0}}
+              if fmt:payload['format']=fmt
+              if images:payload['images']=images
+              req=urllib.request.Request('http://127.0.0.1:11434/api/generate',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=360) as res:d=json.load(res)
+              assert not failed.is_set(), 'Memory safety abort'
+              print(json.dumps({k:d.get(k) for k in ['model','response','total_duration','load_duration','prompt_eval_count','eval_count','eval_duration']},ensure_ascii=True),flush=True)
+              if d.get('eval_duration'):print('tokens_per_second',round(d['eval_count']*1e9/d['eval_duration'],2),flush=True)
+              return d
+          try:
+              d=generate('Return only a JSON object with event, subject and colors (array of two or three hex strings). Plan a Christmas display for December 2 with a 40x40 LED curtain and coordinated exterior lighting.', 'json')
+              result=json.loads(d['response'])
+              assert result.get('event') and result.get('subject') and len(result.get('colors',[]))>=2
+              d=generate('Return a JSON object with answer: What is 17 multiplied by 19?', 'json')
+              assert str(json.loads(d['response']).get('answer'))=='323'
+              print('TEXT BENCHMARK PASSED',flush=True)
+              # Create two distinct 40x40 LED-style test images, with no labels in the prompt.
+              import base64, struct, zlib
+              def png(shape):
+                  def pixel(x,y):
+                      if shape=='tree':
+                          if 32<=y<=36 and 18<=x<=22:return (130,75,20)
+                          for top,bottom,half in [(5,17,9),(12,25,13),(19,32,17)]:
+                              if top<=y<=bottom and abs(x-20)<=half*(y-top)/(bottom-top):return (0,230,30)
+                      else:
+                          if ((x-13)**2+(y-15)**2<=56 or (x-27)**2+(y-15)**2<=56 or (x-20)**2+(y-24)**2<=56):return (255,0,0)
+                          if 18<=y<=37 and abs(x-20)<=2:return (0,180,30)
+                      return (0,0,0)
+                  def chunk(kind,data):
+                      return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
+                  # nearest-neighbor upscale to 240x240, matching application frames
+                  raw=b''.join(b'\x00'+bytes(v for x in range(240) for v in pixel(x//6,y//6)) for y in range(240))
+                  data=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',240,240,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b'')
+                  return base64.b64encode(data).decode()
+              for shape,accepted in [('tree',('tree',)),('flower',('flower','clover','shamrock','plant'))]:
+                  d=generate('Identify the main visible object and dominant color in this pixel art image. Return JSON with object and color.', 'json', [png(shape)])
+                  answer=json.loads(d['response'])
+                  assert any(x in str(answer.get('object','')).lower() for x in accepted),str(answer)
+                  expected='green' if shape=='tree' else 'red'
+                  assert expected in str(answer.get('color','')).lower(),str(answer)
+              print('VISION BENCHMARK PASSED',flush=True)
+          finally:
+              stop.set();t.join(3)
+              print('Minimum available RAM MiB',minimum[0],flush=True)
+          PY
+          sudo -n docker exec "$C" ollama stop "$M"
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("installed") and not d.get("maintenance")'
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}} restarts={{.RestartCount}}' jason-home jason-home-2-web
+          echo 'Candidate passed preliminary text and vision tests.'
+
+      - name: Qualify actual AI Home functions and promote with rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          G=jason-home-2-web
+          C=jh2-ai-llm
+          M=mannix/gemma4-26b-agentic:vision-IQ3_XXS
+          R=$(mktemp -d "$HOME/jh2-gemma26-release.XXXXXXXX")
+          mkdir "$R/backup" "$R/stage"
+          files=(ai_home_vision_review.mjs ai_home_gateway_authority.mjs)
+          for f in "${files[@]}"; do sudo -n docker cp "$G:/app/$f" "$R/backup/$f"; done
+          sudo -n chown -R "$(id -u):$(id -g)" "$R/backup"
+          cp "$R/backup/"* "$R/stage/"
+          export R M
+          python3 - <<'PY'
+          import os,pathlib
+          p=pathlib.Path(os.environ['R'])/'stage'
+          model=os.environ['M']
+          for name in ['ai_home_vision_review.mjs','ai_home_gateway_authority.mjs']:
+              f=p/name;s=f.read_text()
+              assert 'gemma4:12b' in s, 'Unexpected live model configuration: '+name
+              f.write_text(s.replace('gemma4:12b',model))
+          PY
+          # Run candidate code from an isolated copy, never from the production paths.
+          sudo -n docker exec "$G" sh -c 'cd /app && tar -cf - -- *.mjs shared curtain_transport' | tar -xf - -C "$R/stage"
+          # Tar includes the original modules; restore and patch the copies again.
+          cp "$R/backup/"* "$R/stage/"
+          python3 - <<'PY'
+          import os,pathlib
+          p=pathlib.Path(os.environ['R'])/'stage'
+          for n in ['ai_home_vision_review.mjs','ai_home_gateway_authority.mjs']:
+              f=p/n;f.write_text(f.read_text().replace('gemma4:12b',os.environ['M']))
+          PY
+          image=$(sudo -n docker inspect --format '{{.Image}}' "$G")
+          node=$(sudo -n docker exec "$G" sh -c 'command -v node')
+          run_test(){ timeout 1800 sudo -n docker run --rm --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$node" --mount "type=bind,source=$R/stage,target=/stage,readonly" "$image" "$@"; }
+          for f in "${files[@]}";do run_test --check "/stage/$f";done
+          cat > "$R/stage/qualify.mjs" <<'NODE'
+          import assert from 'node:assert/strict';
+          import {visionModel,preferredPlanningModel,gemmaRequest} from './ai_home_vision_review.mjs';
+          import {createLocalAI} from './local_ai.mjs';
+          import {creativePlan,calendarObservances,animateArt,closeLoop,pertinentPalette} from './ai_home_autonomous.mjs';
+          import {compileAssetAsync} from './curtain_asset.mjs';
+          const modelName='mannix/gemma4-26b-agentic:vision-IQ3_XXS';
+          assert.equal(visionModel(),modelName);assert.equal(preferredPlanningModel(),modelName);
+          const ai=createLocalAI({url:'http://127.0.0.1:11434',model:modelName,request:gemmaRequest});
+          assert.equal((await ai.status()).ok,true);
+          const d=new Date(),year=d.getUTCFullYear(),month=d.getUTCMonth()+1,day=d.getUTCDate();
+          const ctx={night:d.toISOString().slice(0,10),start:Date.now(),end:Date.now()+3600000,brightness:65,candidates:calendarObservances({year,month,day})};
+          const plan=await creativePlan(ctx,ai);assert.ok(plan.subject&&pertinentPalette(plan,plan.colors));
+          const art=await ai.art({prompt:'A recognizable Christmas tree centered on black 40x40 pixel art'});
+          assert.equal(art.sourceKind,'model','No fallback artwork allowed');
+          const encoded=await compileAssetAsync(closeLoop([animateArt(art.scene,plan)]));
+          assert.ok(encoded.frames<=24&&encoded.bytes.length<=102400);
+          console.log('Actual show planning, model artwork and Nano compiler passed.');
+          NODE
+          # Abort if sustained pressure threatens host services.
+          watch="$R/low-memory"
+          (
+            low=0
+            while sleep 2;do
+              available=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
+              if [ "$available" -lt 1000 ];then low=$((low+1));else low=0;fi
+              if [ "$low" -ge 3 ];then touch "$watch";sudo -n docker exec "$C" ollama stop "$M" || true;break;fi
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true; sudo -n docker exec "$C" ollama stop "$M" >/dev/null 2>&1 || true' EXIT
+          run_test /stage/qualify.mjs
+          test ! -e "$watch"
+          kill "$monitor" 2>/dev/null || true
+          sudo -n docker exec "$C" ollama stop "$M" || true
+          for f in "${files[@]}";do test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$R/backup/$f"|awk '{print $1}')";done
+          before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)
+          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;;esac
+          success=0
+          rollback(){
+            if [ "$success" = 1 ];then return;fi
+            set +e
+            for f in "${files[@]}";do sudo -n docker cp "$R/backup/$f" "$G:/app/$f";done
+            sudo -n docker restart "$G" >/dev/null
+            sudo -n docker exec "$C" ollama stop "$M" >/dev/null 2>&1 || true
+            echo 'Production restored to prior configuration.'
+          }
+          trap rollback EXIT
+          for f in "${files[@]}";do sudo -n docker cp "$R/stage/$f" "$G:/app/$f";sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f";done
+          sudo -n docker restart "$G" >/dev/null
+          code=000
+          for i in $(seq 1 45);do
+            code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)
+            if [ "$code" = "$before" ];then break;fi
+            sleep 2
+          done
+          test "$code" = "$before"
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";const m="mannix/gemma4-26b-agentic:vision-IQ3_XXS";if(visionModel()!==m||preferredPlanningModel()!==m)process.exit(1);console.log("26B vision and planning selected");'
+          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home "$G"
+          sudo -n docker exec "$C" ollama list
+          success=1
+          echo "26B VISION PRODUCTION RELEASE INSTALLED; previous 12B retained; backup=$R"
