@@ -118,6 +118,7 @@ jobs:
           assert.equal(paletteFit([red],['#ff0000','#00ff00']),1);assert.equal(paletteFit([blue],['#ff0000','#00ff00']),0);
           const a={id:'1',name:'Christmas tree',kind:'gif',frame_count:4,source:'Funimada'},b={...a,id:'2',source:'Internet Art'};
           assert.equal(rankSourceCandidates({event:'Christmas',subject:'Christmas tree'},[a,b]).length,2);
+          assert.equal(rankSourceCandidates({event:'Christmas',subject:'Christmas tree'},[{...a,name:"Happy Mother's Day",holiday:"Mother's Day",tags:['Christmas tree']}]).length,0);
           console.log('Unified catalog: source classification, factory lookup, palette matching and cross-source ranking passed.');
           NODEJS
           run_test /stage/catalog-test.mjs
