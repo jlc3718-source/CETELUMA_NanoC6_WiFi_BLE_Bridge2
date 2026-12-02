@@ -1,0 +1,165 @@
+name: JH2 lighting schedule phase repair
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-schedule-phase-repair.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 8
+    steps:
+      - name: Stage and qualify deterministic schedule enforcement
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          C=jason-home
+          G=jason-home-2-web
+          R="$(mktemp -d "$HOME/jh2-schedule-phase-repair.XXXXXXXX")"
+          sudo -n docker cp "$C:/app/dist/server.js" "$R/original.js"
+          sudo -n chown "$(id -u):$(id -g)" "$R/original.js"
+          IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$C")"
+          sudo -n docker exec "$C" test -f /app/dist/shared/scheduler.js
+          cat > "$R/helper.mjs" <<'JS'
+          import { astronomy as phaseAstronomy, localToUtcMs as phaseUtc } from '/app/dist/shared/scheduler.js';
+          // JH2_PHASE_POLICY_BEGIN
+          function aiHomeScene(a,now,calendar) {
+            const t=Number(now),s=calendar?.settings;
+            if(!a.enabled)return null;
+            if(!s||s.enabled===false||!Number.isFinite(t)||a.holdUntil>t)return offScene();
+            const tz='America/New_York',lat=42.1507,lon=-78.9452;
+            const parts=new Intl.DateTimeFormat('en-US',{timeZone:tz,year:'numeric',month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(t));
+            const n=k=>Number(parts.find(x=>x.type===k)?.value);
+            const d={year:n('year'),month:n('month'),day:n('day')},m=n('hour')*60+n('minute');
+            const weekday=new Date(Date.UTC(d.year,d.month-1,d.day)).getUTCDay();
+            const shift=(day,i)=>{const x=new Date(Date.UTC(day.year,day.month-1,day.day+i));return {year:x.getUTCFullYear(),month:x.getUTCMonth()+1,day:x.getUTCDate()};};
+            const key=day=>[day.year,String(day.month).padStart(2,'0'),String(day.day).padStart(2,'0')].join('-');
+            const at=(day,min)=>phaseUtc(day.year,day.month,day.day,Math.floor(min/60),min%60,tz);
+            const sun=(day,which)=>phaseAstronomy(new Date(at(day,720)),lat,lon,tz)?.[which];
+            const white=()=>({power:true,brightness:100,effect:'Static',speed:1,colors:[0xffffff]});
+            if(weekday<=4&&m>=1260&&m<1320&&s.whiteOverride1Enabled!==false)return white();
+            const dawn=sun(d,'dawnMs');
+            if(weekday>=1&&weekday<=5&&m>=360&&m<450&&(!Number.isFinite(dawn)||t<dawn)&&s.whiteOverride2Enabled!==false)return white();
+            const bounds=day=>{
+              const solar=s.startAtDusk?sun(day,'duskMs'):null;
+              const start=Number.isFinite(solar)?solar:at(day,Number(s.on??1020));
+              let endDay=day,end=at(endDay,Number(s.off??1380));
+              if(end<=start){endDay=shift(day,1);end=at(endDay,Number(s.off??1380));}
+              let stop=end;
+              if(s.schedule2Enabled){
+                for(let i=0;i<=2;i++){
+                  const dd=shift(day,i),x=s.schedule2EndAtDawn?sun(dd,'dawnMs'):at(dd,Number(s.schedule2End??360));
+                  if(Number.isFinite(x)&&x>end){stop=x;break;}
+                }
+              }
+              return {start,end,stop};
+            };
+            for(const day of [shift(d,-1),d]){
+              const b=bounds(day);
+              if(t<b.start||t>=b.stop)continue;
+              const plan=a.plans.find(p=>p.night===key(day));
+              if(!plan)return offScene();
+              if(t>=b.end){
+                const brightness=Number(s.schedule2Brightness);
+                if(!Number.isFinite(brightness))return offScene();
+                if(brightness<=0)return offScene();
+                return {...plan.scene,power:true,brightness:Math.min(100,Math.max(1,Math.round(brightness)))};
+              }
+              return {...plan.scene,power:true};
+            }
+            return offScene();
+          }
+          // JH2_PHASE_POLICY_END
+          JS
+          python3 - "$R" <<'PY'
+          import pathlib,sys
+          r=pathlib.Path(sys.argv[1]);s=(r/'original.js').read_text()
+          helper=(r/'helper.mjs').read_text().replace("from '/app/dist/shared/scheduler.js'","from './shared/scheduler.js'")
+          begin='function aiHomeScene(a,now) {'
+          end='function validateAiHomeAuthority(input) {'
+          old_call='aiScene=aiHomeScene(aiAuthority,now);'
+          new_call='aiScene=aiHomeScene(aiAuthority,now,calendar);'
+          if '// JH2_PHASE_POLICY_BEGIN' in s:
+              a=s.index('// JH2_PHASE_POLICY_BEGIN'); b=s.index('// JH2_PHASE_POLICY_END',a)+len('// JH2_PHASE_POLICY_END')
+              part=helper[helper.index('// JH2_PHASE_POLICY_BEGIN'):].strip()
+              s=s[:a]+part+s[b:]
+              assert new_call in s
+          else:
+              assert s.count(begin)==1 and s.count(end)==1 and s.count(old_call)==1, 'Live source differs; aborting without deployment'
+              a=s.index(begin);b=s.index(end,a)
+              s=s[:a]+helper+'\n'+s[b:]
+              s=s.replace(old_call,new_call,1)
+          (r/'staged.js').write_text(s)
+          PY
+          sudo -n docker run --rm --network none --read-only --entrypoint node --mount "type=bind,source=$R/staged.js,target=/app/dist/server.js,readonly" "$IMAGE" --check /app/dist/server.js
+          cat > "$R/test-tail.mjs" <<'JS'
+          import assert from 'node:assert/strict';
+          function offScene(){return {power:false};}
+          const t=(day,h,m=0)=>phaseUtc(2026,12,day,h,m,'America/New_York');
+          const scene={power:true,brightness:75,effect:'Cycle',speed:3,colors:[0xff0000,0x00ff00]};
+          const a={enabled:true,holdUntil:0,plans:[{night:'2026-12-01',scene},{night:'2026-12-03',scene},{night:'2026-12-05',scene}]};
+          const c={settings:{enabled:true,on:1020,off:1380,schedule2Enabled:true,schedule2End:390,schedule2Brightness:22,whiteOverride1Enabled:true,whiteOverride2Enabled:true}};
+          const f=(d,h,m=0,aa=a,cc=c)=>aiHomeScene(aa,t(d,h,m),cc);
+          assert.equal(f(1,16,59).power,false);
+          assert.deepEqual(f(1,17),scene);
+          assert.equal(f(1,20,59).effect,'Cycle');
+          assert.deepEqual(f(1,21).colors,[0xffffff]);
+          assert.equal(f(1,21,59).brightness,100);
+          assert.deepEqual(f(1,22),scene);
+          assert.equal(f(1,23).brightness,22);
+          assert.equal(f(2,5,59).brightness,22);
+          assert.deepEqual(f(2,6).colors,[0xffffff]);
+          assert.deepEqual(f(4,6).colors,[0xffffff]); // Friday
+          assert.equal(f(6,6).effect,'Cycle'); // Sunday: no morning override
+          assert.equal(f(6,6,30).power,false);
+          assert.equal(f(1,23,0,a,{settings:{...c.settings,schedule2Enabled:false}}).power,false);
+          assert.equal(f(1,21,0,a,{settings:{...c.settings,whiteOverride1Enabled:false}}).effect,'Cycle');
+          assert.equal(f(2,6,0,a,{settings:{...c.settings,whiteOverride2Enabled:false}}).brightness,22);
+          assert.equal(f(1,21,0,{...a,holdUntil:t(2,17)}).power,false);
+          assert.equal(f(1,21,0,a,{settings:{...c.settings,enabled:false}}).power,false);
+          assert.equal(f(1,23,0,a,{settings:{...c.settings,schedule2Brightness:0}}).power,false);
+          assert.equal(f(1,21,0,{...a,enabled:false}),null);
+          const solar={settings:{...c.settings,startAtDusk:true,schedule2EndAtDawn:true}};
+          const dusk=phaseAstronomy(new Date(t(1,12)),42.1507,-78.9452,'America/New_York').duskMs;
+          const dawn=phaseAstronomy(new Date(t(2,12)),42.1507,-78.9452,'America/New_York').dawnMs;
+          assert.equal(aiHomeScene(a,dusk-1,solar).power,false);
+          assert.equal(aiHomeScene(a,dusk,solar).power,true);
+          assert.equal(aiHomeScene(a,dawn,solar).power,false);
+          console.log('PASS: Schedule 1, white override, return to selected effect, Schedule 2 dimming, morning weekday rules, dusk/dawn, disabled schedules and hold.');
+          JS
+          cat "$R/helper.mjs" "$R/test-tail.mjs" > "$R/test.mjs"
+          sudo -n docker run --rm --network none --read-only --entrypoint node --mount "type=bind,source=$R/test.mjs,target=/stage-test.mjs,readonly" "$IMAGE" /stage-test.mjs
+          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
+          test "$(sudo -n docker exec "$C" sha256sum /app/dist/server.js | awk '{print $1}')" = "$(sha256sum "$R/original.js" | awk '{print $1}')"
+          if cmp -s "$R/original.js" "$R/staged.js";then echo 'Schedule repair already installed';exit 0;fi
+          success=0
+          rollback(){
+            if [ "$success" = 1 ];then return;fi
+            set +e
+            sudo -n docker cp "$R/original.js" "$C:/app/dist/server.js"
+            sudo -n docker restart "$C" >/dev/null
+            echo 'Schedule repair rolled back'
+          }
+          trap rollback EXIT
+          sudo -n docker cp "$R/staged.js" "$C:/app/dist/server.js"
+          sudo -n docker exec --user 0 "$C" chmod 644 /app/dist/server.js
+          sudo -n docker restart "$C" >/dev/null
+          for i in $(seq 1 30);do
+            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            if [ "$code" = "$before" ] && [ "$(sudo -n docker inspect --format '{{.State.Running}}' "$C")" = true ];then break;fi
+            sleep 2
+          done
+          test "$code" = "$before"
+          sleep 3
+          for x in "$C" "$G";do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$x")" = true;done
+          test "$(sudo -n docker exec "$C" sha256sum /app/dist/server.js|awk '{print $1}')" = "$(sha256sum "$R/staged.js"|awk '{print $1}')"
+          success=1
+          echo "JH2 SCHEDULE PHASE REPAIR INSTALLED: $R"
+          echo 'Physical light output requires separate verification. No master power or schedule settings were changed.'
