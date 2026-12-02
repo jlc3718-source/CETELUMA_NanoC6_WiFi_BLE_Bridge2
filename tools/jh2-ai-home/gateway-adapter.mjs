@@ -1,5 +1,5 @@
 // Jason Home 2 adapter. The gateway's original scheduler remains the clock.
-import {calendarObservances,scoreArtwork,decodeGif40,animateArt,closeLoop,holidayPalette} from './ai_home_autonomous.mjs';
+import {calendarObservances,scoreArtwork,decodeGif40,animateArt,closeLoop,holidayPalette,holidayCompatible} from './ai_home_autonomous.mjs';
 import {nightBounds,lightingNightDate,resolveNightCandidates} from './night_resolver.mjs';
 import {encode40PNG} from './local_ai.mjs';
 import {createHash} from 'node:crypto';
@@ -92,13 +92,13 @@ export function makeAssetPreparer({db,relay,importPack,packs,vision=null}){
     const excludedIds=new Set([plan.excludeArtworkId,...(plan.excludeArtworkIds||[])].filter(Boolean)),excludedNames=new Set(plan.excludeArtworkNames||[]),excludedShas=new Set([plan.excludeAssetSha,...(plan.excludeAssetShas||[])].filter(Boolean));
     const find=()=>{
       const allowed=a=>!excludedIds.has(a.id)&&!excludedNames.has(a.name)&&!excludedSourceHashes.has(a.sha256);
-      const decorate=a=>{const v=vision?.lookup(a.sha256);if(v?.review==='rejected'||v?.review==='unreadable')return null;if(v&&(v.confirmed||v.confidence==='high'||v.confidence==='medium')){const known=v.holiday!=='Unclassified';return {...a,name:v.label,holiday:known?v.holiday:v.confirmed?'Unclassified':a.holiday,subject:v.label,tags:v.confirmed?[v.label,v.holiday]:[...(a.tags||[]),v.label],category:v.confirmed?'':a.category,visual:v};}return a;};
+      const decorate=a=>{const v=vision?.lookup(a.sha256);if(v?.review==='rejected'||v?.review==='unreadable')return null;if(v&&(v.confirmed||v.confidence==='high'||v.confidence==='medium')){const known=v.holiday!=='Unclassified';return {...a,originalName:a.name,name:v.label,holiday:known?v.holiday:v.confirmed?'Unclassified':a.holiday,subject:v.label,tags:v.confirmed?[v.label,v.holiday]:[...(a.tags||[]),v.label],category:v.confirmed?'':a.category,visual:v};}return a;};
       const factories=factoryCatalog(db).filter(allowed).map(decorate).filter(Boolean);
       const ranked=rankSourceCandidates(plan,[...catalog(db),...stored(),...factories.filter(a=>a.visual&&(a.visual.confirmed||a.visual.confidence==='high'))].filter(allowed).map(decorate).filter(Boolean),used).sort((a,b)=>(b.rank+(b.visual?.confirmed?12:b.visual?.confidence==='high'?5:0))-(a.rank+(a.visual?.confirmed?12:a.visual?.confidence==='high'?5:0)));
       const readBytes=a=>a.library==='SmartDawn'?db.prepare('SELECT gif FROM curtain_factory_gifs WHERE effect_id=?').get(a.effectId)?.gif:a.id.startsWith('ai-')?db.prepare('SELECT gif FROM ai_home_imported_art WHERE id=?').get(a.id)?.gif:db.prepare('SELECT gif FROM curtain_internet_art WHERE id=?').get(a.id)?.gif;
       const selected=[],fingerprints=new Set(excludedSourceHashes);
       const add=(a,bytes,fitRequired=false)=>{
-        if(!bytes||!still())return false;
+        if(!bytes||!still()||!holidayCompatible(plan,a,true))return false;
         try{
           const hash=createHash('sha256').update(bytes).digest('hex');
           if(fingerprints.has(hash)||vision?.lookup(hash)?.review==='rejected')return false;
@@ -118,7 +118,7 @@ export function makeAssetPreparer({db,relay,importPack,packs,vision=null}){
       }
       // Search all unused factory patterns by the real frame palette. Use a
       // compatible pattern as a second segment, never an unrelated scene.
-      const factory=factories.filter(a=>a.category==='pattern'||!holidayPalette(plan));
+      const factory=factories.filter(a=>holidayCompatible(plan,a,true)&&(a.category==='pattern'||!holidayPalette(plan)));
       const compatible=[];
       for(const a of factory){
         if(!still())break;
@@ -158,7 +158,7 @@ export function makeAssetPreparer({db,relay,importPack,packs,vision=null}){
     if(!parts.length&&still()){
       try{
         const a=await commonsSearch(plan,still);
-        if(a&&still()&&!excludedIds.has(a.id)&&!excludedNames.has(a.name)&&!excludedSourceHashes.has(createHash('sha256').update(a.gif).digest('hex'))){
+        if(a&&still()&&holidayCompatible(plan,a,true)&&!excludedIds.has(a.id)&&!excludedNames.has(a.name)&&!excludedSourceHashes.has(createHash('sha256').update(a.gif).digest('hex'))){
           db.prepare('INSERT OR IGNORE INTO ai_home_imported_art VALUES(?,?,?,?,?,?,?,?)').run(a.id,a.name,a.url,a.license,a.author,a.gif,plan.event,Date.now());
           parts=[a.part];names=[a.name];ids=[a.id];sourceHashes=[createHash('sha256').update(a.gif).digest('hex')];libraries=['Internet Art'];origin='Automatically imported Wikimedia Commons · '+a.license+(a.author?' · '+a.author:'');
         }
@@ -183,6 +183,6 @@ export function makeAssetPreparer({db,relay,importPack,packs,vision=null}){
       }catch(e){result=null;lastError=e}
     }
     if(!result)throw lastError||Error('Curtain animation could not be compiled');
-    return {sha256:result.sha256,name:names.join(' / '),source:origin,id:ids[0],ids,sourceHashes,libraries,catalogVersion:3,preview:'data:image/png;base64,'+encode40PNG(Buffer.from(finalFrames[0],'base64')).toString('base64'),animationPreview:finalFrames.map(f=>'data:image/png;base64,'+encode40PNG(Buffer.from(f,'base64')).toString('base64')),animationDelays:finalTimes};
+    return {sha256:result.sha256,name:names.join(' / '),source:origin,id:ids[0],ids,sourceHashes,libraries,catalogVersion:4,preview:'data:image/png;base64,'+encode40PNG(Buffer.from(finalFrames[0],'base64')).toString('base64'),animationPreview:finalFrames.map(f=>'data:image/png;base64,'+encode40PNG(Buffer.from(f,'base64')).toString('base64')),animationDelays:finalTimes};
   };
 }
