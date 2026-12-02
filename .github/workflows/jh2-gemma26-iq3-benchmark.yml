@@ -1,4 +1,4 @@
-name: JH2 isolated Gemma 26B IQ3 benchmark
+name: JH2 isolated Gemma 26B IQ3 vision benchmark
 on:
   workflow_dispatch:
   push:
@@ -13,14 +13,14 @@ jobs:
   benchmark:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 35
+    timeout-minutes: 50
     steps:
       - name: Read host capacity and qualify candidate without changing production
         shell: bash
         run: |
           set -euo pipefail
           C=jh2-ai-llm
-          M=batiai/gemma4-26b:iq3
+          M=mannix/gemma4-26b-agentic:vision-IQ3_XXS
           grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
           swapon --show
           zramctl || true
@@ -30,7 +30,7 @@ jobs:
           sudo -n docker exec "$C" ollama list
           sudo -n docker exec "$C" ollama ps
           disk=$(df -Pm / | awk 'NR==2{print $4}')
-          test "$disk" -ge 22000
+          test "$disk" -ge 26000
           timeout 1200 sudo -n docker exec "$C" ollama pull "$M"
           sudo -n docker exec "$C" ollama show "$M"
           avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
@@ -62,9 +62,10 @@ jobs:
                       subprocess.run(['sudo','-n','docker','exec','jh2-ai-llm','ollama','stop',model],timeout=20,check=False)
                       return
           t=threading.Thread(target=watchdog,daemon=True);t.start()
-          def generate(prompt, fmt=None):
+          def generate(prompt, fmt=None, images=None):
               payload={'model':model,'prompt':prompt,'stream':False,'keep_alive':'2m','think':False,'options':{'num_ctx':4096,'num_thread':2,'num_predict':256,'temperature':0}}
               if fmt:payload['format']=fmt
+              if images:payload['images']=images
               req=urllib.request.Request('http://127.0.0.1:11434/api/generate',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
               with urllib.request.urlopen(req,timeout=360) as res:d=json.load(res)
               assert not failed.is_set(), 'Memory safety abort'
@@ -78,6 +79,31 @@ jobs:
               d=generate('Return a JSON object with answer: What is 17 multiplied by 19?', 'json')
               assert str(json.loads(d['response']).get('answer'))=='323'
               print('TEXT BENCHMARK PASSED',flush=True)
+              # Create two distinct 40x40 LED-style test images, with no labels in the prompt.
+              import base64, struct, zlib
+              def png(shape):
+                  def pixel(x,y):
+                      if shape=='tree':
+                          if 32<=y<=36 and 18<=x<=22:return (130,75,20)
+                          for top,bottom,half in [(5,17,9),(12,25,13),(19,32,17)]:
+                              if top<=y<=bottom and abs(x-20)<=half*(y-top)/(bottom-top):return (0,230,30)
+                      else:
+                          if ((x-13)**2+(y-15)**2<=56 or (x-27)**2+(y-15)**2<=56 or (x-20)**2+(y-24)**2<=56):return (255,0,0)
+                          if 18<=y<=37 and abs(x-20)<=2:return (0,180,30)
+                      return (0,0,0)
+                  def chunk(kind,data):
+                      return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
+                  # nearest-neighbor upscale to 240x240, matching application frames
+                  raw=b''.join(b'\x00'+bytes(v for x in range(240) for v in pixel(x//6,y//6)) for y in range(240))
+                  data=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',240,240,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b'')
+                  return base64.b64encode(data).decode()
+              for shape,accepted in [('tree',('tree',)),('flower',('flower','clover','shamrock','plant'))]:
+                  d=generate('Identify the main visible object and dominant color in this pixel art image. Return JSON with object and color.', 'json', [png(shape)])
+                  answer=json.loads(d['response'])
+                  assert any(x in str(answer.get('object','')).lower() for x in accepted),str(answer)
+                  expected='green' if shape=='tree' else 'red'
+                  assert expected in str(answer.get('color','')).lower(),str(answer)
+              print('VISION BENCHMARK PASSED',flush=True)
           finally:
               stop.set();t.join(3)
               print('Minimum available RAM MiB',minimum[0],flush=True)
