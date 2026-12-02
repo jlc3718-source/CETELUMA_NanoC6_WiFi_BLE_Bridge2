@@ -49,6 +49,7 @@ export function validatedPlan(p,context){
   const event=context.candidates.find(c=>c.id===p.eventId),palette=coordinatedPalette(event,p.colors.map(x=>x.toLowerCase()));
   const colors=p.pattern==='Mirror'?[...palette,...palette.slice(0,-1).reverse()].slice(0,8):p.pattern==='Bands'?palette.flatMap(x=>[x,x]).slice(0,8):p.pattern==='Alternating'?[...palette,...palette].slice(0,8):palette;
   const subject=clean(p.subject,100),motion=clean(p.motion,100),reason=clean(p.explanation,250);
+  if(!holidayCompatible({event:event.name},{name:subject,subject:p.theme}))throw fail('Off-season creative subject rejected',422);
   if(!subject||!motion||!reason)throw fail('Incomplete AI creative plan',422);
   return {night:context.night,start:context.start,end:context.end,eventId:event.id,event:event.name,theme:clean(p.theme,80)||event.name,colors:palette,pattern:p.pattern,effect:p.effect,speed:p.speed,subject,motion,explanation:holidayPalette(event)?'Holiday-coordinated palette: '+palette.join(', ')+'. '+motion+'.':reason,
     scene:{power:true,brightness:clamp(Math.round(Number(context.brightness)||70),1,100),effect:p.effect,speed:p.speed,colors:colors.map(x=>parseInt(x.slice(1),16))}};
@@ -82,9 +83,18 @@ export async function creativePlan(context,model=createLocalAI({url:'http://127.
   const r=await model.completion({messages:[{role:'system',content:prompt},{role:'user',content:contextText}],response_format:{type:'json_schema',json_schema:{schema}},max_completion_tokens:380});
   return validatedPlan(JSON.parse(r.choices[0].message.content),{...context,candidates});
 }
+export function holidayKeys(value){
+ const t=String(value||'').toLowerCase().replace(/[’']/g,'').replace(/[_-]/g,' ');
+ return Object.entries({christmas:/\b(?:christmas|xmas|santa|reindeer)\b/,mother:/\bmothers?\s*day\b/,father:/\bfathers?\s*day\b/,easter:/\beaster\b/,halloween:/\bhalloween\b/,thanksgiving:/\bthanksgiving\b/,valentine:/\bvalentines?\b/,patrick:/\bpatrick\b/,newyear:/\bnew\s*year\b/,independence:/\b(?:independence day|fourth of july)\b/,memorial:/\bmemorial day\b/,veterans:/\bveterans? day\b/,labor:/\blabou?r day\b/,hanukkah:/\b(?:hanukkah|chanukah)\b/,kwanzaa:/\bkwanzaa\b/,breast:/\b(?:breast cancer|pink ribbon)\b/,earth:/\bearth day\b/,juneteenth:/\bjuneteenth\b/}).filter(([,re])=>re.test(t)).map(([k])=>k);
+}
+export function holidayCompatible(plan,asset,requireMatch=false){
+ const expected=holidayKeys(plan.event||plan.name||'');
+ const actual=holidayKeys([asset.name,asset.holiday,asset.subject,asset.category,asset.originalName,asset.visual?.holiday,asset.visual?.label,...(asset.tags||[])].join(' '));
+ return actual.every(k=>expected.includes(k))&&(!requireMatch||!expected.length||expected.some(k=>actual.includes(k)));
+}
 export function scoreArtwork(plan,items){
   const words=new Set((plan.event+' '+plan.subject).toLowerCase().split(/[^a-z]+/).filter(x=>x.length>3&&!['with','from','and','glowing','animated','season','month'].includes(x)));
-  return items.map(a=>{
+  return items.filter(a=>holidayCompatible(plan,a,true)).map(a=>{
     const text=[a.name,a.holiday,a.subject,a.category,...(Array.isArray(a.tags)?a.tags:[])].join(' ').toLowerCase();
     const score=[...words].reduce((n,w)=>n+(text.includes(w)?(String(a.name).toLowerCase().includes(w)?8:4):0),0);
     return {...a,score};
@@ -172,7 +182,7 @@ export function closeLoop(parts){
 export function allowedCurtainPlan(p){
   const forbiddenId=x=>/^factory-(?:5[1-9]|[6-9]\d|\d{3,})$/i.test(String(x||''));
   const forbiddenName=x=>/\bSmartDawn\s+E[-\s]?(?:5[1-9]|[6-9]\d|\d{3,})\b/i.test(String(x||''));
-  return !!p&&!forbiddenName(p.artwork)&&![p.artworkId,...(p.artworkIds||[])].some(forbiddenId);
+  return !!p&&(!p.assetSha||p.catalogVersion===4)&&(!p.event||holidayCompatible(p,{name:p.artwork,subject:p.subject,category:p.theme}))&&!forbiddenName(p.artwork)&&![p.artworkId,...(p.artworkIds||[])].some(forbiddenId);
 }
 export function createAutonomous({read,write,context,prepare,publish,planAllowed=allowedCurtainPlan,model=createLocalAI({url:'http://127.0.0.1:11434'}),clock=Date.now}){
   let busy=false,chain=Promise.resolve();const retry=new Map();
@@ -201,7 +211,7 @@ export function createAutonomous({read,write,context,prepare,publish,planAllowed
       const pending=state().regenerate||{};
       // Keep the earliest occurrence, automatically repair later duplicate animations.
       const seen=new Set(),duplicates=new Set();
-      for(const c of window){const p=state().plans.find(p=>same(p,c));if(!p)continue;if(seen.has(p.assetSha)||!pertinentPalette(p,p.colors)||p.catalogVersion!==3)duplicates.add(c.night);seen.add(p.assetSha);}
+      for(const c of window){const p=state().plans.find(p=>same(p,c));if(!p)continue;if(seen.has(p.assetSha)||!pertinentPalette(p,p.colors)||p.catalogVersion!==4)duplicates.add(c.night);seen.add(p.assetSha);}
       const ctx=window.find(c=>pending[c.night]&&(retry.get(c.night)||0)<=clock())||window.find(c=>duplicates.has(c.night)&&(retry.get(c.night)||0)<=clock())||window.find(c=>!state().plans.some(p=>same(p,c))&&(retry.get(c.night)||0)<=clock());
       if(!ctx){const ready=window.every(c=>state().plans.some(p=>same(p,c))&&!pending[c.night]&&!duplicates.has(c.night));if(ready)update({status:'Seven-day shows ready',lastError:null});return}
       const generation=pending[ctx.night]||0,old=state().plans.find(p=>p.night===ctx.night),replacing=!!generation||duplicates.has(ctx.night);
@@ -223,12 +233,12 @@ export function createAutonomous({read,write,context,prepare,publish,planAllowed
         if(!still())return;
         if(!/^[a-f0-9]{64}$/.test(asset?.sha256||'')||!Array.isArray(asset.animationPreview)||asset.animationPreview.length<2)throw fail('Validated animated curtain preview is not available',422);
         if(excludedShas.includes(asset.sha256))throw Error('AI selected a previously used curtain animation; retrying');
-        if(!planAllowed({artwork:asset.name,artworkId:asset.id,artworkIds:asset.ids,sourceHashes:asset.sourceHashes}))throw Error('Excluded factory screen test rejected before publication');
+        if(!planAllowed({...plan,artwork:asset.name,artworkId:asset.id,artworkIds:asset.ids,sourceHashes:asset.sourceHashes}))throw Error('Excluded factory screen test rejected before publication');
         await serial(async()=>{
           if(!still())return;
           const latest=state(),requests={...latest.regenerate};delete requests[ctx.night];
           const allowed=new Set(window.map(c=>c.night));
-          const plans=[...latest.plans.filter(p=>p.night!==ctx.night&&allowed.has(p.night)),{...plan,assetSha:asset.sha256,artwork:asset.name,artSource:asset.source,artworkId:asset.id||null,artworkIds:asset.ids||[asset.id].filter(Boolean),sourceHashes:asset.sourceHashes||[],libraries:asset.libraries||[],catalogVersion:asset.catalogVersion||3,preview:asset.preview||null,animationPreview:asset.animationPreview,animationDelays:asset.animationDelays}].sort((a,b)=>a.start-b.start);
+          const plans=[...latest.plans.filter(p=>p.night!==ctx.night&&allowed.has(p.night)),{...plan,assetSha:asset.sha256,artwork:asset.name,artSource:asset.source,artworkId:asset.id||null,artworkIds:asset.ids||[asset.id].filter(Boolean),sourceHashes:asset.sourceHashes||[],libraries:asset.libraries||[],catalogVersion:asset.catalogVersion||4,preview:asset.preview||null,animationPreview:asset.animationPreview,animationDelays:asset.animationDelays}].sort((a,b)=>a.start-b.start);
           const n=update({plans,regenerate:requests,revision:latest.revision+1,status:'Prepared '+ctx.night,lastError:null});await deliver(n);
         });
         retry.delete(ctx.night);
