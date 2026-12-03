@@ -1,0 +1,29 @@
+name: JH2 Llama 3.2 Vision original preload diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-llama32-preload-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  read-original-logs:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 5
+    steps:
+      - name: Read only Ollama and kernel logs from original failure window
+        shell: bash
+        run: |
+          set -euo pipefail
+          SINCE=2026-12-03T04:33:05Z
+          UNTIL=2026-12-03T04:33:25Z
+          sudo -n docker ps -a --format '{{.Names}}' | grep -E '^jh2-ai-llm($|-version-backup-)' | while IFS= read -r container; do
+            echo "Container: $container"
+            sudo -n docker inspect --format 'Created={{.Created}} Image={{.Config.Image}} OOMKilled={{.State.OOMKilled}}' "$container"
+            sudo -n docker logs --since "$SINCE" --until "$UNTIL" --timestamps "$container" 2>&1 | head -c 24000 || true
+            echo
+          done
+          echo 'Kernel OOM/runner messages in original failure window:'
+          sudo -n journalctl -k --since '2026-12-03 04:33:05 UTC' --until '2026-12-03 04:33:25 UTC' --no-pager 2>/dev/null | grep -Ei 'oom|out of memory|killed process|segfault|illegal instruction|trap|llama|ollama' | head -80 || true
+          echo 'Read-only diagnosis completed; no model loaded or service modified.'
