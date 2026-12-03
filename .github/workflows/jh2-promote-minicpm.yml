@@ -1,0 +1,188 @@
+name: JH2 promote MiniCPM and rescan complete saved artwork library
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-promote-minicpm.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  promote:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install and qualify MiniCPM as the sole active model
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          G=jason-home-2-web
+          SRC="$GITHUB_WORKSPACE/tools/jh2-ai-home"
+          R="$(mktemp -d "$HOME/jh2-minicpm-release.XXXXXXXX")"
+          B="$R/backup"; S="$R/stage"
+          mkdir -p "$B/web" "$S/web"
+          printf 'RELEASE_DIR=%s\n' "$R" >> "$GITHUB_ENV"
+          files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/ai-home.js)
+          for f in "${files[@]}";do sudo -n docker cp "$G:/app/$f" "$B/$f";done
+          sudo -n docker cp "$G:/app/curtain_asset.mjs" "$S/curtain_asset.mjs"
+          sudo -n chown -R "$(id -u):$(id -g)" "$R"
+          cp -a "$B/." "$S/"
+          python3 "$SRC/promote-minicpm.py" "$S" "$SRC"
+          IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$G")"
+          NODE="$(sudo -n docker exec "$G" sh -c 'command -v node')"
+          test "$(df -Pm / | awk 'NR==2{print $4}')" -ge 12000
+          curl -fsS --max-time 10 http://127.0.0.1:11434/api/version | python3 -c 'import sys,json;v=json.load(sys.stdin)["version"];assert tuple(map(int,v.split("-")[0].split(".")[:3])) >= (0,40,15);print("Runtime",v)'
+          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null
+          timeout 1500 sudo -n docker exec jh2-ai-llm ollama pull minicpm-v4.6:1b
+          sudo -n docker exec jh2-ai-llm ollama show minicpm-v4.6:1b
+          # The old model stays installed solely for a rollback; no old inference is routed after activation.
+          timeout 30 sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true
+          for f in "${files[@]}";do sudo -n docker run --rm --network none --read-only --user 0:0 --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" --check "/stage/$f";done
+          # Read only the existing curtain DB through the application's own open file handles.
+          cat > "$R/db-helper.mjs" <<'NODEJS'
+          import fs from 'node:fs';
+          import {DatabaseSync} from 'node:sqlite';
+          export function openLibrary(){
+            const paths=new Set();
+            for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{
+              for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{
+                const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);
+                if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p);
+              }catch{}
+            }catch{}
+            for(const p of paths){let db;try{db=new DatabaseSync(p,{readOnly:true});if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get())return db;}catch{}db?.close();}
+            throw Error('Curtain library database not found');
+          }
+          NODEJS
+          sudo -n docker cp "$R/db-helper.mjs" "$G:/tmp/jh2-minicpm-db-helper.mjs"
+          sudo -n docker exec -i "$G" node --input-type=module > "$S/real-examples.json" <<'NODEJS'
+          import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
+          import {decodeGif40} from '/app/ai_home_autonomous.mjs';
+          import {singleFrameImage} from '/app/ai_home_vision_review.mjs';
+          const db=openLibrary(),examples=[];
+          for(const [expected,pattern] of [['Pot of gold','%pot%gold%'],['Shamrock','%animated clover%'],['Christmas tree','%christmas tree%']]){
+            const rows=db.prepare("SELECT gif FROM curtain_internet_art WHERE kind='gif' AND frame_count>1 AND lower(name) LIKE ? LIMIT 16").all(pattern);
+            for(const row of rows)try{examples.push({expected,image:singleFrameImage(decodeGif40(row.gif,8).frames).toString('base64')});break}catch{}
+          }
+          console.log(JSON.stringify(examples));db.close();
+          NODEJS
+          sudo -n docker exec -i "$G" node --input-type=module > "$R/vision-before.jsonl" <<'NODEJS'
+          import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
+          const db=openLibrary();
+          if(db.prepare("SELECT 1 FROM sqlite_master WHERE name='ai_home_vision_v1'").get())for(const row of db.prepare('SELECT * FROM ai_home_vision_v1').iterate())console.log(JSON.stringify(row));
+          db.close();
+          NODEJS
+          cat > "$S/qualify.mjs" <<'NODEJS'
+          import fs from 'node:fs';
+          import assert from 'node:assert/strict';
+          import {createLocalAI,render40} from './local_ai.mjs';
+          import {creativePlan,animateArt,closeLoop,calendarObservances,pertinentPalette} from './ai_home_autonomous.mjs';
+          import {compileAssetAsync} from './curtain_asset.mjs';
+          import {seeAnimation,visionModel,preferredPlanningModel,gemmaRequest} from './ai_home_vision_review.mjs';
+          const MODEL='minicpm-v4.6:1b';
+          assert.equal(visionModel(),MODEL);assert.equal(preferredPlanningModel(),MODEL);
+          const model=createLocalAI({url:'http://127.0.0.1:11434',model:MODEL,request:gemmaRequest});
+          assert.equal((await model.status()).ok,true);
+          const examples=JSON.parse(fs.readFileSync('/stage/real-examples.json','utf8'));
+          assert.ok(examples.length>=2,'At least two real curtain examples required');
+          let matched=0;
+          for(const e of examples){
+            const t=Date.now(),v=await seeAnimation(Buffer.from(e.image,'base64'),{},MODEL);
+            const hit=v.label.toLowerCase()===e.expected.toLowerCase();
+            if(hit)matched++;
+            console.log('REAL_CURTAIN_TEST',JSON.stringify({expected:e.expected,label:v.label,match:hit,seconds:(Date.now()-t)/1000}));
+            assert.equal(v.visualModel,MODEL);assert.equal(v.visualValid,true);
+          }
+          assert.ok(matched>=2,'MiniCPM must correctly identify at least two real curtain images');
+          const t=Date.now(),r=await model.chat({message:'Reply with the word ready.'});
+          assert.equal(r.model,MODEL);assert.ok(/\bready\b/i.test(r.reply));console.log('CHAT_QUALIFIED',Math.round((Date.now()-t)/1000),'seconds');
+          const ctx={night:'2026-12-03',start:Date.UTC(2026,11,3,22),end:Date.UTC(2026,11,4,11),brightness:65,candidates:calendarObservances({year:2026,month:12,day:3})};
+          let plan;
+          for(let i=0;i<2;i++)try{plan=await creativePlan(ctx,model);assert.ok(pertinentPalette(plan,plan.colors));break}catch(e){console.log('Planning qualification attempt',i+1,e.message);if(i===1)throw e}
+          assert.ok(plan.subject&&plan.colors.length>=2);console.log('PLANNING_QUALIFIED',JSON.stringify({event:plan.event,subject:plan.subject,effect:plan.effect,pattern:plan.pattern,colors:plan.colors}));
+          let art;
+          for(const prompt of ['A recognizable Christmas tree centered on black 40x40 pixel art','A green Christmas tree made of three green triangular layers with a brown trunk and yellow star on a black background']){
+            art=await model.art({prompt});if(art.sourceKind==='model')break;
+          }
+          assert.equal(art.sourceKind,'model','Template fallback does not qualify as AI-generated artwork');
+          assert.equal(art.sourceModel,MODEL);
+          const pixels=render40(art.scene);
+          let lit=0;for(let i=0;i<pixels.length;i+=4)if(Math.max(pixels[i],pixels[i+1],pixels[i+2])>40)lit++;
+          assert.ok(lit>40&&lit<1500,'Artwork must have visible foreground and background');
+          const encoded=await compileAssetAsync(closeLoop([animateArt(art.scene,plan)]));
+          assert.ok(encoded.frames<=24&&encoded.bytes.length<=102400);
+          console.log('ART_AND_NANO_QUALIFIED',JSON.stringify({model:art.sourceModel,shapes:art.scene.shapes.length,lit,frames:encoded.frames,bytes:encoded.bytes.length}));
+          process.exit(0);
+          NODEJS
+          # Preserve the live production model and DB if qualification fails.
+          timeout --kill-after=30 1500 sudo -n docker run --rm --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --user 0:0 --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" /stage/qualify.mjs
+          printf '%s\n' "MiniCPM passed real artwork, chat, planning, art generation and Nano compilation." >> "$GITHUB_STEP_SUMMARY"
+      - name: Activate MiniCPM and verify application with rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=jason-home-2-web; R="$RELEASE_DIR"; B="$R/backup"; S="$R/stage"
+          files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/ai-home.js)
+          for f in "${files[@]}";do test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$B/$f"|awk '{print $1}')";done
+          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
+          success=0
+          rollback(){
+            if [ "$success" = 1 ];then return;fi
+            set +e
+            echo 'Rolling back to original JH2 source files.'
+            for f in "${files[@]}";do sudo -n docker cp "$B/$f" "$G:/app/$f";done
+            sudo -n docker restart "$G" >/dev/null
+            sudo -n docker exec jh2-ai-llm ollama stop minicpm-v4.6:1b >/dev/null 2>&1 || true
+            echo "Previous classifications retained in private backup $R/vision-before.jsonl"
+          }
+          trap rollback EXIT
+          for f in "${files[@]}";do sudo -n docker cp "$S/$f" "$G:/app/$f";sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f";done
+          sudo -n docker restart "$G" >/dev/null
+          for i in $(seq 1 45);do
+            code="$(curl -sS --max-time 4 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            if [ "$code" = "$before" ];then break;fi
+            sleep 2
+          done
+          test "$code" = "$before"
+          for f in "${files[@]}";do test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$S/$f"|awk '{print $1}')";done
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";import {createLocalAI} from "/app/local_ai.mjs";if(visionModel()!=="minicpm-v4.6:1b"||preferredPlanningModel()!==visionModel()||createLocalAI().model!==visionModel())process.exit(1);console.log("MINICPM_ONLY_MODEL_VERIFIED",visionModel())'
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          timeout 30 sudo -n docker exec jh2-ai-llm ollama stop gemma4:12b >/dev/null 2>&1 || true
+          success=1
+          echo 'MINICPM PRODUCTION ACTIVATED: all local AI routes and vision classifier use minicpm-v4.6:1b.'
+          printf '%s\n' "MiniCPM production activated. Old Gemma is unloaded and retained only for rollback." >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify rescan has begun and report library inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=jason-home-2-web; R="$RELEASE_DIR"
+          cat > "$R/scan-status.mjs" <<'NODEJS'
+          import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
+          import {createVisionReview} from '/app/ai_home_vision_review.mjs';
+          const db=openLibrary();
+          const v=createVisionReview({db}).status();
+          const report={model:v.model,total:v.total,scanned:v.scanned,visuallyClassified:v.visionAnalyzed,remaining:v.awaitingVision,confirmed:v.confirmed,unreadable:v.unreadable,pending:v.pending};
+          console.log(JSON.stringify(report));db.close();
+          NODEJS
+          sudo -n docker cp "$R/scan-status.mjs" "$G:/tmp/jh2-minicpm-scan-status.mjs"
+          for i in $(seq 1 18);do
+            status="$(sudo -n docker exec "$G" node /tmp/jh2-minicpm-scan-status.mjs)"
+            echo "LIBRARY_SCAN_STATUS $status"
+            if python3 -c 'import json,sys;d=json.loads(sys.argv[1]);assert d["model"]=="minicpm-v4.6:1b" and (d["scanned"]>0 or d["total"]==0)' "$status";then break;fi
+            sleep 10
+          done
+          echo "$status" > "$R/scan-status.json"
+          python3 -c 'import json,sys;d=json.loads(sys.argv[1]);assert d["model"]=="minicpm-v4.6:1b" and (d["scanned"]>0 or d["total"]==0), "No new classification observed; inspect live service logs"' "$status"
+          printf 'Library rescan snapshot: %s\n' "$status" >> "$GITHUB_STEP_SUMMARY"
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home-2-web jason-home jh2-ai-llm
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+          echo "Private release backup retained: $R"
