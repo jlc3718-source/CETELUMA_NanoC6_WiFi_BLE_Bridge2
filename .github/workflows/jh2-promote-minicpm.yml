@@ -55,20 +55,36 @@ jobs:
           import {resolve} from 'node:path';
           import {DatabaseSync} from 'node:sqlite';
           export function openLibrary(){
-            const paths=new Set([resolve(process.env.JH2_DATA_DIR||'/app/data','jason-home-2.sqlite'),'/app/data/jason-home-2.sqlite']);
+            const paths=new Set([resolve(process.env.JH2_DATA_DIR||'./data','jason-home-2.sqlite'),'/app/data/jason-home-2.sqlite']);
             for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{
+              const cwd=fs.readlinkSync('/proc/'+pid+'/cwd');
+              paths.add(resolve(cwd,process.env.JH2_DATA_DIR||'data','jason-home-2.sqlite'));
               for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{
                 const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);
-                if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p);
+                if(p.startsWith('/')&&p.endsWith('/jason-home-2.sqlite'))paths.add(p);
               }catch{}
             }catch{}
-            for(const p of paths){let db;try{if(!fs.existsSync(p))continue;db=new DatabaseSync(p,{readOnly:true});if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get())return db;}catch{}db?.close();}
-            throw Error('Curtain library database not found');
+            const failures=new Map();
+            for(let attempt=0;attempt<12;attempt++){
+              for(const p of paths){let db;try{
+                if(!fs.existsSync(p))continue;
+                db=new DatabaseSync(p,{readOnly:true,timeout:5000});
+                db.exec('PRAGMA busy_timeout=5000');
+                if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get()){
+                  console.error('Library database opened read-only');
+                  return db;
+                }
+                failures.set(p,'Library table missing');
+              }catch(e){failures.set(p,String(e.code||'')+' '+e.message)}db?.close();}
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,500);
+            }
+            console.error('Library database diagnostics:',JSON.stringify({configuredPath:[...paths][0],existing:[...paths].filter(p=>fs.existsSync(p)),failures:[...failures]}));
+            throw Error('Curtain library database not accessible');
           }
           NODEJS
           sudo -n docker cp "$R/db-helper.mjs" "$G:/tmp/jh2-minicpm-db-helper.mjs"
           sudo -n docker exec -u 0 "$G" chmod 644 "/tmp/jh2-minicpm-db-helper.mjs"
-          sudo -n docker exec -i "$G" node --input-type=module > "$S/real-examples.json" <<'NODEJS'
+          sudo -n docker exec -u 0 -i "$G" node --input-type=module > "$S/real-examples.json" <<'NODEJS'
           import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
           import {decodeGif40} from '/app/ai_home_autonomous.mjs';
           import {singleFrameImage} from '/app/ai_home_vision_review.mjs';
@@ -80,7 +96,7 @@ jobs:
           }
           console.log(JSON.stringify(examples));db.close();
           NODEJS
-          sudo -n docker exec -i "$G" node --input-type=module > "$R/vision-before.jsonl" <<'NODEJS'
+          sudo -n docker exec -u 0 -i "$G" node --input-type=module > "$R/vision-before.jsonl" <<'NODEJS'
           import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
           const db=openLibrary();
           if(db.prepare("SELECT 1 FROM sqlite_master WHERE name='ai_home_vision_v1'").get())for(const row of db.prepare('SELECT * FROM ai_home_vision_v1').iterate())console.log(JSON.stringify(row));
@@ -192,7 +208,7 @@ jobs:
           sudo -n docker cp "$R/scan-status.mjs" "$G:/tmp/jh2-minicpm-scan-status.mjs"
           sudo -n docker exec -u 0 "$G" chmod 644 "/tmp/jh2-minicpm-scan-status.mjs"
           for i in $(seq 1 18);do
-            status="$(sudo -n docker exec "$G" node /tmp/jh2-minicpm-scan-status.mjs)"
+            status="$(sudo -n docker exec -u 0 "$G" node /tmp/jh2-minicpm-scan-status.mjs)"
             echo "LIBRARY_SCAN_STATUS $status"
             if python3 -c 'import json,sys;d=json.loads(sys.argv[1]);assert d["model"]=="minicpm-v4.6:1b" and (d["scanned"]>0 or d["total"]==0)' "$status";then break;fi
             sleep 10
