@@ -1,0 +1,41 @@
+import pathlib,sys,re
+root=pathlib.Path(sys.argv[1]); repo=pathlib.Path(sys.argv[2]); MODEL='minicpm-v4.6:1b'
+def read(name):return (root/name).read_text()
+def save(name,s):(root/name).write_text(s)
+def replace(s,a,b,name):
+    if s.count(a)!=1:raise RuntimeError(f'{name}: expected one anchor {a[:100]}')
+    return s.replace(a,b,1)
+# Work from exact production files, not old complete application snapshots.
+v=(repo/'minicpm-vision-review.mjs').read_text()
+save('ai_home_vision_review.mjs',v)
+n='ai_home_autonomous.mjs';s=read(n)
+s=replace(s,'export function decodeGif40(input,maxFrames=12){','export function decodeGif40(input,maxFrames=12,allowStill=false){',n)
+s=replace(s,'if(!terminated||frames.length<2)','if(!terminated||frames.length<(allowStill?1:2))',n)
+save(n,s)
+n='ai_home_gateway_authority.mjs';s=read(n)
+s=replace(s,"const fallback=createLocalAI({url:'http://127.0.0.1:11434'});","",n)
+s=s.replace('gemma4:12b',MODEL)
+s=replace(s,"const primary=()=>preferredPlanningModel()==='"+MODEL+"'?gemma:fallback;","const primary=()=>gemma;",n)
+s=replace(s,"return {tick:async()=>{","return {scan:()=>vision.tick(),tick:async()=>{",n)
+save(n,s)
+n='local_ai.mjs';s=read(n)
+s=re.sub(r"model=process\.env\.JH2_LOCAL_AI_MODEL\|\|'[^']+'",f"model='{MODEL}'",s,count=1)
+if f"model='{MODEL}'" not in s:raise RuntimeError('Local model default not patched')
+save(n,s)
+n='server.mjs';s=read(n)
+s=replace(s,'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";','import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";\nimport {gemmaRequest as jh2PrimaryInference} from "./ai_home_vision_review.mjs";',n)
+s,k=re.subn(r'^const localAI=createLocalAI\([^\n]+\);$', 'const localAI=createLocalAI({url:"http://127.0.0.1:11434",model:"'+MODEL+'",request:jh2PrimaryInference});',s,count=1,flags=re.M)
+if k!=1:raise RuntimeError('Local AI routing anchor missing')
+s=replace(s,'const scheduleOffGuardTimer=setInterval(()=>{void jh2AiHome().tick().catch(()=>{});void scheduleOffGuardTick();},60000);','const scheduleOffGuardTimer=setInterval(()=>{void jh2AiHome().tick().catch(()=>{});void scheduleOffGuardTick();},60000);\nconst miniCPMLibraryScan=setInterval(()=>void jh2AiHome().scan().catch(e=>console.error("[AI-HOME-VISION]",e.message)),2000);miniCPMLibraryScan.unref();',n)
+# Keep live status model tied to both planner and visual classifier.
+s=s.replace('analyzed:num(v.analyzed),total:num(v.total)','analyzed:num(v.scanned??v.analyzed),visionAnalyzed:num(v.visionAnalyzed),total:num(v.total)')
+save(n,s)
+n='web/ai-home.js';s=read(n)
+s=replace(s,"v.analyzed+' / '+v.total+' analyzed", "(v.scanned??v.analyzed)+' / '+v.total+' reevaluated · '+(v.visionAnalyzed??v.analyzed)+' visually classified · '+(v.model||'MiniCPM')+'",n)
+s=s.replace('Clear filename/catalog matches are classified automatically; visual recognition runs independently.','MiniCPM reevaluates actual image pixels and cross-checks filenames. Manual confirmations and exclusions are retained.')
+save(n,s)
+# No previous model may remain selected in the modified inference paths.
+for n in ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','local_ai.mjs']:
+    s=read(n)
+    if 'gemma4:12b' in s:raise RuntimeError('Old model still selected in '+n)
+print('Staged full MiniCPM replacement and version-5 library rescan.')
