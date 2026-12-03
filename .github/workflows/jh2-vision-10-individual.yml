@@ -8,7 +8,7 @@ permissions:
   contents: read
 concurrency:
   group: jh2-ai-home-production
-  cancel-in-progress: ${{ github.run_number == 1 }}
+  cancel-in-progress: ${{ github.run_number <= 2 }}
 jobs:
   benchmark:
     name: "${{ matrix.name }}"
@@ -121,7 +121,7 @@ jobs:
             index: '33'
     env:
       MODEL: "${{ matrix.model }}"
-      RESULT_DIR: "${{ runner.temp }}/jh2-vision-${{ github.run_id }}-${{ matrix.index }}"
+      TEST_INDEX: "${{ matrix.index }}"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -132,6 +132,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          RESULT_DIR="$RUNNER_TEMP/jh2-vision-$GITHUB_RUN_ID-$TEST_INDEX"
+          printf 'RESULT_DIR=%s\n' "$RESULT_DIR" >> "$GITHUB_ENV"
           mkdir -p "$RESULT_DIR"
           df -h /
           test "$(df -Pm / | awk 'NR==2{print $4}')" -ge 26000
