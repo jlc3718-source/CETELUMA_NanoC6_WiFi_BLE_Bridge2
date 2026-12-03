@@ -1,0 +1,179 @@
+name: JH2 individual ten-image vision benchmarks
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-vision-10-individual.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: ${{ github.run_number == 1 }}
+jobs:
+  benchmark:
+    name: "${{ matrix.name }}"
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 80
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - name: 'Gemma 4 12B baseline'
+            model: 'gemma4:12b'
+            index: '01'
+          - name: 'Gemma 4 E4B'
+            model: 'gemma4:e4b'
+            index: '02'
+          - name: 'Gemma 4 E2B'
+            model: 'gemma4:e2b'
+            index: '03'
+          - name: 'Gemma 3 12B'
+            model: 'gemma3:12b'
+            index: '04'
+          - name: 'Gemma 3 4B'
+            model: 'gemma3:4b'
+            index: '05'
+          - name: 'Gemma 3n E4B'
+            model: 'gemma3n:e4b'
+            index: '06'
+          - name: 'Gemma 3n E2B'
+            model: 'gemma3n:e2b'
+            index: '07'
+          - name: 'Qwen 3.5 9B'
+            model: 'qwen3.5:9b'
+            index: '08'
+          - name: 'Qwen 3.5 4B'
+            model: 'qwen3.5:4b'
+            index: '09'
+          - name: 'Qwen 3.5 2B'
+            model: 'qwen3.5:2b'
+            index: '10'
+          - name: 'Qwen 3.5 0.8B'
+            model: 'qwen3.5:0.8b'
+            index: '11'
+          - name: 'Qwen3 VL 8B'
+            model: 'qwen3-vl:8b'
+            index: '12'
+          - name: 'Qwen3 VL 4B'
+            model: 'qwen3-vl:4b'
+            index: '13'
+          - name: 'Qwen3 VL 2B'
+            model: 'qwen3-vl:2b'
+            index: '14'
+          - name: 'Qwen2.5 VL 7B'
+            model: 'qwen2.5vl:7b'
+            index: '15'
+          - name: 'Qwen2.5 VL 3B'
+            model: 'qwen2.5vl:3b'
+            index: '16'
+          - name: 'MiniCPM V4.5 8B'
+            model: 'minicpm-v4.5:8b'
+            index: '17'
+          - name: 'MiniCPM V4.6 1B'
+            model: 'minicpm-v4.6:1b'
+            index: '18'
+          - name: 'MiniCPM V 8B'
+            model: 'minicpm-v:8b'
+            index: '19'
+          - name: 'LFM3 VL 2B'
+            model: 'lfm3-vl:2b'
+            index: '20'
+          - name: 'Llama 3.2 Vision 11B'
+            model: 'llama3.2-vision:11b'
+            index: '21'
+          - name: 'LLaVA 7B'
+            model: 'llava:7b'
+            index: '22'
+          - name: 'LLaVA Llama3 8B'
+            model: 'llava-llama3:8b'
+            index: '23'
+          - name: 'Moondream 1.8B'
+            model: 'moondream:latest'
+            index: '24'
+          - name: 'Granite Vision 2B'
+            model: 'granite3.2-vision:2b'
+            index: '25'
+          - name: 'MiMo V2.6 9B'
+            model: 'mimo-v2.6:9b'
+            index: '26'
+          - name: 'Bonsai 2 9B'
+            model: 'bonsai-2:9b'
+            index: '27'
+          - name: 'Bonsai 2 4B'
+            model: 'bonsai-2:4b'
+            index: '28'
+          - name: 'Bonsai 2 2B'
+            model: 'bonsai-2:2b'
+            index: '29'
+          - name: 'Ornith 1.5 9B'
+            model: 'ornith-1.5:9b'
+            index: '30'
+          - name: 'Nemotron 3.5 Bolt E4B'
+            model: 'nemotron-3.5-bolt:e4b'
+            index: '31'
+          - name: 'LFM3 Omni 2B'
+            model: 'lfm3-omni:2b'
+            index: '32'
+          - name: 'BakLLaVA 7B'
+            model: 'bakllava:latest'
+            index: '33'
+    env:
+      MODEL: "${{ matrix.model }}"
+      RESULT_DIR: "${{ runner.temp }}/jh2-vision-${{ github.run_id }}-${{ matrix.index }}"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/jh2-ai-home/vision_benchmark_10.py
+          sparse-checkout-cone-mode: false
+      - name: Prepare isolated model test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RESULT_DIR"
+          df -h /
+          test "$(df -Pm / | awk 'NR==2{print $4}')" -ge 26000
+          swapon --show
+          zramctl || true
+          sudo -n docker exec jh2-ai-llm ollama --version
+          if ! sudo -n docker exec jh2-ai-llm ollama show "$MODEL" >/dev/null 2>&1; then
+            touch "$RESULT_DIR/new-model"
+            start=$(date +%s)
+            if ! timeout 1500 sudo -n docker exec jh2-ai-llm ollama pull "$MODEL" > "$RESULT_DIR/pull.log" 2>&1; then
+              tail -c 3000 "$RESULT_DIR/pull.log"
+              printf '%s\n' "Model download failed or unsupported; no benchmark scores." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            echo "Download seconds: $(($(date +%s)-start))" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          sudo -n docker exec jh2-ai-llm ollama show "$MODEL"
+          sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+      - name: Classify ten identical images and measure speed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/jh2-ai-home/vision_benchmark_10.py
+          timeout --kill-after=30 3300 python3 -u tools/jh2-ai-home/vision_benchmark_10.py
+      - name: Preserve per-image results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "vision-result-${{ matrix.index }}"
+          path: "${{ env.RESULT_DIR }}/*.json"
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Unload candidate and verify existing services
+        if: always()
+        shell: bash
+        run: |
+          timeout 30 sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+          if [ -e "$RESULT_DIR/new-model" ] && [ "$MODEL" != gemma4:12b ]; then
+            timeout 60 sudo -n docker exec jh2-ai-llm ollama rm "$MODEL" || true
+          fi
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home-2-web jason-home
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' jason-home-2-web)" = true
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+          zramctl || true
