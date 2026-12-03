@@ -45,13 +45,13 @@ export async function gemmaRequest(input,init={}){
   if(chat){
    u.pathname='/api/chat';
    const format=body.response_format?.json_schema?.schema||(body.response_format?.type==='json_object'?'json':undefined);
-   const native={model:GEMMA,messages:body.messages,format,keep_alive:'5m',options:{...opts,temperature:body.temperature??0.2}};
+   const native={model:GEMMA,messages:body.messages,format,think:false,keep_alive:'5m',options:{...opts,temperature:body.temperature??0.2}};
    const res=await nativeGemma(u,native);
    if(!res.ok)return res;
    const x=await res.json();
    return new Response(JSON.stringify({model:GEMMA,choices:[{message:{role:'assistant',content:x.message?.content||''},finish_reason:'stop'}],usage:{prompt_tokens:x.prompt_eval_count||0,completion_tokens:x.eval_count||0}}),{status:200,headers:{'content-type':'application/json'}});
   }
-  return nativeGemma(u,{...body,keep_alive:'5m',options:opts});
+  return nativeGemma(u,{...body,think:false,keep_alive:'5m',options:opts});
  });
 }
 const ANALYSIS_VERSION=5;
@@ -177,10 +177,10 @@ export async function seeAnimation(image,item={},selected=GEMMA){
  // Same blind short-object prompt and sampling options as the winning benchmark.
  // The source title is considered only after the pixels have been recognized.
  const prompt='What is the single main object in this pixel artwork? Respond with just its short common object name. Do not list alternatives or explain.';
- const r=await gemmaInference(()=>nativeGemma(new URL('http://127.0.0.1:11434/api/generate'),{model:GEMMA,prompt,images:[image.toString('base64')],stream:true,keep_alive:'5m',options:{temperature:0,seed:42,num_predict:48,num_thread:2,num_batch:256,num_ctx:4096,use_mmap:true}}));
+ const r=await gemmaInference(()=>nativeGemma(new URL('http://127.0.0.1:11434/api/generate'),{model:GEMMA,prompt,images:[image.toString('base64')],think:false,stream:true,keep_alive:'5m',options:{temperature:0,seed:42,num_predict:48,num_thread:2,num_batch:256,num_ctx:4096,use_mmap:true}}));
  if(!r.ok)throw Error('Vision model HTTP '+r.status);
  const j=await r.json(),caption=clean(j.response,240),v=interpretCaption(caption);
- if(!v.visualValid||/\b(?:or|possibly|maybe)\b/i.test(caption)||caption.split(/\s+/).length>12)throw Error('MiniCPM returned no unambiguous object label');
+ if(!v.visualValid||/\b(?:or|possibly|maybe)\b/i.test(caption)||caption.split(/\s+/).length>12)throw Error('MiniCPM returned no unambiguous object label: '+clean(caption||'[empty]',100));
  const title=[item.name,item.original_filename,item.holiday,item.subject].filter(Boolean).join(' ');
  const titleHoliday=holidayOf(title),visualHoliday=v.holiday;
  const titleSubjectMatch=subjectOf(title)&&subjectOf(title)===subjectOf(caption);
