@@ -127,7 +127,7 @@ function titleSubject(item,holiday){
 // Prefer meaningful original filenames; numbered effect IDs are not semantic clues.
 // Preserve source metadata separately from the model's visual observation.
 // Source names are catalog evidence, not manual overrides or model guesses.
-const genericName=x=>!x||/^(?:\d+(?:\s+\d+)*|[a-f0-9]{12,}|(?:smartdawn\s+)?e\s*\d+|(?:img|image|gif|frame|animation|animated|effect|untitled|art|sprite|download|file|funimada|unknown|unidentified|unclassified|none|other|general|miscellaneous|symbol|icon|tile|internet art|pattern|static reference)\s*\d*)$/i.test(x)||!/[a-z]{3}/i.test(x);
+const genericName=x=>!x||/^(?:\d+(?:\s+\d+)*|[a-f0-9]{12,}|(?:smartdawn\s+)?e\s*\d*|(?:img|image|gif|frame|animation|animated|effect|untitled|art|sprite|download|file|funimada|unknown|unidentified|unclassified|none|other|general|miscellaneous|symbol|icon|tile|internet art|pattern|static reference)\s*\d*)$/i.test(x)||!/[a-z]{3}/i.test(x);
 function sourceWords(x){
  return normalize(clean(x,240).replace(/([a-z])([A-Z])/g,'$1 $2')).replace(/\.(gif|png|webp|jpe?g|apng)$/i,'').replace(/^(?:\d{4}|\d{1,5})\s+/,'').replace(/^(?:animated|animation|funimada)\s+/i,'').replace(/\s+(?:animated|animation|gif|png|clipart|transparent|funimada)(?:\s+\d+)?$/i,'').replace(/\s+\d{1,5}$/,'').trim();
 }
@@ -140,7 +140,8 @@ export function catalogClues(item={}){
  const directHoliday=holidayOf(fileWords)!=='Unclassified'?holidayOf(fileWords):holidayOf(name);
  const fieldHoliday=holidayOf(item.holiday);
  const holiday=directHoliday!=='Unclassified'?directHoliday:fieldHoliday;
- const directSubject=strong||(usable(fileWords)?fileWords:null)||(usable(nameWords)?nameWords:null);
+ const numbered=/^(?:smartdawn\s+)?e[\s_-]*\d+$/i.test(normalize(name));
+ const directSubject=strong||(usable(fileWords)?fileWords:null)||(!numbered&&usable(nameWords)?nameWords:null);
  const fallback=usable(sourceWords(item.subject))?sourceWords(item.subject):null;
  return {name,filename,subject:directSubject||fallback||null,holiday,strong:!!strong,sourceReliable:!!directSubject||directHoliday!=='Unclassified',directHoliday};
 }
