@@ -1,4 +1,4 @@
-name: JH2 adaptive 26B vision recovery and release
+name: JH2 26B projector token-budget recovery and release
 on:
   workflow_dispatch:
   push:
@@ -13,9 +13,9 @@ jobs:
   recovery:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 240
+    timeout-minutes: 330
     steps:
-      - name: Enable compressed memory and try four vision profiles
+      - name: Restore valid projector batch sizes and qualify four vision profiles
         shell: bash
         run: |
           set -euo pipefail
@@ -90,19 +90,19 @@ jobs:
               return base64.b64encode(data).decode()
           
           def generate(prompt, images=None, n=80):
-              payload={'model':model,'prompt':prompt,'stream':True,'keep_alive':'3m','think':False,'format':'json','options':{'num_ctx':ctx,'num_batch':batch,'num_thread':2,'num_predict':n,'temperature':0,'use_mmap':mmap}}
+              payload={'model':model,'prompt':prompt,'stream':True,'keep_alive':'10m','think':False,'format':'json','options':{'num_ctx':ctx,'num_batch':batch,'num_thread':2,'num_predict':n,'temperature':0,'use_mmap':mmap}}
               if images:payload['images']=images
               start=time.monotonic()
               req=urllib.request.Request('http://127.0.0.1:11434/api/generate',data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'})
               text='';done=False;last={}
               try:
-                  res=urllib.request.urlopen(req,timeout=900)
+                  res=urllib.request.urlopen(req,timeout=1200)
               except urllib.error.HTTPError as e:
                   print('OLLAMA HTTP ERROR',e.code,e.read(8192).decode('utf-8','replace'),flush=True)
                   raise
               with res:
                   for line in res:
-                      if time.monotonic()-start>1000:raise TimeoutError('Inference total deadline exceeded')
+                      if time.monotonic()-start>1500:raise TimeoutError('Inference total deadline exceeded')
                       d=json.loads(line)
                       if d.get('error'):raise RuntimeError(d['error'])
                       if d.get('response') and not text:print('First token after seconds:',round(time.monotonic()-start,1),flush=True)
@@ -151,7 +151,7 @@ jobs:
           health
           # Each candidate is bounded and independently cleaned up. No simultaneous model tests.
           # Smaller quantizations retain the full vision projector.
-          for spec in 'IQ2_XXS 2048 16 true' 'IQ2_XS 2048 16 true' 'IQ3_XXS 2048 16 true' 'IQ2_XXS 2048 16 false';do
+          for spec in 'IQ2_XXS 2048 128 true' 'IQ2_XXS 3072 256 true' 'IQ2_XS 4096 128 true' 'IQ2_XXS 4096 512 true';do
             read -r quant CTX BATCH MMAP <<< "$spec"
             M="mannix/gemma4-26b-agentic:vision-$quant"
             export M CTX BATCH MMAP
@@ -199,9 +199,9 @@ jobs:
             monitor=$!
             trap 'kill "$monitor" 2>/dev/null || true; timeout 30 sudo -n docker exec "$C" ollama stop "$M" >/dev/null 2>&1 || true' EXIT
             result=fail
-            if timeout 1500 python3 -u "$R/probe.py" && [ ! -e "$flag" ];then
+            if timeout 3600 python3 -u "$R/probe.py" && [ ! -e "$flag" ];then
               echo 'Preliminary qualification passed; running real application planning and artwork.'
-              if timeout 1800 sudo -n docker run --rm --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$node" -e "JH2_CANDIDATE=$M" --mount "type=bind,source=$R/stage,target=/stage,readonly" "$image" /stage/qualify.mjs && [ ! -e "$flag" ];then
+              if timeout 3600 sudo -n docker run --rm --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$node" -e "JH2_CANDIDATE=$M" --mount "type=bind,source=$R/stage,target=/stage,readonly" "$image" /stage/qualify.mjs && [ ! -e "$flag" ];then
                 result=pass
               fi
             fi
@@ -225,7 +225,7 @@ jobs:
             fi
             sleep 10
           done
-          echo 'All four configured candidate profiles failed. Production 12B remains unchanged.'
+          echo 'All four corrected projector batch profiles failed. Production 12B remains unchanged.'
           exit 1
       - name: Promote validated candidate with automatic rollback
         shell: bash
