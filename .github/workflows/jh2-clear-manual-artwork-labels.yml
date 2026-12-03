@@ -1,0 +1,101 @@
+name: JH2 clear manual artwork labels and requeue classification
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-clear-manual-artwork-labels.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  reset-labels:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 10
+    steps:
+      - name: Back up and clear manual classification overrides atomically
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          G=jason-home-2-web
+          R="$(mktemp -d "$HOME/jh2-manual-label-reset.XXXXXXXX")"
+          printf 'RELEASE_DIR=%s\n' "$R" >> "$GITHUB_ENV"
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,catalogClues} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="minicpm-v4.6:1b"||!catalogClues({original_filename:"christmas_tree.gif"}).subject)process.exit(1);console.log("Filename-aware MiniCPM active")'
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
+          cat > "$R/reset.mjs" <<'JS'
+          import fs from 'node:fs';
+          import {resolve} from 'node:path';
+          import {DatabaseSync} from 'node:sqlite';
+          // Use only the application's configured curtain database.
+          const path=resolve(process.env.JH2_DATA_DIR||'/app/data','jason-home-2.sqlite');
+          if(!fs.existsSync(path))throw Error('Configured library database unavailable');
+          const db=new DatabaseSync(path,{timeout:10000});db.exec('PRAGMA busy_timeout=10000');
+          const count=(sql)=>Number(db.prepare(sql).get().n);
+          const before=()=>({artwork:count('SELECT count(*) n FROM curtain_internet_art'),factory:count('SELECT count(*) n FROM curtain_factory_gifs'),hidden:count('SELECT count(*) n FROM curtain_internet_hidden_gallery'),rejected:count("SELECT count(*) n FROM ai_home_vision_v1 WHERE review='rejected'"),manualReview:count("SELECT count(*) n FROM ai_home_vision_v1 WHERE review='confirmed' OR user_label IS NOT NULL OR user_holiday IS NOT NULL"),manualCatalog:count("SELECT count(*) n FROM curtain_internet_tags WHERE manual=1 OR confidence='User reviewed'"),saved:count('SELECT count(*) n FROM curtain_internet_tags WHERE saved=1'),approved:count('SELECT count(*) n FROM curtain_internet_tags WHERE approved=1')});
+          db.exec('BEGIN IMMEDIATE');
+          try{
+            const prior=before();
+            const manualTags=db.prepare("SELECT t.* FROM curtain_internet_tags t WHERE t.manual=1 OR t.confidence='User reviewed'").all();
+            const manualVision=db.prepare("SELECT * FROM ai_home_vision_v1 WHERE review='confirmed' OR user_label IS NOT NULL OR user_holiday IS NOT NULL").all();
+            const affected=db.prepare("SELECT DISTINCT v.* FROM ai_home_vision_v1 v JOIN curtain_internet_art a ON a.sha256=v.sha OR a.id=v.asset_id JOIN curtain_internet_tags t ON t.id=a.id WHERE t.manual=1 OR t.confidence='User reviewed'").all();
+            const backup={before:prior,manualTags,manualVision,affected};
+            // Persist the original rows before committing any changes. The host copies this private backup.
+            fs.writeFileSync('/tmp/jh2-manual-label-backup.json',JSON.stringify(backup),{mode:0o600,flag:'wx'});
+            const requeue=new Set([...manualVision,...affected].filter(r=>r.review!=='rejected').map(r=>r.sha));
+            const reset=db.prepare("UPDATE ai_home_vision_v1 SET review='pending',user_label=NULL,user_holiday=NULL,analysis=?,updated=? WHERE sha=? AND review<>'rejected'");
+            const pending=JSON.stringify({analysisVersion:0,label:'Awaiting reclassification',holiday:'Unclassified',confidence:'low',visualValid:false,classification:'Manual labels cleared; awaiting MiniCPM'});
+            let requeued=0;
+            for(const sha of requeue)requeued+=reset.run(pending,Date.now(),sha).changes;
+            // Rejections are deliberate exclusions, not classification labels.
+            db.prepare("UPDATE ai_home_vision_v1 SET user_label=NULL,user_holiday=NULL,updated=? WHERE review='rejected' AND (user_label IS NOT NULL OR user_holiday IS NOT NULL)").run(Date.now());
+            // Restore catalog fields from immutable source metadata, clear manual tags,
+            // and mark the row stale so normal catalog backfill regenerates derived tags.
+            // Preserve saved/approved flags and every artwork record.
+            const catalog=db.prepare("UPDATE curtain_internet_tags SET manual=0,holiday=COALESCE((SELECT NULLIF(a.holiday,'') FROM curtain_internet_art a WHERE a.id=curtain_internet_tags.id),'Unclassified'),subject='Unknown',motion='Unknown',tags='[]',confidence='Pending reclassification',reason='',sha='',updated_at=? WHERE manual=1 OR confidence='User reviewed'").run(Date.now()).changes;
+            const after=before();
+            if(after.manualReview!==0||after.manualCatalog!==0)throw Error('Manual overrides remain');
+            for(const k of ['artwork','factory','hidden','rejected','saved','approved'])if(after[k]!==prior[k])throw Error('Protected library state changed: '+k);
+            db.exec('COMMIT');
+            console.log('MANUAL_RESET_RESULT '+JSON.stringify({before:prior,after,requeued,catalogReset:catalog,visionOverridesCleared:manualVision.length}));
+          }catch(e){db.exec('ROLLBACK');throw e;}finally{db.close();}
+          JS
+          sudo -n docker cp "$R/reset.mjs" "$G:/tmp/jh2-reset-manual-labels-$GITHUB_RUN_ID.mjs"
+          sudo -n docker exec -u 0 "$G" chmod 600 "/tmp/jh2-reset-manual-labels-$GITHUB_RUN_ID.mjs"
+          sudo -n docker exec -u 0 "$G" node "/tmp/jh2-reset-manual-labels-$GITHUB_RUN_ID.mjs"
+          sudo -n docker cp "$G:/tmp/jh2-manual-label-backup.json" "$R/manual-labels-before.json"
+          sudo -n chown "$(id -u):$(id -g)" "$R/manual-labels-before.json"
+          chmod 600 "$R/manual-labels-before.json"
+          test -s "$R/manual-labels-before.json"
+          sudo -n docker exec -u 0 "$G" rm -f "/tmp/jh2-reset-manual-labels-$GITHUB_RUN_ID.mjs" /tmp/jh2-manual-label-backup.json
+          echo "PRIVATE_MANUAL_LABEL_BACKUP $R/manual-labels-before.json"
+      - name: Clear cached classifications and verify continued scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=jason-home-2-web
+          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
+          sudo -n docker restart "$G" >/dev/null
+          for i in $(seq 1 30);do
+            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            if [ "$code" = "$before" ];then break;fi
+            sleep 2
+          done
+          test "$code" = "$before"
+          for c in "$G" jason-home jh2-ai-llm;do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$c")" = true;done
+          sudo -n docker exec -u 0 -i "$G" node --input-type=module <<'JS'
+          import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
+          const db=openLibrary();
+          const v=Number(db.prepare("SELECT count(*) n FROM ai_home_vision_v1 WHERE review='confirmed' OR user_label IS NOT NULL OR user_holiday IS NOT NULL").get().n);
+          const t=Number(db.prepare("SELECT count(*) n FROM curtain_internet_tags WHERE manual=1 OR confidence='User reviewed'").get().n);
+          if(v||t)throw Error('Manual labels still present');
+          console.log('MANUAL_LABELS_REMAINING '+JSON.stringify({vision:v,catalog:t}));db.close();
+          JS
+          for i in $(seq 1 3);do
+            sudo -n docker exec -u 0 "$G" node /tmp/jh2-minicpm-scan-status.mjs | sed 's/^/LIBRARY_SCAN_STATUS /'
+            if [ "$i" -lt 3 ];then sleep 5;fi
+          done
+          echo "MANUAL_LABEL_RESET_COMPLETE"
