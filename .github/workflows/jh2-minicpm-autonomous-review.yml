@@ -1,0 +1,138 @@
+name: JH2 autonomous classification and re-evaluation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-minicpm-autonomous-review.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  optimize:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/jh2-ai-home/minicpm-autonomous-review.mjs
+          sparse-checkout-cone-mode: false
+      - name: Stage and test filename-assisted recognition and compact scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          G=jason-home-2-web
+          R="$(mktemp -d "$HOME/jh2-minicpm-autoreview.XXXXXXXX")"
+          B="$R/backup"; S="$R/stage"; mkdir -p "$B" "$S"
+          printf 'RELEASE_DIR=%s\n' "$R" >> "$GITHUB_ENV"
+          for f in ai_home_vision_review.mjs ai_home_gateway_adapter.mjs server.mjs;do sudo -n docker cp "$G:/app/$f" "$B/$f";done
+          sudo -n docker cp "$G:/app/ai_home_autonomous.mjs" "$S/ai_home_autonomous.mjs"
+          sudo -n docker cp "$G:/app/local_ai.mjs" "$S/local_ai.mjs"
+          sudo -n chown -R "$(id -u):$(id -g)" "$R"
+          cp -a "$B/." "$S/"
+          cp "$GITHUB_WORKSPACE/tools/jh2-ai-home/minicpm-autonomous-review.mjs" "$S/ai_home_vision_review.mjs"
+          python3 - "$S" <<'PY'
+          import sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          f=p/'ai_home_gateway_adapter.mjs';s=f.read_text()
+          a="if(v&&!v.confirmed&&v.classification==='Filename / image conflict — review')return null;"
+          assert s.count(a)==1,'Existing review guard missing'
+          b="if(v&&!v.confirmed&&(v.review==='deferred'||v.autoDeferred===true||v.classification==='Filename / image conflict — review'))return null;"
+          f.write_text(s.replace(a,b))
+          PY
+          IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$G")"
+          NODE="$(sudo -n docker exec "$G" sh -c 'command -v node')"
+          for f in ai_home_vision_review.mjs ai_home_gateway_adapter.mjs server.mjs;do sudo -n docker run --rm --network none --read-only --user 0:0 --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" --check "/stage/$f";done
+          cat > "$S/test.mjs" <<'JS'
+          import assert from 'node:assert/strict';
+          import {catalogClues,reconcileClues,classifyAnimation,visionModel,preferredPlanningModel} from './ai_home_vision_review.mjs';
+          const model='minicpm-v4.6:1b';
+          assert.equal(visionModel(),model);assert.equal(preferredPlanningModel(),model);
+          const clover={name:'St. Patrick’s Day · animated clover',original_filename:'2018_animated_clover.gif'};
+          assert.equal(catalogClues(clover).subject,'Shamrock');
+          const good=reconcileClues(clover,'Shoeshoe');
+          assert.equal(good.label,'Shamrock');assert.equal(good.holiday,'St. Patrick');assert.equal(good.autoDeferred,false);assert.equal(good.needsReview,false);
+          const pot=reconcileClues({name:'St. Patrick’s Day · pot of gold',original_filename:'2018_pot_gold_animated.gif'},'Pot');
+          assert.equal(pot.label,'Pot of gold');assert.equal(pot.autoDeferred,false);
+          const conflict=reconcileClues({name:'Christmas tree',original_filename:'christmas_tree.gif'},'Shamrock');
+          assert.equal(conflict.autoDeferred,true);assert.equal(conflict.needsReview,false);
+          assert.equal(catalogClues({name:'SmartDawn E-15',original_filename:'015.gif'}).subject,null);
+          assert.equal(reconcileClues({name:'SmartDawn E-15'},'Christmas tree').autoDeferred,true);
+          assert.equal(reconcileClues({name:'Shamrock'},'unknown').autoDeferred,false);
+          assert.equal(reconcileClues({name:'SmartDawn E-15'},'unknown').autoDeferred,true);
+          const row=classifyAnimation(clover,{...good,visualModel:model});
+          assert.equal(row.analysisVersion,7);assert.equal(row.catalogMetadata.filename,'2018_animated_clover.gif');assert.equal(row.needsReview,false);
+          console.log('AUTONOMOUS_TESTS_PASSED reliable names, partial recognition, unsafe seasonal conflicts, unknown and numbered artwork');
+          JS
+          sudo -n docker run --rm --network none --read-only --user 0:0 --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" /stage/test.mjs
+          sudo -n docker exec -u 0 -i "$G" node --input-type=module > "$R/vision-before.jsonl" <<'JS'
+          import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
+          const db=openLibrary();
+          for(const row of db.prepare('SELECT * FROM ai_home_vision_v1').iterate())console.log(JSON.stringify(row));
+          db.close();
+          JS
+          echo "BACKUP_SAVED $R"
+          sudo -n docker exec -u 0 "$G" node /tmp/jh2-minicpm-scan-status.mjs | sed 's/^/BEFORE_SCAN /'
+          echo "STAGING_COMPLETE"
+      - name: Activate optimized scan and verify live production with rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=jason-home-2-web; R="$RELEASE_DIR"; B="$R/backup"; S="$R/stage"
+          files=(ai_home_vision_review.mjs ai_home_gateway_adapter.mjs server.mjs)
+          for f in "${files[@]}";do test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$B/$f"|awk '{print $1}')";done
+          before="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;; esac
+          success=0
+          rollback(){
+            if [ "$success" = 1 ];then return;fi
+            set +e
+            echo "ROLLBACK restoring previous scan code"
+            for f in "${files[@]}";do sudo -n docker cp "$B/$f" "$G:/app/$f";done
+            sudo -n docker restart "$G" >/dev/null
+          }
+          trap rollback EXIT
+          for f in "${files[@]}";do sudo -n docker cp "$S/$f" "$G:/app/$f";sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f";done
+          sudo -n docker restart "$G" >/dev/null
+          for i in $(seq 1 30);do
+            code="$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            if [ "$code" = "$before" ];then break;fi
+            sleep 2
+          done
+          test "$code" = "$before"
+          for f in "${files[@]}";do test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$S/$f"|awk '{print $1}')";done
+          for c in "$G" jason-home jh2-ai-llm;do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$c")" = true;done
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel,catalogClues,reconcileClues} from "/app/ai_home_vision_review.mjs";if(visionModel()!=="minicpm-v4.6:1b"||preferredPlanningModel()!==visionModel()||catalogClues({original_filename:"2018_animated_clover.gif"}).subject!=="Shamrock"||!reconcileClues({name:"Christmas tree"},"Shamrock").autoDeferred)process.exit(1);console.log("LIVE_AUTONOMOUS_MINICPM_VERIFIED")'
+          success=1
+          echo "OPTIMIZED_PRODUCTION_ACTIVATED"
+      - name: Verify version 7 re-evaluation and autonomous review counts
+        shell: bash
+        run: |
+          set -euo pipefail
+          G=jason-home-2-web
+          for i in $(seq 1 18);do
+            status="$(sudo -n docker exec -u 0 "$G" node /tmp/jh2-minicpm-scan-status.mjs)"
+            echo "LIBRARY_SCAN_STATUS $status"
+            if python3 -c 'import json,sys;d=json.loads(sys.argv[1]);sys.exit(0 if d["model"]=="minicpm-v4.6:1b" and d["scanned"]>0 else 1)' "$status";then break;fi
+            sleep 5
+          done
+          python3 -c 'import json,sys;d=json.loads(sys.argv[1]);assert d["model"]=="minicpm-v4.6:1b" and d["scanned"]>0' "$status"
+          sudo -n docker exec -u 0 -i "$G" node --input-type=module <<'JS'
+          import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
+          const db=openLibrary();
+          const v=db.prepare("SELECT count(*) n FROM ai_home_vision_v1 WHERE json_valid(analysis) AND json_extract(analysis,'$.analysisVersion')=7 AND json_extract(analysis,'$.model')='minicpm-v4.6:1b'").get().n;
+          if(v<1)throw Error('No version 7 classifications recorded');
+          console.log('VERSION7_ROWS '+v);
+          const rows=db.prepare("SELECT review,json_extract(analysis,'$.classification') classification,count(*) n FROM ai_home_vision_v1 WHERE json_valid(analysis) AND json_extract(analysis,'$.analysisVersion')=7 GROUP BY 1,2").all();
+          console.log('CLASSIFICATION_BREAKDOWN '+JSON.stringify(rows));const pending=db.prepare("SELECT count(*) n FROM ai_home_vision_v1 WHERE review='pending' AND json_valid(analysis) AND json_extract(analysis,'$.analysisVersion')=7").get().n;if(pending!==0)throw Error('New classifier still requires manual review');console.log('MANUAL_REVIEW_REQUIRED_V7 '+pending);db.close();
+          JS
+          sudo -n docker exec jh2-ai-llm ollama ps
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+          cat /proc/pressure/memory
+          echo "AUTONOMOUS_REEVALUATION_VERIFIED"
