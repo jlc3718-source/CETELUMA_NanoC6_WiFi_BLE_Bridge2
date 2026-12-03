@@ -1,0 +1,101 @@
+name: JH2 remaining blocked vision models retest
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-vision-blocked-retest.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  benchmark:
+    name: "${{ matrix.name }}"
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - name: 'Llama 3.2 Vision 11B retest'
+            model: 'llama3.2-vision:11b'
+            index: '21'
+          - name: 'Nemotron 3.5 Bolt E4B retest'
+            model: 'nemotron-3.5-bolt:e4b'
+            index: '31'
+          - name: 'LFM3 Omni 2B retest'
+            model: 'lfm3-omni:2b'
+            index: '32'
+    env:
+      MODEL: "${{ matrix.model }}"
+      TEST_INDEX: "${{ matrix.index }}"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/jh2-ai-home/vision_benchmark_10_cutoff.py
+          sparse-checkout-cone-mode: false
+      - name: Prepare isolated model test
+        shell: bash
+        run: |
+          set -euo pipefail
+          RESULT_DIR="$RUNNER_TEMP/jh2-vision-$GITHUB_RUN_ID-$TEST_INDEX"
+          printf 'RESULT_DIR=%s\n' "$RESULT_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$RESULT_DIR"
+          df -h /
+          test "$(df -Pm / | awk 'NR==2{print $4}')" -ge 26000
+          swapon --show
+          zramctl || true
+          sudo -n docker exec jh2-ai-llm ollama --version
+          curl -fsS --max-time 10 http://127.0.0.1:11434/api/version | python3 -c 'import json,sys;v=json.load(sys.stdin)["version"];assert tuple(map(int,v.split("-")[0].split(".")[:3])) >= (0,40,15), "Upgrade not verified: "+v;print("Verified runtime",v)'
+          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null
+          if ! sudo -n docker exec jh2-ai-llm ollama show "$MODEL" >/dev/null 2>&1; then
+            touch "$RESULT_DIR/new-model"
+            start=$(date +%s)
+            if ! timeout 1500 sudo -n docker exec jh2-ai-llm ollama pull "$MODEL" > "$RESULT_DIR/pull.log" 2>&1; then
+              tail -c 3000 "$RESULT_DIR/pull.log"
+              printf '%s\n' "Model download failed or unsupported; no benchmark scores." >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            echo "Download seconds: $(($(date +%s)-start))" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          sudo -n docker exec jh2-ai-llm ollama show "$MODEL"
+          sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+      - name: Classify images with 266.3 second processing cutoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/jh2-ai-home/vision_benchmark_10_cutoff.py
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if timeout --kill-after=30 660 python3 -u tools/jh2-ai-home/vision_benchmark_10_cutoff.py; then
+            echo 'Benchmark completed.'
+          else
+            rc=$?
+            echo "Benchmark failed with exit code $rc; recent model loader diagnostics:"
+            sudo -n docker logs --since "$started" --timestamps jh2-ai-llm 2>&1 | grep -Ei 'unknown model architecture|error loading|failed to load|level=ERROR|out of memory|allocat|terminated|panic|illegal instruction|segfault|500.*api/generate' | tail -60 | cut -c1-2000 || true
+            exit "$rc"
+          fi
+      - name: Preserve per-image results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: "vision-retest-result-${{ matrix.index }}"
+          path: "${{ env.RESULT_DIR }}/*.json"
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Unload candidate and verify existing services
+        if: always()
+        shell: bash
+        run: |
+          timeout 30 sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+          if [ -e "$RESULT_DIR/new-model" ] && [ "$MODEL" != gemma4:12b ]; then
+            timeout 60 sudo -n docker exec jh2-ai-llm ollama rm "$MODEL" || true
+          fi
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home-2-web jason-home
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' jason-home-2-web)" = true
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+          zramctl || true
