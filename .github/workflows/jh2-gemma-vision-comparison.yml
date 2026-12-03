@@ -1,0 +1,117 @@
+name: JH2 Gemma vision accuracy and latency comparison
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-gemma-vision-comparison.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  comparison:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 170
+    steps:
+      - name: Prepare unambiguous independent images
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/jh2-vision-comparison.py" <<'PY'
+          import base64,json,os,struct,subprocess,threading,time,urllib.request,urllib.error,zlib
+          model=os.environ['MODEL'];ctx=4096;batch=256
+          def image(subject):
+              def p(x,y):
+                  if subject=='flower':
+                      if (x-20)**2+(y-14)**2<=12:return (255,220,0)
+                      if any((x-a)**2+(y-b)**2<=22 for a,b in [(20,6),(28,14),(20,22),(12,14)]):return (245,30,30)
+                      if 19<=x<=21 and 19<=y<=36:return (20,210,50)
+                      if 24<=y<=30 and abs(x-(20+(y-24)))<=2:return (20,210,50)
+                  elif subject=='tree':
+                      if 32<=y<=36 and 18<=x<=22:return (130,75,20)
+                      for top,bottom,half in [(5,17,9),(12,25,13),(19,32,17)]:
+                          if top<=y<=bottom and abs(x-20)<=half*(y-top)/(bottom-top):return (0,230,30)
+                  elif subject=='snowman':
+                      if 4<=y<=8 and 15<=x<=25 or 8<=y<=9 and 12<=x<=28:return (80,100,230)
+                      if y==14 and x in (17,23):return (0,0,0)
+                      if y==16 and 20<=x<=24:return (255,120,0)
+                      if (x-20)**2+(y-15)**2<=49 or (x-20)**2+(y-28)**2<=100:return (245,245,245)
+                  return (0,0,0)
+              def ch(k,d):return struct.pack('>I',len(d))+k+d+struct.pack('>I',zlib.crc32(k+d)&0xffffffff)
+              raw=b''.join(b'\x00'+bytes(v for x in range(240) for v in p(x//6,y//6)) for y in range(240))
+              return base64.b64encode(b'\x89PNG\r\n\x1a\n'+ch(b'IHDR',struct.pack('>IIBBBBB',240,240,8,2,0,0,0))+ch(b'IDAT',zlib.compress(raw))+ch(b'IEND',b'')).decode()
+          stop=threading.Event();abort=threading.Event();minimum=[10**9]
+          def guard():
+              low=0
+              while not stop.wait(3):
+                  with open('/proc/meminfo') as f:
+                      d={l.split(':')[0]:int(l.split()[1])//1024 for l in f if l.startswith(('MemAvailable:','SwapFree:'))}
+                  minimum[0]=min(minimum[0],d['MemAvailable'])
+                  low=low+1 if d['MemAvailable']<800 or d['SwapFree']<2048 else 0
+                  if low>=5:
+                      print('SAFETY ABORT',d,flush=True);abort.set()
+                      subprocess.run(['sudo','-n','docker','exec','jh2-ai-llm','ollama','stop',model],timeout=30,check=False);return
+          def gen(prompt,im=None):
+              data={'model':model,'prompt':prompt,'stream':True,'think':False,'format':'json','keep_alive':'10m','options':{'num_ctx':ctx,'num_batch':batch,'num_thread':2,'num_predict':100,'temperature':0,'use_mmap':True}}
+              if im:data['images']=[im]
+              req=urllib.request.Request('http://127.0.0.1:11434/api/generate',data=json.dumps(data).encode(),headers={'Content-Type':'application/json'})
+              start=time.monotonic();answer='';last={}
+              try:
+                  with urllib.request.urlopen(req,timeout=1200) as r:
+                      for l in r:
+                          v=json.loads(l)
+                          if abort.is_set() or time.monotonic()-start>1500:raise TimeoutError('guard or total deadline')
+                          if v.get('error'):raise RuntimeError(v['error'])
+                          answer+=v.get('response','')
+                          if v.get('done'):last=v;break
+              except urllib.error.HTTPError as e:
+                  raise RuntimeError(e.read(4096).decode('utf8','replace'))
+              assert last.get('done') and answer and not abort.is_set()
+              return json.loads(answer),round(time.monotonic()-start,1)
+          t=threading.Thread(target=guard,daemon=True);t.start()
+          score=0
+          try:
+              for subject,valid,color in [('tree',('tree',),'green'),('flower',('flower','blossom','plant'),'red'),('snowman',('snowman','snow man'),'white')]:
+                  try:
+                      result,seconds=gen('Identify the main object and its dominant non-background color in this LED pixel artwork. Return JSON with object and color.',image(subject))
+                      ok=any(v in str(result.get('object','')).lower() for v in valid) and color in str(result.get('color','')).lower()
+                      score+=int(ok)
+                      print(json.dumps({'model':model,'expected':subject,'actual':result,'pass':ok,'seconds':seconds}),flush=True)
+                  except Exception as e:print('TEST ERROR',subject,repr(e),flush=True)
+                  if abort.is_set():break
+          finally:
+              stop.set();t.join(4)
+              subprocess.run(['sudo','-n','docker','exec','jh2-ai-llm','ollama','stop',model],timeout=30,check=False)
+              print(json.dumps({'model':model,'score':score,'total':3,'minimum_available_MiB':minimum[0],'safety_abort':abort.is_set()}),flush=True)
+          if abort.is_set():raise SystemExit(1)
+          PY
+          python3 -m py_compile "$RUNNER_TEMP/jh2-vision-comparison.py"
+          swapon --show
+          zramctl || true
+      - name: Measure current Gemma 12B baseline
+        continue-on-error: true
+        env:
+          MODEL: 'gemma4:12b'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n docker exec jh2-ai-llm ollama show "$MODEL"
+          timeout 4500 python3 -u "$RUNNER_TEMP/jh2-vision-comparison.py"
+      - name: Measure higher-precision Gemma 26B IQ3 XXS
+        continue-on-error: true
+        env:
+          MODEL: 'mannix/gemma4-26b-agentic:vision-IQ3_XXS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n docker exec jh2-ai-llm ollama show "$MODEL"
+          timeout 4500 python3 -u "$RUNNER_TEMP/jh2-vision-comparison.py"
+      - name: Verify production remains online
+        if: always()
+        shell: bash
+        run: |
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home-2-web jason-home
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+          zramctl || true
