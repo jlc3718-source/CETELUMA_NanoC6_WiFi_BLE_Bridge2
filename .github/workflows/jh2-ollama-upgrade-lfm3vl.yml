@@ -1,4 +1,4 @@
-name: JH2 Ollama upgrade and LFM3 VL 2B retest
+name: JH2 Ollama 0.40.15 upgrade and LFM3 VL / MiMo retests
 on:
   workflow_dispatch:
   push:
@@ -13,10 +13,9 @@ jobs:
   upgrade-retest:
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 75
+    timeout-minutes: 110
     env:
-      MODEL: 'lfm3-vl:2b'
-      TARGET_IMAGE: 'ollama/ollama:0.40.13'
+      TARGET_IMAGE: 'ollama/ollama:0.40.15'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +39,7 @@ jobs:
           sudo -n docker exec "$D" ollama --version
           sudo -n docker exec "$D" ollama show gemma4:12b >/dev/null
           curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
-          if curl -fsS --max-time 10 http://127.0.0.1:11434/api/version | python3 -c 'import json,sys;v=json.load(sys.stdin)["version"];assert tuple(map(int,v.split("-")[0].split(".")[:3])) >= (0,40,13);print("Already compatible:",v)'; then
+          if curl -fsS --max-time 10 http://127.0.0.1:11434/api/version | python3 -c 'import json,sys;v=json.load(sys.stdin)["version"];assert tuple(map(int,v.split("-")[0].split(".")[:3])) >= (0,40,15);print("Already compatible:",v)'; then
             exit 0
           fi
           timeout 1500 sudo -n docker pull --platform linux/arm64 "$TARGET_IMAGE"
@@ -121,7 +120,7 @@ jobs:
           python3 - "$BACKUP/version.json" <<'PY'
           import sys,json
           v=json.load(open(sys.argv[1]))['version']
-          assert tuple(map(int,v.split('-')[0].split('.')[:3])) >= (0,40,13),v
+          assert tuple(map(int,v.split('-')[0].split('.')[:3])) >= (0,40,15),v
           print('Verified new Ollama server version:',v)
           PY
           sudo -n docker exec "$D" ollama show gemma4:12b >/dev/null
@@ -164,35 +163,60 @@ jobs:
           trap - EXIT INT TERM
           echo "Verified upgrade; stopped original container retained: $SAVED"
           echo "Ollama upgraded and existing Gemma inference verified. Rollback container: $SAVED" >> "$GITHUB_STEP_SUMMARY"
-      - name: Download LFM3 VL 2B on upgraded runtime
+      - name: Retest LFM3 VL 2B and MiMo V2.6 9B sequentially
         shell: bash
         run: |
           set -euo pipefail
-          if ! sudo -n docker exec jh2-ai-llm ollama show "$MODEL" >/dev/null 2>&1; then
-            touch "$RESULT_DIR/new-model"
-            timeout 1500 sudo -n docker exec jh2-ai-llm ollama pull "$MODEL" > "$RESULT_DIR/pull.log" 2>&1 || { tail -c 2500 "$RESULT_DIR/pull.log"; exit 1; }
-          fi
-          sudo -n docker exec jh2-ai-llm ollama show "$MODEL"
-          sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
-      - name: Retest ten identical images with 266.3-second cutoff
-        shell: bash
-        run: |
-          set -euo pipefail
+          ROOT="$RESULT_DIR"
+          failed=0
           python3 -m py_compile tools/jh2-ai-home/vision_benchmark_10_cutoff.py
-          timeout --kill-after=30 660 python3 -u tools/jh2-ai-home/vision_benchmark_10_cutoff.py
-      - name: Preserve retest results
+          for MODEL in lfm3-vl:2b mimo-v2.6:9b; do
+            export MODEL
+            export RESULT_DIR="$ROOT/${MODEL//:/-}"
+            mkdir -p "$RESULT_DIR"
+            echo "::group::Retest $MODEL"
+            ok=1
+            if ! sudo -n docker exec jh2-ai-llm ollama show "$MODEL" >/dev/null 2>&1; then
+              touch "$RESULT_DIR/new-model"
+              if ! timeout 1500 sudo -n docker exec jh2-ai-llm ollama pull "$MODEL" > "$RESULT_DIR/pull.log" 2>&1; then
+                tail -c 3000 "$RESULT_DIR/pull.log"
+                ok=0
+              fi
+            fi
+            if [ "$ok" = 1 ]; then
+              sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+              if ! timeout --kill-after=30 660 python3 -u tools/jh2-ai-home/vision_benchmark_10_cutoff.py; then ok=0; fi
+            fi
+            timeout 30 sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+            if [ -f "$RESULT_DIR/new-model" ]; then
+              timeout 60 sudo -n docker exec jh2-ai-llm ollama rm "$MODEL" || true
+            fi
+            if [ "$ok" = 0 ]; then
+              printf '{"model":"%s","status":"technical_failure"}\n' "$MODEL" > "$RESULT_DIR/failure.json"
+              echo "$MODEL encountered a technical failure; no fabricated score." >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+            echo "::endgroup::"
+            sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null
+            curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          done
+          exit "$failed"
+      - name: Preserve both retest results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: lfm3-vl-2b-retest
-          path: "${{ env.RESULT_DIR }}/*.json"
+          name: lfm3-vl-and-mimo-retests
+          path: "${{ env.RESULT_DIR }}/**/*.json"
           if-no-files-found: warn
           retention-days: 14
-      - name: Verify production and unload test model
+      - name: Verify production and unload test models
         if: always()
         shell: bash
         run: |
-          timeout 30 sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+          set -euo pipefail
+          for model in lfm3-vl:2b mimo-v2.6:9b;do
+            timeout 30 sudo -n docker exec jh2-ai-llm ollama stop "$model" || true
+          done
           sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home-2-web jason-home jh2-ai-llm
           test "$(sudo -n docker inspect --format '{{.State.Running}}' jason-home-2-web)" = true
           curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
