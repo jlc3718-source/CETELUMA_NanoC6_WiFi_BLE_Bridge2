@@ -1,0 +1,201 @@
+name: JH2 Ollama upgrade and LFM3 VL 2B retest
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-ollama-upgrade-lfm3vl.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  upgrade-retest:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 75
+    env:
+      MODEL: 'lfm3-vl:2b'
+      TARGET_IMAGE: 'ollama/ollama:0.40.13'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/jh2-ai-home/vision_benchmark_10_cutoff.py
+          sparse-checkout-cone-mode: false
+      - name: Upgrade only Ollama with original container rollback
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          D=jh2-ai-llm
+          SAVED="$D-version-backup-$GITHUB_RUN_ID"
+          BACKUP="$HOME/jh2-ollama-upgrade-$GITHUB_RUN_ID"
+          mkdir -p "$BACKUP"
+          RESULT_DIR="$RUNNER_TEMP/jh2-lfm3vl-$GITHUB_RUN_ID"
+          mkdir -p "$RESULT_DIR"
+          printf 'RESULT_DIR=%s\n' "$RESULT_DIR" >> "$GITHUB_ENV"
+          test "$(df -Pm / | awk 'NR==2{print $4}')" -ge 26000
+          sudo -n docker inspect "$D" > "$BACKUP/old.json"
+          sudo -n docker exec "$D" ollama --version
+          sudo -n docker exec "$D" ollama show gemma4:12b >/dev/null
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          if curl -fsS --max-time 10 http://127.0.0.1:11434/api/version | python3 -c 'import json,sys;v=json.load(sys.stdin)["version"];assert tuple(map(int,v.split("-")[0].split(".")[:3])) >= (0,40,13);print("Already compatible:",v)'; then
+            exit 0
+          fi
+          timeout 1500 sudo -n docker pull --platform linux/arm64 "$TARGET_IMAGE"
+          sudo -n docker image inspect "$TARGET_IMAGE" > "$BACKUP/new-image.json"
+          OLD_IMAGE=$(sudo -n docker inspect --format '{{.Image}}' "$D")
+          sudo -n docker image inspect "$OLD_IMAGE" > "$BACKUP/old-image.json"
+          python3 - "$BACKUP" <<'PY'
+          import json,sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          d=json.loads((p/'old.json').read_text())[0]
+          new=json.loads((p/'new-image.json').read_text())[0]
+          old=json.loads((p/'old-image.json').read_text())[0]
+          assert new['Architecture']=='arm64','Unexpected image architecture'
+          c=d['Config'].copy()
+          h=d['HostConfig'].copy()
+          assert h['NetworkMode'] in ('host','bridge','default','none'),'Unexpected network: abort before touching production'
+          assert not h.get('AutoRemove'),'Auto-remove container cannot be safely retained'
+          c['Image']=new['Id']
+          old_default=old['Config'];new_default=new['Config']
+          def envdict(items):return dict(x.split('=',1) for x in (items or []) if '=' in x)
+          current=envdict(c.get('Env'));old_env=envdict(old_default.get('Env'));new_env=envdict(new_default.get('Env'))
+          new_env.update({k:v for k,v in current.items() if k not in old_env or old_env[k]!=v})
+          c['Env']=[k+'='+v for k,v in new_env.items()]
+          for key in ('Entrypoint','Cmd','WorkingDir','User','Healthcheck','StopSignal'):
+              if c.get(key)==old_default.get(key) and key in new_default:c[key]=new_default[key]
+          binds=list(h.get('Binds') or [])
+          known=set(b.split(':')[1] for b in binds if ':' in b)
+          known.update(m.get('Target') for m in h.get('Mounts') or [])
+          for m in d.get('Mounts',[]):
+              if m['Destination'] in known:continue
+              if m['Type']=='volume':binds.append(m['Name']+':'+m['Destination']+('' if m['RW'] else ':ro'))
+              elif m['Type']=='bind':binds.append(m['Source']+':'+m['Destination']+('' if m['RW'] else ':ro'))
+              elif m['Type']!='tmpfs':raise RuntimeError('Unsupported existing mount type')
+          h['Binds']=binds
+          assert d.get('Mounts'),'No persistent model mounts detected; refusing recreation'
+          c['HostConfig']=h
+          (p/'create.json').write_text(json.dumps(c))
+          rp=h.get('RestartPolicy') or {}
+          name=rp.get('Name') or 'no'
+          if name=='on-failure' and rp.get('MaximumRetryCount',0):name+=':'+str(rp['MaximumRetryCount'])
+          (p/'restart-policy').write_text(name)
+          print('Validated ARM64 image, existing mounts and container configuration; image ID pinned.')
+          PY
+          API=(curl --unix-socket /var/run/docker.sock)
+          if ! "${API[@]}" -fsS http://localhost/_ping >/dev/null 2>&1;then
+            API=(sudo -n curl --unix-socket /var/run/docker.sock)
+            "${API[@]}" -fsS http://localhost/_ping >/dev/null
+          fi
+          rollback() {
+            rc=$?
+            trap - EXIT INT TERM
+            if [ "$rc" -ne 0 ]; then
+              if sudo -n docker inspect "$SAVED" >/dev/null 2>&1;then
+                sudo -n docker rm -f "$D" >/dev/null 2>&1 || true
+                sudo -n docker rename "$SAVED" "$D"
+                sudo -n docker update --restart="$(cat "$BACKUP/restart-policy")" "$D" >/dev/null
+                sudo -n docker start "$D" >/dev/null
+                echo 'Upgrade failed: original Ollama container restored.'
+              else
+                sudo -n docker start "$D" >/dev/null 2>&1 || true
+              fi
+            fi
+            exit "$rc"
+          }
+          trap rollback EXIT
+          trap 'exit 130' INT TERM
+          sudo -n docker stop "$D" >/dev/null
+          sudo -n docker rename "$D" "$SAVED"
+          sudo -n docker update --restart=no "$SAVED" >/dev/null
+          "${API[@]}" -fsS -X POST -H 'Content-Type: application/json' --data-binary @"$BACKUP/create.json" "http://localhost/containers/create?name=$D" > "$BACKUP/create-result.json"
+          sudo -n docker start "$D" >/dev/null
+          ready=0
+          for i in $(seq 1 45); do
+            if curl -fsS --max-time 3 http://127.0.0.1:11434/api/version > "$BACKUP/version.json" 2>/dev/null;then ready=1;break;fi
+            sleep 2
+          done
+          test "$ready" -eq 1
+          python3 - "$BACKUP/version.json" <<'PY'
+          import sys,json
+          v=json.load(open(sys.argv[1]))['version']
+          assert tuple(map(int,v.split('-')[0].split('.')[:3])) >= (0,40,13),v
+          print('Verified new Ollama server version:',v)
+          PY
+          sudo -n docker exec "$D" ollama show gemma4:12b >/dev/null
+          sudo -n docker inspect "$D" > "$BACKUP/new-container.json"
+          python3 - "$BACKUP" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1])
+          a=json.loads((p/'old.json').read_text())[0];b=json.loads((p/'new-container.json').read_text())[0]
+          def mounts(x):return sorted((m['Type'],m['Destination'],m.get('Name') or m.get('Source'),m['RW']) for m in x['Mounts'])
+          assert mounts(a)==mounts(b),'Mount mismatch'
+          for key in ('Memory','MemorySwap','NanoCpus','CpuQuota','CpuPeriod','NetworkMode','PortBindings'):
+              assert a['HostConfig'].get(key)==b['HostConfig'].get(key),'Resource/network mismatch: '+key
+          PY
+          # Check existing production model can still perform a bounded text inference.
+          python3 - <<'PY'
+          import json,subprocess,threading,urllib.request
+          stop=threading.Event(); aborted=threading.Event()
+          def guard():
+              low=0
+              while not stop.wait(3):
+                  with open('/proc/meminfo') as f:
+                      d={l.split(':')[0]:int(l.split()[1])//1024 for l in f if l.startswith(('MemAvailable:','SwapFree:'))}
+                  low=low+1 if d['MemAvailable']<800 or d['SwapFree']<2048 else 0
+                  if low>=5:
+                      aborted.set()
+                      subprocess.run(['sudo','-n','docker','exec','jh2-ai-llm','ollama','stop','gemma4:12b'],timeout=30,check=False)
+                      return
+          t=threading.Thread(target=guard,daemon=True);t.start()
+          try:
+              p={'model':'gemma4:12b','prompt':'Reply with only the word OK.','think':False,'stream':False,'keep_alive':0,'options':{'num_ctx':4096,'num_batch':256,'num_thread':2,'num_predict':12,'temperature':0,'use_mmap':True}}
+              req=urllib.request.Request('http://127.0.0.1:11434/api/generate',data=json.dumps(p).encode(),headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=300) as r:d=json.load(r)
+              assert d.get('done') and d.get('response','').strip() and not aborted.is_set(),'Existing model inference failed'
+              print('Existing Gemma 12B inference verified')
+          finally:
+              stop.set();t.join(4)
+              subprocess.run(['sudo','-n','docker','exec','jh2-ai-llm','ollama','stop','gemma4:12b'],timeout=30,check=False)
+          PY
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          trap - EXIT INT TERM
+          echo "Verified upgrade; stopped original container retained: $SAVED"
+          echo "Ollama upgraded and existing Gemma inference verified. Rollback container: $SAVED" >> "$GITHUB_STEP_SUMMARY"
+      - name: Download LFM3 VL 2B on upgraded runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! sudo -n docker exec jh2-ai-llm ollama show "$MODEL" >/dev/null 2>&1; then
+            touch "$RESULT_DIR/new-model"
+            timeout 1500 sudo -n docker exec jh2-ai-llm ollama pull "$MODEL" > "$RESULT_DIR/pull.log" 2>&1 || { tail -c 2500 "$RESULT_DIR/pull.log"; exit 1; }
+          fi
+          sudo -n docker exec jh2-ai-llm ollama show "$MODEL"
+          sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+      - name: Retest ten identical images with 266.3-second cutoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile tools/jh2-ai-home/vision_benchmark_10_cutoff.py
+          timeout --kill-after=30 660 python3 -u tools/jh2-ai-home/vision_benchmark_10_cutoff.py
+      - name: Preserve retest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lfm3-vl-2b-retest
+          path: "${{ env.RESULT_DIR }}/*.json"
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Verify production and unload test model
+        if: always()
+        shell: bash
+        run: |
+          timeout 30 sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home-2-web jason-home jh2-ai-llm
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' jason-home-2-web)" = true
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          curl -fsS --max-time 10 http://127.0.0.1:11434/api/version
+          grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+          zramctl || true
