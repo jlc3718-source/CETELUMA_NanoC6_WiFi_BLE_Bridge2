@@ -1,0 +1,122 @@
+name: JH2 MiniCPM host memory tuning and benchmark cleanup
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-minicpm-memory-cleanup.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  tune:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 12
+    steps:
+      - name: Measure, safely reduce swapping, and clear verified obsolete test data
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          G=jason-home-2-web
+          L=jh2-ai-llm
+          KEEP=/home/ubuntu/jh2-minicpm-release.nPqvwwKK
+          test -d "$KEEP/backup"
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";import {createLocalAI} from "/app/local_ai.mjs";if(visionModel()!=="minicpm-v4.6:1b"||preferredPlanningModel()!==visionModel()||createLocalAI().model!==visionModel())process.exit(1);console.log("Verified active MiniCPM only")'
+          for c in "$G" jason-home "$L";do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$c")" = true;done
+          health(){ curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'; }
+          health
+          snapshot(){
+            echo "=== $1 ==="
+            date -u +%FT%TZ
+            grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree|Cached|Dirty|Writeback):' /proc/meminfo
+            swapon --show=NAME,TYPE,SIZE,USED,PRIO --bytes
+            if command -v zramctl >/dev/null;then zramctl --bytes;fi
+            sysctl vm.swappiness vm.vfs_cache_pressure
+            grep -E '^(pswpin|pswpout|pgmajfault) ' /proc/vmstat
+            for p in cpu memory io;do echo "pressure $p";cat "/proc/pressure/$p";done
+            df -B1 /
+            sudo -n docker inspect --format '{{.Name}} running={{.State.Running}} cpu_quota={{.HostConfig.CpuQuota}} nano_cpus={{.HostConfig.NanoCpus}} memory_limit={{.HostConfig.Memory}}' "$G" "$L"
+            sudo -n docker exec "$L" ollama ps
+            sudo -n docker exec "$L" ollama list
+            if sudo -n docker exec "$G" test -r /tmp/jh2-minicpm-scan-status.mjs;then
+              sudo -n docker exec -u 0 "$G" node /tmp/jh2-minicpm-scan-status.mjs | sed 's/^/LIBRARY_SCAN_STATUS /' || true
+            fi
+          }
+          snapshot BEFORE
+          before_bytes="$(df -B1 / | awk 'NR==2{print $4}')"
+          old_swappiness="$(sysctl -n vm.swappiness)"
+          avail="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
+          # Preserve disk-backed emergency swap. Do not force all swapped pages back into RAM.
+          disk_free_kib="$(awk 'NR>1 && $1 !~ /^\/dev\/zram[0-9]+$/ {n+=$3-$4} END{printf "%.0f",n}' /proc/swaps)"
+          echo "RAM available KiB=$avail disk swap free KiB=$disk_free_kib old swappiness=$old_swappiness"
+          cfg=/etc/sysctl.d/99-jh2-minicpm-memory.conf
+          if [ "$avail" -ge 4194304 ] && [ "$disk_free_kib" -ge 4194304 ];then
+            if sudo -n test -e "$cfg";then sudo -n cp -a "$cfg" "$KEEP/memory-sysctl-before.conf";fi
+            printf '# JH2 MiniCPM: prefer RAM, retain emergency disk swap.\nvm.swappiness = 10\n' | sudo -n tee "$cfg" >/dev/null
+            sudo -n sysctl -w vm.swappiness=10
+            echo "MEMORY_TUNING swappiness=$old_swappiness->10"
+          else
+            echo "MEMORY_TUNING swappiness retained: insufficient measured headroom"
+          fi
+          # Disable compressed swap only when the device contains zero live swapped pages
+          # and at least 6 GiB of real RAM plus 8 GiB of disk-swap headroom remain.
+          while read -r dev used;do
+            [ -n "$dev" ] || continue
+            avail="$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
+            if [ "$used" -eq 0 ] && [ "$avail" -ge 6291456 ] && [ "$disk_free_kib" -ge 8388608 ];then
+              if sudo -n timeout 30 swapoff "$dev";then
+                echo "ZRAM_TUNING disabled $dev (empty; disk emergency swap remains)"
+              else
+                echo "ZRAM_TUNING retained $dev: swapoff did not succeed"
+              fi
+            else
+              echo "ZRAM_TUNING retained $dev: used_KiB=$used available_KiB=$avail disk_free_KiB=$disk_free_kib"
+            fi
+          done < <(awk 'NR>1 && $1 ~ /^\/dev\/zram[0-9]+$/ {print $1,$4}' /proc/swaps)
+          # Leave the existing boot-time zram configuration unchanged; no reboot during scan.
+          # Clean only known failed release staging directories from this model promotion.
+          # The successful production backup and original labels remain protected.
+          shopt -s nullglob
+          count=0
+          for d in /home/ubuntu/jh2-minicpm-release.*;do
+            [ "$d" != "$KEEP" ] || continue
+            [ -d "$d" ] && [ ! -L "$d" ] && [ -d "$d/backup" ] && [ -d "$d/stage" ] || continue
+            [ ! -e "$d/scan-status.json" ] || continue
+            echo "CLEANUP_FAILED_RELEASE $(basename "$d") bytes=$(du -sb "$d" | cut -f1)"
+            rm -rf -- "$d"
+            count=$((count+1))
+          done
+          # Exact completed benchmark run directories only; artifact archives remain on GitHub.
+          test -n "$RUNNER_TEMP"
+          for run in 47018342495 47025513789 47041940491 47045693560 47047653538;do
+            for d in "$RUNNER_TEMP/jh2-vision-$run"-* "$RUNNER_TEMP/jh2-vision-finalists-$run";do
+              [ -d "$d" ] && [ ! -L "$d" ] || continue
+              echo "CLEANUP_BENCHMARK $(basename "$d") bytes=$(du -sb "$d" | cut -f1)"
+              rm -rf -- "$d"
+            done
+          done
+          echo "CLEANUP_FAILED_RELEASE_COUNT $count"
+          # Unused benchmark-only models. Never remove active MiniCPM or the prior Gemma rollback.
+          # Skip anything resident in Ollama, and leave unrelated model tags untouched.
+          models=(gemma3:4b gemma3:12b gemma3n:e4b gemma3n:e2b gemma4:e2b gemma4:e4b qwen3.5:9b qwen3.5:4b qwen3.5:2b qwen3.5:0.8b qwen3-vl:8b qwen3-vl:4b qwen3-vl:2b qwen2.5vl:7b qwen2.5vl:3b minicpm-v4.5:8b minicpm-v:8b lfm3-vl:2b llama3.2-vision:11b llava:7b llava-llama3:8b moondream:latest granite3.2-vision:2b mimo-v2.6:9b bonsai-2:9b bonsai-2:4b bonsai-2:2b ornith-1.5:9b nemotron-3.5-bolt:e4b lfm3-omni:2b bakllava:latest)
+          installed="$(sudo -n docker exec "$L" ollama list | awk 'NR>1{print $1}')"
+          resident="$(sudo -n docker exec "$L" ollama ps | awk 'NR>1{print $1}')"
+          removed=0
+          for model in "${models[@]}";do
+            grep -Fxq "$model" <<< "$installed" || continue
+            if grep -Fxq "$model" <<< "$resident";then echo "CLEANUP_MODEL_SKIPPED resident $model";continue;fi
+            if sudo -n timeout 60 docker exec "$L" ollama rm "$model";then echo "CLEANUP_MODEL_REMOVED $model";removed=$((removed+1));fi
+          done
+          echo "CLEANUP_MODEL_COUNT $removed"
+          # Verify scan, model and core services after changes; no container restart.
+          health
+          for c in "$G" jason-home "$L";do test "$(sudo -n docker inspect --format '{{.State.Running}}' "$c")" = true;done
+          sudo -n docker exec "$L" ollama show minicpm-v4.6:1b >/dev/null
+          test -d "$KEEP/backup"
+          snapshot AFTER
+          after_bytes="$(df -B1 / | awk 'NR==2{print $4}')"
+          echo "DISK_FREE_DELTA_BYTES $((after_bytes-before_bytes))"
+          echo "CLEANUP_AND_MEMORY_TUNING_COMPLETE"
