@@ -52,16 +52,17 @@ jobs:
           # Read only the existing curtain DB through the application's own open file handles.
           cat > "$R/db-helper.mjs" <<'NODEJS'
           import fs from 'node:fs';
+          import {resolve} from 'node:path';
           import {DatabaseSync} from 'node:sqlite';
           export function openLibrary(){
-            const paths=new Set();
+            const paths=new Set([resolve(process.env.JH2_DATA_DIR||'/app/data','jason-home-2.sqlite'),'/app/data/jason-home-2.sqlite']);
             for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{
               for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{
                 const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);
                 if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p);
               }catch{}
             }catch{}
-            for(const p of paths){let db;try{db=new DatabaseSync(p,{readOnly:true});if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get())return db;}catch{}db?.close();}
+            for(const p of paths){let db;try{if(!fs.existsSync(p))continue;db=new DatabaseSync(p,{readOnly:true});if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get())return db;}catch{}db?.close();}
             throw Error('Curtain library database not found');
           }
           NODEJS
