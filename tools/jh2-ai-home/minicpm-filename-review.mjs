@@ -71,7 +71,7 @@ const HOLIDAYS=[
  ['Hanukkah',/\b(?:hanukkah|chanukah|menorah)\b/i],
  ['Kwanzaa',/\bkwanzaa\b/i],
  ['Christmas',/\b(?:christmas|santa claus|santa hat|reindeer|christmas tree|candy cane|snowman|christmas wreath)\b/i],
- ['Halloween',/\b(?:halloween|jack.o.lantern|ghost|witch|skeleton|pumpkin lantern)\b/i],
+ ['Halloween',/\b(?:halloween|jack[\s'’_-]*o[\s'’_-]*lantern|ghost|witch|skeleton|pumpkin lantern)\b/i],
  ['Valentine',/\b(?:valentine|heart shape|hearts|romantic heart)\b/i],
  ['Breast Cancer Awareness',/\b(?:pink ribbon|breast cancer)\b/i],
  ['St. Patrick',/\b(?:shamrocks?|leprechauns?|st\.?\s*patrick(?:['’]s)?|saint patrick|four.leaf clovers?|pots? of gold)\b/i],
@@ -131,24 +131,26 @@ export function catalogClues(item={}){
  const name=clean(item.name,220),raw=[name,filename,clean(item.holiday,80),clean(item.subject,90),clean(item.category,80),clean(item.tags,160)].filter(Boolean).join(' | ');
  const fileWords=normalize(filename).replace(/^\d{4}\s+/,'').replace(/\s+(?:animated|animation|gif|png|clipart|transparent)(?:\s+\d+)?$/i,'').trim();
  const semantic=x=>x&&!/^(?:\d+|(?:smartdawn\s+)?e\s*\d+|(?:img|image|gif|frame|animation|effect|untitled|art|sprite|download|file|funimada)\s*\d*|[a-f0-9]{12,})$/i.test(x)&&/[a-z]{3}/i.test(x)&&x.split(/\s+/).length<=12;
- const strong=subjectOf([name,filename].join(' '));
- const subject=strong||titleSubject({...item,subject:''},holidayOf(raw))||(semantic(fileWords)?fileWords:null)||(semantic(normalize(name))?normalize(name):null);
- const filenameHoliday=holidayOf([name,filename].join(' ')),tagHoliday=holidayOf(raw);
+ const strong=subjectOf(filename)||subjectOf(name);
+ const subject=strong||titleSubject({...item,subject:''},holidayOf(raw))||(semantic(fileWords)?fileWords:null)||(semantic(normalize(name))?normalize(name):null)||(semantic(normalize(item.subject))?normalize(item.subject):null);
+ const filenameHoliday=holidayOf(filename)!=='Unclassified'?holidayOf(filename):holidayOf(name),tagHoliday=holidayOf(raw);
  return {name,filename,subject:subject||null,holiday:filenameHoliday!=='Unclassified'?filenameHoliday:tagHoliday,strong:!!strong,raw};
 }
 export function reconcileClues(item,caption){
  const clue=catalogClues(item),visual=interpretCaption(caption),vsubject=subjectOf(caption);
  const lower=x=>normalize(x).toLowerCase();
  const broadWords=lower(visual.label).split(/\W+/).filter(x=>x.length>=3);
- const subjectMatch=!!(clue.subject&&visual.visualValid&&visual.label!=='Unidentified animation'&&(lower(clue.subject)===lower(visual.label)||(vsubject&&subjectOf(clue.subject)===vsubject)||(broadWords.length&&broadWords.every(x=>lower(clue.subject).includes(x)))));
+ const exactMatch=!!(clue.subject&&visual.visualValid&&visual.label!=='Unidentified animation'&&(lower(clue.subject)===lower(visual.label)||(vsubject&&subjectOf(clue.subject)===vsubject)));
+ const partialMatch=!!(!exactMatch&&clue.subject&&visual.visualValid&&visual.label!=='Unidentified animation'&&broadWords.length&&broadWords.every(x=>lower(clue.subject).split(/\W+/).includes(x)));
+ const subjectMatch=exactMatch||partialMatch;
  const conflict=!!(visual.visualValid&&((vsubject&&clue.strong&&subjectOf(clue.subject)!==vsubject)||(clue.holiday!=='Unclassified'&&visual.holiday!=='Unclassified'&&visual.holiday!==clue.holiday)));
  const hasClue=!!clue.subject;
  let label=visual.label,holiday=visual.holiday,confidence=visual.confidence,classification='MiniCPM visual recognition';
  if(hasClue){
    label=clue.subject;
    holiday=clue.holiday!=='Unclassified'?clue.holiday:visual.holiday;
-   classification=subjectMatch?'Filename and image agree':'Filename-assisted; visual match uncertain';
-   confidence=subjectMatch&&!conflict?(clue.strong?'high':'medium'):'low';
+   classification=exactMatch?'Filename and image agree':partialMatch?'Filename-assisted; partial visual match':'Filename-assisted; visual match uncertain';
+   confidence=exactMatch&&!conflict?(clue.strong?'high':'medium'):partialMatch&&!conflict?'medium':'low';
    if(/\b(?:unknown|unclear|possibly|maybe|or)\b/i.test(caption))confidence='low';
    if(conflict)classification='Filename / image conflict — review';
  }else if(holiday==='Unclassified'&&clue.holiday!=='Unclassified'){
@@ -156,7 +158,7 @@ export function reconcileClues(item,caption){
  }
  if(holiday==='Unclassified'&&visual.visualValid&&!hasClue)holiday='General';
  if(!visual.visualValid)confidence='low';
- return {...visual,label,holiday,confidence,classification,visualDescription:clean(caption,240),catalogClue:clue.subject,metadataAuthoritative:false,needsReview:confidence==='low'||conflict||!visual.visualValid};
+ return {...visual,label,holiday,confidence,classification,visualDescription:clean(caption,240),catalogClue:clue.subject,metadataAuthoritative:false,needsReview:confidence==='low'||partialMatch||conflict||!visual.visualValid};
 }
 export function classifyAnimation(item,visual={}){
  const valid=visual.visualModel===GEMMA&&visual.visualValid===true;
