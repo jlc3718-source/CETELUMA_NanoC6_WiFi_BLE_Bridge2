@@ -1,0 +1,158 @@
+name: JH2 top four vision finalists - round 2 adaptive cutoff
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/jh2-vision-finalists-round2.yml']
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  finalists:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 160
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/jh2-ai-home/vision_benchmark_finalists_10.py
+          sparse-checkout-cone-mode: false
+      - name: Prepare round two and adaptive cutoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$RUNNER_TEMP/jh2-vision-finalists-$GITHUB_RUN_ID"
+          mkdir -p "$ROOT"
+          printf 'ROUND2_ROOT=%s\n' "$ROOT" >> "$GITHUB_ENV"
+          printf '266.30\n' > "$ROOT/budget.txt"
+          python3 -m py_compile tools/jh2-ai-home/vision_benchmark_finalists_10.py
+          curl -fsS --max-time 10 http://127.0.0.1:11434/api/version | python3 -c 'import json,sys;d=json.load(sys.stdin);assert tuple(map(int,d["version"].split("-")[0].split(".")[:3])) >= (0,40,15);print("Ollama",d["version"])'
+          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null
+          test "$(df -Pm / | awk 'NR==2{print $4}')" -ge 26000
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          # Each model gets an independent cold preload and identical timed fixture set.
+          cat > "$ROOT/run-one.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          export MODEL="$1"
+          export RESULT_DIR="$ROUND2_ROOT/${MODEL//:/-}"
+          mkdir -p "$RESULT_DIR"
+          test ! -e "$ROUND2_ROOT/health-failure"
+          export BENCHMARK_BUDGET="$(cat "$ROUND2_ROOT/budget.txt")"
+          echo "ROUND2_START model=$MODEL cutoff=$BENCHMARK_BUDGET"
+          new=0
+          cleanup() {
+            rc=$?
+            trap - EXIT INT TERM
+            timeout 30 sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" >/dev/null 2>&1 || true
+            if [ "$new" -eq 1 ]; then
+              timeout 60 sudo -n docker exec jh2-ai-llm ollama rm "$MODEL" >/dev/null 2>&1 || true
+            fi
+            if ! sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null ||
+               ! test "$(sudo -n docker inspect --format '{{.State.Running}}' jason-home-2-web)" = true ||
+               ! curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'; then
+              touch "$ROUND2_ROOT/health-failure"
+              rc=1
+            fi
+            if [ "$rc" -ne 0 ]; then
+              printf '{"model":"%s","status":"technical_failure","exit_code":%s}\n' "$MODEL" "$rc" > "$RESULT_DIR/failure.json"
+            fi
+            grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM
+          test "$(df -Pm / | awk 'NR==2{print $4}')" -ge 26000
+          if ! sudo -n docker exec jh2-ai-llm ollama show "$MODEL" >/dev/null 2>&1; then
+            new=1
+            start=$(date +%s)
+            timeout 1500 sudo -n docker exec jh2-ai-llm ollama pull "$MODEL" > "$RESULT_DIR/pull.log" 2>&1 || { tail -c 3000 "$RESULT_DIR/pull.log"; exit 1; }
+            echo "DOWNLOAD_SECONDS=$(($(date +%s)-start))"
+          fi
+          sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if ! timeout --kill-after=30 660 python3 -u tools/jh2-ai-home/vision_benchmark_finalists_10.py; then
+            sudo -n docker logs --since "$started" --timestamps jh2-ai-llm 2>&1 | grep -Ei 'unknown model architecture|error loading|failed to load|level=ERROR|out of memory|terminated|panic' | tail -40 | cut -c1-1500 || true
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json,os,pathlib
+          root=pathlib.Path(os.environ['ROUND2_ROOT'])
+          d=json.loads((pathlib.Path(os.environ['RESULT_DIR'])/'result.json').read_text())
+          old=float((root/'budget.txt').read_text())
+          elapsed=d.get('processing_elapsed_seconds')
+          if d['completed']==10 and not d['speed_cutoff'] and not d['memory_abort'] and elapsed and elapsed<old:
+              (root/'budget.txt').write_text(str(elapsed)+'\n')
+              print('NEW_FASTEST_COMPLETE_TIME',elapsed,'seconds',flush=True)
+          else:
+              print('CUTOFF_UNCHANGED',old,'seconds',flush=True)
+          PY
+          SH
+          chmod 700 "$ROOT/run-one.sh"
+      - name: Benchmark MiniCPM V4.6 1B
+        continue-on-error: true
+        shell: bash
+        run: bash "$ROUND2_ROOT/run-one.sh" 'minicpm-v4.6:1b'
+      - name: Benchmark Qwen 3.5 0.8B
+        continue-on-error: true
+        shell: bash
+        run: bash "$ROUND2_ROOT/run-one.sh" 'qwen3.5:0.8b'
+      - name: Benchmark Bonsai 2 2B
+        continue-on-error: true
+        shell: bash
+        run: bash "$ROUND2_ROOT/run-one.sh" 'bonsai-2:2b'
+      - name: Benchmark LFM3 VL 2B
+        continue-on-error: true
+        shell: bash
+        run: bash "$ROUND2_ROOT/run-one.sh" 'lfm3-vl:2b'
+      - name: Rank finalists and verify production
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${ROUND2_ROOT:-}"
+          python3 - <<'PY'
+          import pathlib,os,json
+          p=pathlib.Path(os.environ['ROUND2_ROOT'])
+          models=['minicpm-v4.6:1b','qwen3.5:0.8b','bonsai-2:2b','lfm3-vl:2b']
+          results=[]
+          for model in models:
+              folder=p/model.replace(':','-')
+              f=folder/'result.json'
+              if f.exists():
+                  d=json.loads(f.read_text())
+                  t=d.get('processing_elapsed_seconds')
+                  d['correct_per_minute']=60*d['correct']/t if t and t>0 else None
+                  d['technical_failure']=(folder/'failure.json').exists()
+                  results.append(d)
+              else:results.append({'model':model,'technical_failure':True,'correct_per_minute':None})
+          results.sort(key=lambda d: d['correct_per_minute'] if d['correct_per_minute'] is not None else -1,reverse=True)
+          report={'round':2,'final_speed_cutoff_seconds':float((p/'budget.txt').read_text()),'results':results}
+          (p/'leaderboard.json').write_text(json.dumps(report,indent=2))
+          print('ROUND2_LEADERBOARD',json.dumps([{k:d.get(k) for k in ('model','correct','completed','processing_elapsed_seconds','correct_per_minute','speed_budget_seconds','speed_cutoff','technical_failure')} for d in results]),flush=True)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('## Round 2 adaptive speed leaderboard\n\n| Model | Correct | Seconds | Correct/min | Cutoff | Status |\n|---|---:|---:|---:|---:|---|\n')
+              for d in results:
+                  def fmt(v):return f'{v:.3f}' if isinstance(v,(int,float)) else '—'
+                  status='technical failure' if d.get('technical_failure') else 'cutoff' if d.get('speed_cutoff') else 'completed' if d.get('completed')==10 else 'incomplete'
+                  f.write(f"| {d['model']} | {d.get('correct','—')} | {fmt(d.get('processing_elapsed_seconds'))} | {fmt(d.get('correct_per_minute'))} | {fmt(d.get('speed_budget_seconds'))} | {status} |\n")
+              f.write(f"\nFinal speed benchmark: {report['final_speed_cutoff_seconds']:.3f}s. No production model promotion.\n")
+          PY
+          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home-2-web jason-home jh2-ai-llm
+          sudo -n docker exec jh2-ai-llm ollama show gemma4:12b >/dev/null
+          curl -fsS --max-time 10 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
+          test ! -e "$ROUND2_ROOT/health-failure"
+          python3 -c 'import json,os,pathlib;d=json.loads((pathlib.Path(os.environ["ROUND2_ROOT"])/"leaderboard.json").read_text());assert not any(x.get("technical_failure") for x in d["results"]), "At least one finalist had a technical failure"'
+      - name: Preserve all round two scores
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vision-finalists-round2
+          path: |
+            ${{ env.ROUND2_ROOT }}/**/*.json
+            ${{ env.ROUND2_ROOT }}/budget.txt
+          if-no-files-found: warn
+          retention-days: 30
