@@ -18,6 +18,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          sparse-checkout: |
+            tools/jh2-ai-home/promote-minicpm.py
+            tools/jh2-ai-home/minicpm-vision-review.mjs
+          sparse-checkout-cone-mode: false
       - name: Install and qualify MiniCPM as the sole active model
         shell: bash
         run: |
