@@ -66,6 +66,7 @@ jobs:
           }
           NODEJS
           sudo -n docker cp "$R/db-helper.mjs" "$G:/tmp/jh2-minicpm-db-helper.mjs"
+          sudo -n docker exec -u 0 "$G" chmod 644 "/tmp/jh2-minicpm-db-helper.mjs"
           sudo -n docker exec -i "$G" node --input-type=module > "$S/real-examples.json" <<'NODEJS'
           import {openLibrary} from '/tmp/jh2-minicpm-db-helper.mjs';
           import {decodeGif40} from '/app/ai_home_autonomous.mjs';
@@ -178,6 +179,7 @@ jobs:
           console.log(JSON.stringify(report));db.close();
           NODEJS
           sudo -n docker cp "$R/scan-status.mjs" "$G:/tmp/jh2-minicpm-scan-status.mjs"
+          sudo -n docker exec -u 0 "$G" chmod 644 "/tmp/jh2-minicpm-scan-status.mjs"
           for i in $(seq 1 18);do
             status="$(sudo -n docker exec "$G" node /tmp/jh2-minicpm-scan-status.mjs)"
             echo "LIBRARY_SCAN_STATUS $status"
