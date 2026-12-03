@@ -37,23 +37,18 @@ function nativeGemma(url,body){
 export async function gemmaRequest(input,init={}){
  const u=new URL(typeof input==='string'?input:input.url||String(input));
  if(!/\/(?:api\/chat|api\/generate|v1\/chat\/completions)$/.test(u.pathname)||!init.body)return fetch(input,init);
- let body;try{body=JSON.parse(init.body)}catch{return fetch(input,init)}
- if(body.model!==GEMMA)return fetch(input,init);
+ let body;try{body=JSON.parse(init.body)}catch{throw Error('Invalid local inference request')}
+ if(body.model!==GEMMA)throw Error('Only MiniCPM is enabled for AI Home inference');
  return gemmaInference(async()=>{
   const chat=u.pathname.endsWith('/v1/chat/completions');
-  const planning=chat&&Array.isArray(body.messages)&&body.messages.some(m=>m.role==='system'&&String(m.content).includes('nightly show director'));
-  const opts={...body.options,num_ctx:4096,draft_num_predict:0,num_batch:256,num_thread:2,num_predict:chat?(planning?1024:Math.min(1200,Math.max(512,Number(body.max_tokens||body.max_completion_tokens||body.options?.num_predict)||800))):Math.min(512,Number(body.options?.num_predict)||400)};
+  const opts={...body.options,num_ctx:4096,num_batch:256,num_thread:2,num_predict:Math.min(1200,Math.max(48,Number(body.max_tokens||body.max_completion_tokens||body.options?.num_predict)||800))};
   if(chat){
    u.pathname='/api/chat';
    const format=body.response_format?.json_schema?.schema||(body.response_format?.type==='json_object'?'json':undefined);
    const native={model:GEMMA,messages:body.messages,format,keep_alive:'5m',options:{...opts,temperature:body.temperature??0.2}};
-   let res=await nativeGemma(u,native);
+   const res=await nativeGemma(u,native);
    if(!res.ok)return res;
-   let x=await res.json();
-   // A thinking budget can exhaust the context before emitting JSON.
-   // Retry once with direct structured decoding rather than publishing an
-   // invalid or incomplete plan. Normal plan validation remains mandatory.
-   if(planning&&!x.message?.content?.trim()){res=await nativeGemma(u,native);if(!res.ok)return res;x=await res.json();}
+   const x=await res.json();
    return new Response(JSON.stringify({model:GEMMA,choices:[{message:{role:'assistant',content:x.message?.content||''},finish_reason:'stop'}],usage:{prompt_tokens:x.prompt_eval_count||0,completion_tokens:x.eval_count||0}}),{status:200,headers:{'content-type':'application/json'}});
   }
   return nativeGemma(u,{...body,keep_alive:'5m',options:opts});
@@ -205,7 +200,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   const tagCols=new Set(db.prepare('PRAGMA table_info(curtain_internet_tags)').all().map(c=>c.name));
   const fields=['holiday','subject','category','tags'].map(k=>tagCols.has(k)&&cols.has(k)?'coalesce(nullif(t.'+k+',\'\'),a.'+k+') '+k:tagCols.has(k)?'t.'+k:cols.has(k)?'a.'+k:'NULL '+k).join(',');
   const i=db.prepare("SELECT a.id,a.sha256 sha,CASE WHEN f.id IS NOT NULL OR lower(a.source||' '||a.name) LIKE '%funimada%' THEN 'Funimada' ELSE 'Internet Art' END source,a.name,a.kind,a.original_filename,a.frame_count,"+fields+" FROM curtain_internet_art a LEFT JOIN curtain_funimada_optimization f ON f.id=a.id "+(tagCols.has('id')?'LEFT JOIN curtain_internet_tags t ON t.id=a.id ':'')+"WHERE a.parent_sequence IS NULL AND a.id NOT IN (SELECT id FROM curtain_internet_hidden_gallery) AND a.id NOT IN (SELECT id FROM curtain_internet_to_import WHERE state='pending')").all();
-  const a=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ai_home_imported_art'").get()?db.prepare("SELECT id,name,gif FROM ai_home_imported_art").all().map(x=>({id:x.id,name:x.name,source:'Internet Art',sha:hash(x.gif),kind:'gif',imported:true})):[];
+  const a=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='ai_home_imported_art'").get()?Array.from(db.prepare("SELECT id,name,gif FROM ai_home_imported_art").iterate(),x=>({id:x.id,name:x.name,source:'Internet Art',sha:hash(x.gif),kind:'gif',imported:true})):[];
   return [...new Map([...f,...i,...a].filter(x=>SHA.test(x.sha||'')).map(x=>[x.sha,x])).values()];
  }
  const rowFor=sha=>db.prepare('SELECT * FROM ai_home_vision_v1 WHERE sha=?').get(sha);
@@ -232,7 +227,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   }
   if(!frames.length)throw Error('Missing PNG frames');
   for(const f of frames)if(f.length>8*1024*1024||f.length<24||f.subarray(0,8).toString('hex')!=='89504e470d0a1a0a'||f.readUInt32BE(16)>4096||f.readUInt32BE(20)>4096||f.readUInt32BE(16)*f.readUInt32BE(20)>4000000)throw Error('PNG raster dimensions exceed safety limit');
-  return {image:frames[Math.floor(frames.length/2)],frames:[],delays:frames.map(()=>180),metrics:{colors:[],motion:frames.length>1||item.frame_count>1?'Animated PNG artwork':'Still'},preview:frames.map(f=>'data:image/png;base64,'+f.toString('base64'))};
+  return {image:frames[Math.floor(frames.length/2)],frames:[],delays:frames.map(()=>180),metrics:{colors:[],motion:frames.length>1||item.frame_count>1?'Animated PNG artwork':'Still'},preview:frames.filter(f=>f.length<=150000).map(f=>'data:image/png;base64,'+f.toString('base64'))};
  }
  const failures=new Map();
  const attempted=a=>a?.analysisVersion===ANALYSIS_VERSION&&a.model===GEMMA&&(a.visualValid===true||a.scanFailure===true);
@@ -247,7 +242,6 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
    const a=decodeFor(item,bytes),metrics=a.metrics;
    let visual;try{visual=await infer(a.image,item,GEMMA);if(visual?.visualModel!==GEMMA||visual.visualValid!==true)throw Error('MiniCPM classification missing')}catch(e){throw Error('Visual recognition unavailable: '+clean(e.message,100));}
    const result=classifyAnimation(item,visual);
-   const previous=rowFor(item.sha);
    const preview=a.preview;
    const analysis={...result,...metrics,preview,delays:a.delays,model:GEMMA,originalName:item.name};
    db.prepare("INSERT INTO ai_home_vision_v1(sha,asset_id,source,analysis,review,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(sha) DO UPDATE SET asset_id=excluded.asset_id,source=excluded.source,analysis=excluded.analysis,review=CASE WHEN ai_home_vision_v1.review IN ('confirmed','rejected') THEN ai_home_vision_v1.review ELSE excluded.review END,updated=excluded.updated ").run(item.sha,item.id,item.source,JSON.stringify(analysis),result.needsReview?'pending':'auto',clock());
