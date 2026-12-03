@@ -70,11 +70,11 @@ const HOLIDAYS=[
  ['Juneteenth',/\bjuneteenth\b/i],
  ['Hanukkah',/\b(?:hanukkah|chanukah|menorah)\b/i],
  ['Kwanzaa',/\bkwanzaa\b/i],
- ['Christmas',/\b(?:christmas|santa claus|santa hat|reindeer|christmas tree|candy cane|snowman|christmas wreath)\b/i],
- ['Halloween',/\b(?:halloween|jack[\s'’_-]*o[\s'’_-]*lantern|ghost|witch|skeleton|pumpkin lantern)\b/i],
+ ['Christmas',/\b(?:christmas|santa(?: claus| hat)?|reindeer|christmas tree|candy cane|snowman|christmas wreath)\b/i],
+ ['Halloween',/\b(?:halloween|jack[\s'’_-]*o[\s'’_-]*lantern|ghosts?|witch|skeleton|pumpkin lantern)\b/i],
  ['Valentine',/\b(?:valentine|heart shape|hearts|romantic heart)\b/i],
  ['Breast Cancer Awareness',/\b(?:pink ribbon|breast cancer)\b/i],
- ['St. Patrick',/\b(?:shamrocks?|leprechauns?|st\.?\s*patrick(?:['’]s)?|saint patrick|four.leaf clovers?|pots? of gold)\b/i],
+ ['St. Patrick',/\b(?:shamrocks?|leprechauns?|st\.?\s*patrick(?:['’]s)?|saint patrick|four.leaf clovers?|pots? (?:of )?gold)\b/i],
  ['Easter',/\b(?:easter|easter egg|easter bunny)\b/i],
  ['Thanksgiving',/\b(?:thanksgiving|turkey bird|cornucopia)\b/i],
  ['Patriotic',/\b(?:american flag|united states flag|us flag|usa flag|stars and stripes)\b/i],
@@ -135,11 +135,12 @@ export function catalogClues(item={}){
  const filename=clean(item.original_filename,220).split(/[\\/]/).pop().replace(/\.(gif|png|webp|jpe?g|apng)$/i,'');
  const name=clean(item.name,220),parts=name.split(/\s*[·|]\s*/).map(sourceWords).filter(Boolean);
  const fileWords=sourceWords(filename),nameWords=parts.length>1?parts.slice(1).find(x=>!genericName(x)&&holidayOf(x)!==x)||parts[0]:parts[0];
- const usable=x=>!genericName(x)&&x.length<=90&&x.split(/\s+/).length<=12;
+ const usable=x=>!genericName(x)&&!/^(?:smart\s*dawn\s*)?e\s*\d*$/i.test(x)&&x.length<=90&&x.split(/\s+/).length<=12;
  const strong=subjectOf(fileWords)||subjectOf(nameWords)||subjectOf(name);
  const directHoliday=holidayOf(fileWords)!=='Unclassified'?holidayOf(fileWords):holidayOf(name);
  const fieldHoliday=holidayOf(item.holiday);
- const holiday=directHoliday!=='Unclassified'?directHoliday:fieldHoliday;
+ const inferredHoliday=strong?holidayOf(strong):'Unclassified';
+ const holiday=directHoliday!=='Unclassified'?directHoliday:fieldHoliday!=='Unclassified'?fieldHoliday:inferredHoliday;
  const numbered=/^(?:smartdawn\s+)?e[\s_-]*\d+$/i.test(normalize(name));
  const directSubject=strong||(usable(fileWords)?fileWords:null)||(!numbered&&usable(nameWords)?nameWords:null);
  const fallback=usable(sourceWords(item.subject))?sourceWords(item.subject):null;
@@ -150,7 +151,7 @@ export function reconcileClues(item,caption){
  const visualUsable=visual.visualValid&&visual.label!=='Unidentified animation'&&!/\b(?:unknown|unclear|possibly|maybe|cannot identify|or)\b/i.test(caption);
  const lower=x=>normalize(x).toLowerCase();
  const exact=!!(clue.subject&&visualUsable&&(lower(clue.subject)===lower(visual.label)||(subjectOf(clue.subject)&&subjectOf(clue.subject)===subjectOf(caption))));
- const sourceHoliday=clue.directHoliday;
+ const sourceHoliday=clue.directHoliday!=='Unclassified'?clue.directHoliday:clue.strong?holidayOf(clue.subject):'Unclassified';
  // Only explicit contradictory seasonal evidence is a conflict. Generic or
  // inaccurate visual descriptions do not overrule a descriptive original name.
  const holidayConflict=visualUsable&&sourceHoliday!=='Unclassified'&&visual.holiday!=='Unclassified'&&sourceHoliday!==visual.holiday;
@@ -290,7 +291,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
   const all=inventory(),map=new Map(all.map(x=>[x.sha,x]));
   const old=db.prepare("SELECT sha,review,analysis FROM ai_home_vision_v1 WHERE json_valid(analysis) AND json_extract(analysis,'$.analysisVersion')=6 AND json_extract(analysis,'$.model')=? AND (json_extract(analysis,'$.visualValid')=1 OR json_extract(analysis,'$.scanFailure')=1)").all(GEMMA);
   const write=db.prepare("UPDATE ai_home_vision_v1 SET analysis=?,review=?,updated=? WHERE sha=? AND review NOT IN ('confirmed','rejected')");
-  let auto=0,deferred=0,unreadable=0;
+  let auto=0,deferred=0,unreadable=0,retry=0;
   db.exec('BEGIN IMMEDIATE');
   try{
    for(const row of old){
@@ -299,13 +300,14 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
     if(row.review==='unreadable'){write.run(JSON.stringify({...prior,analysisVersion:ANALYSIS_VERSION}),row.review,clock(),row.sha);unreadable++;continue;}
     const caption=prior.visualValid?prior.visualDescription||prior.description||'unknown':'unknown';
     const evidence=reconcileClues(item,caption),result=classifyAnimation(item,{...evidence,visualModel:GEMMA});
+    if(result.autoDeferred){retry++;continue;} // Re-run unresolved artwork with the live model once.
     const analysis={...prior,...result,model:GEMMA,scanFailure:!result.visualValid};
     write.run(JSON.stringify(analysis),result.autoDeferred?'deferred':'auto',clock(),row.sha);
     if(result.autoDeferred)deferred++;else auto++;
    }
    db.exec('COMMIT');
   }catch(e){db.exec('ROLLBACK');throw e;}
-  invalidateSummary();return {auto,deferred,unreadable,migrated:auto+deferred+unreadable};
+  invalidateSummary();return {auto,deferred,unreadable,retry,migrated:auto+deferred+unreadable};
  }
  async function tick(){
   if(busy||clock()<next)return;busy=true;let item;
