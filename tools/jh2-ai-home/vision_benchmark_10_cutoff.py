@@ -59,7 +59,7 @@ def pixel(subject,x,y):
     return black
 FIXTURES=[
  ('christmas tree',r'\b(tree|fir|pine|evergreen|conifer)\b'),('flower',r'\b(flower|blossom|bloom|daisy|tulip|poppy|plant|rose)\b'),
- ('snowman',r'\b(snow\s?man|snow\s?person)\b'),('heart',r'\bheart\b'),('pumpkin',r'\b(pumpkin|jack[\s-]*o['’\s-]*lantern)\b'),
+ ('snowman',r'\b(snow\s?man|snow\s?person)\b'),('heart',r'\bheart\b'),('pumpkin',r"\b(pumpkin|jack[\s-]*o['’\s-]*lantern)\b"),
  ('star',r'\bstar\b'),('gift box',r'\b(gift|present|parcel|package)\b'),('candy cane',r'\b(candy\s*cane|peppermint\s*(stick|cane)|striped\s*cane)\b'),
  ('crescent moon',r'\b(moon|crescent)\b'),('american flag',r'\b(flag|stars and stripes|american flag|us flag)\b')]
 def png(subject):
