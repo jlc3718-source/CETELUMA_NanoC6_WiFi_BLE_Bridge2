@@ -160,10 +160,12 @@ jobs:
             if ! sudo -n docker exec "$C" ollama show "$M" >/dev/null 2>&1;then
               if ! timeout 1200 sudo -n docker exec "$C" ollama pull "$M";then echo 'Download failed';continue;fi
             fi
-            # Read the complete response rather than closing a pipe early under pipefail.
             if ! sudo -n docker exec "$C" ollama show "$M" > "$R/model-info" 2>&1;then cat "$R/model-info";continue;fi
             cat "$R/model-info"
-            if ! grep -Eq '^[[:space:]]+vision[[:space:]]*
+            if ! grep -Eq '^[[:space:]]+vision[[:space:]]*$' "$R/model-info";then
+              echo 'Checking structured capability metadata'
+              if ! python3 -c 'import json,urllib.request,sys; req=urllib.request.Request("http://127.0.0.1:11434/api/show",data=json.dumps({"model":sys.argv[1]}).encode(),headers={"Content-Type":"application/json"}); d=json.load(urllib.request.urlopen(req,timeout=30)); print("Capabilities:",d.get("capabilities")); assert "vision" in d.get("capabilities",[])' "$M";then echo 'Vision capability not established';continue;fi
+            fi
             # Avoid force-stopping the production model; let the Ollama scheduler handle residency.
             cp "$R/backup/"* "$R/stage/"
             python3 - <<'PY'
@@ -213,104 +215,6 @@ jobs:
               grep -E '^(MemAvailable|SwapFree):' /proc/meminfo
               zramctl || true
             fi
-            health || { echo 'Host services unhealthy; stopping safely';exit 1; }
-            if [ "$result" = pass ];then
-              echo "JH2_SELECTED_MODEL=$M" >> "$GITHUB_ENV"
-              echo "JH2_SELECTED_CONTEXT=$CTX" >> "$GITHUB_ENV"
-              echo "JH2_SELECTED_BATCH=$BATCH" >> "$GITHUB_ENV"
-              echo "Qualified candidate $M"
-              exit 0
-            fi
-            sleep 10
-          done
-          echo 'All four configured candidate profiles failed. Production 12B remains unchanged.'
-          exit 1
-      - name: Promote validated candidate with automatic rollback
-        shell: bash
-        run: |
-          set -euo pipefail
-          G=jason-home-2-web
-          C=jh2-ai-llm
-          R="$JH2_TEST_ROOT"
-          M="$JH2_SELECTED_MODEL"
-          files=(ai_home_vision_review.mjs ai_home_gateway_authority.mjs)
-          echo "Promoting $M context=$JH2_SELECTED_CONTEXT batch=$JH2_SELECTED_BATCH"
-          for f in "${files[@]}";do test "$(sudo -n docker exec "$G" sha256sum "/app/$f"|awk '{print $1}')" = "$(sha256sum "$R/backup/$f"|awk '{print $1}')";done
-          before=$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)
-          case "$before" in 200|301|302|303|307|308|401|403) ;; *) exit 1;;esac
-          success=0
-          rollback(){
-            if [ "$success" = 1 ];then return;fi
-            set +e
-            for f in "${files[@]}";do sudo -n docker cp "$R/backup/$f" "$G:/app/$f";done
-            sudo -n docker restart "$G" >/dev/null
-            sudo -n docker exec "$C" ollama stop "$M" >/dev/null 2>&1 || true
-            echo 'Production restored to prior configuration.'
-          }
-          trap rollback EXIT
-          for f in "${files[@]}";do sudo -n docker cp "$R/stage/$f" "$G:/app/$f";sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f";done
-          sudo -n docker restart "$G" >/dev/null
-          code=000
-          for i in $(seq 1 45);do
-            code=$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)
-            if [ "$code" = "$before" ];then break;fi
-            sleep 2
-          done
-          test "$code" = "$before"
-          sudo -n docker exec -e "JH2_SELECTED_MODEL=$M" "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel} from "/app/ai_home_vision_review.mjs";const m=process.env.JH2_SELECTED_MODEL;if(visionModel()!==m||preferredPlanningModel()!==m)process.exit(1);console.log("26B vision and planning selected");'
-          curl -fsS --max-time 8 http://127.0.0.1:8284/status.php | python3 -c 'import json,sys;d=json.load(sys.stdin);assert d.get("installed") and not d.get("maintenance")'
-          sudo -n docker inspect --format '{{.Name}} running={{.State.Running}}' jason-home "$G"
-          sudo -n docker exec "$C" ollama list
-          success=1
-          echo "26B VISION PRODUCTION RELEASE INSTALLED; previous 12B retained; backup=$R"
- "$R/model-info";then
-              echo 'Model does not advertise vision; checking structured metadata'
-              if ! python3 -c 'import json,urllib.request,sys; req=urllib.request.Request("http://127.0.0.1:11434/api/show",data=json.dumps({"model":sys.argv[1]}).encode(),headers={"Content-Type":"application/json"}); d=json.load(urllib.request.urlopen(req,timeout=30)); print("Capabilities:",d.get("capabilities")); assert "vision" in d.get("capabilities",[])' "$M";then echo 'Vision capability not established';continue;fi
-            fi
-            # Avoid force-stopping the production model; let the Ollama scheduler handle residency.
-            cp "$R/backup/"* "$R/stage/"
-            python3 - <<'PY'
-          import os,pathlib,re
-          p=pathlib.Path(os.environ['R'])/'stage'
-          for n in ['ai_home_vision_review.mjs','ai_home_gateway_authority.mjs']:
-              f=p/n;s=f.read_text()
-              assert 'gemma4:12b' in s,'Unexpected live model configuration'
-              s=s.replace('gemma4:12b',os.environ['M'])
-              if n=='ai_home_vision_review.mjs':
-                  s=re.sub(r'\bnum_ctx:\s*4096\b','num_ctx:'+os.environ['CTX'],s)
-                  s=re.sub(r'\bnum_batch:\s*128\b','num_batch:'+os.environ['BATCH']+',use_mmap:'+os.environ['MMAP'],s)
-                  # Avoid wasting the restricted context on hidden reasoning.
-                  s=s.replace('think:planning','think:false')
-              f.write_text(s)
-          PY
-            flag="$R/pressure";rm -f "$flag"
-            (
-              low=0
-              while sleep 3;do
-                read -r avail swap < <(awk '/^MemAvailable:/{a=int($2/1024)} /^SwapFree:/{s=int($2/1024)} END{print a,s}' /proc/meminfo)
-                if [ "$avail" -lt 800 ] || [ "$swap" -lt 2048 ];then low=$((low+1));else low=0;fi
-                if [ "$low" -ge 5 ];then
-                  echo "Memory safety abort: RAM available=$avail MiB swap free=$swap MiB"
-                  touch "$flag"
-                  timeout 30 sudo -n docker exec "$C" ollama stop "$M" || true
-                  break
-                fi
-              done
-            ) &
-            monitor=$!
-            trap 'kill "$monitor" 2>/dev/null || true; timeout 30 sudo -n docker exec "$C" ollama stop "$M" >/dev/null 2>&1 || true' EXIT
-            result=fail
-            if timeout 1500 python3 -u "$R/probe.py" && [ ! -e "$flag" ];then
-              echo 'Preliminary qualification passed; running real application planning and artwork.'
-              if timeout 1800 sudo -n docker run --rm --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --entrypoint "$node" -e "JH2_CANDIDATE=$M" --mount "type=bind,source=$R/stage,target=/stage,readonly" "$image" /stage/qualify.mjs && [ ! -e "$flag" ];then
-                result=pass
-              fi
-            fi
-            kill "$monitor" 2>/dev/null || true
-            wait "$monitor" 2>/dev/null || true
-            timeout 30 sudo -n docker exec "$C" ollama stop "$M" || true
-            trap - EXIT
-            echo "Result: $result for $spec"
             health || { echo 'Host services unhealthy; stopping safely';exit 1; }
             if [ "$result" = pass ];then
               echo "JH2_SELECTED_MODEL=$M" >> "$GITHUB_ENV"
