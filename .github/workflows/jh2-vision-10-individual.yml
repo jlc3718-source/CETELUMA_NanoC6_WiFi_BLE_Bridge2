@@ -1,4 +1,4 @@
-name: JH2 individual ten-image vision benchmarks
+name: JH2 individual vision benchmarks - 266 second cutoff
 on:
   workflow_dispatch:
   push:
@@ -8,30 +8,18 @@ permissions:
   contents: read
 concurrency:
   group: jh2-ai-home-production
-  cancel-in-progress: ${{ github.run_number <= 2 }}
+  cancel-in-progress: true
 jobs:
   benchmark:
     name: "${{ matrix.name }}"
     if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
     runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
-    timeout-minutes: 80
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       max-parallel: 1
       matrix:
         include:
-          - name: 'Gemma 4 12B baseline'
-            model: 'gemma4:12b'
-            index: '01'
-          - name: 'Gemma 4 E4B'
-            model: 'gemma4:e4b'
-            index: '02'
-          - name: 'Gemma 4 E2B'
-            model: 'gemma4:e2b'
-            index: '03'
-          - name: 'Gemma 3 12B'
-            model: 'gemma3:12b'
-            index: '04'
           - name: 'Gemma 3 4B'
             model: 'gemma3:4b'
             index: '05'
@@ -126,7 +114,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          sparse-checkout: tools/jh2-ai-home/vision_benchmark_10.py
+          sparse-checkout: tools/jh2-ai-home/vision_benchmark_10_cutoff.py
           sparse-checkout-cone-mode: false
       - name: Prepare isolated model test
         shell: bash
@@ -152,12 +140,12 @@ jobs:
           fi
           sudo -n docker exec jh2-ai-llm ollama show "$MODEL"
           sudo -n docker exec jh2-ai-llm ollama stop "$MODEL" || true
-      - name: Classify ten identical images and measure speed
+      - name: Classify images with 266.3 second processing cutoff
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m py_compile tools/jh2-ai-home/vision_benchmark_10.py
-          timeout --kill-after=30 3300 python3 -u tools/jh2-ai-home/vision_benchmark_10.py
+          python3 -m py_compile tools/jh2-ai-home/vision_benchmark_10_cutoff.py
+          timeout --kill-after=30 660 python3 -u tools/jh2-ai-home/vision_benchmark_10_cutoff.py
       - name: Preserve per-image results
         if: always()
         uses: actions/upload-artifact@v4
