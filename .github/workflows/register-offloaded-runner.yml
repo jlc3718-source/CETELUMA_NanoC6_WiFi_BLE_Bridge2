@@ -2,6 +2,15 @@ name: Register isolated Run All Tasks runner
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Check Oracle prerequisites or install the dedicated runner
+        required: true
+        type: choice
+        options:
+          - preflight
+          - install
+        default: preflight
 
 permissions:
   contents: read
@@ -21,7 +30,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Preflight isolated runner prerequisites
+      - name: Check isolated runner prerequisites
         shell: bash
         run: |
           set -euo pipefail
@@ -29,14 +38,20 @@ jobs:
           command -v systemctl >/dev/null
           command -v curl >/dev/null
           command -v tar >/dev/null
-          sudo -n true
           test "$(uname -m)" = "aarch64"
-          echo "Oracle ARM64 runner-service prerequisites are available."
+          sudo -n true
+          sudo -n systemctl --version >/dev/null
+          available_mib="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
+          free_mib="$(df -Pm "$HOME" | awk 'NR==2{print $4}')"
+          test "$free_mib" -ge 1024
+          echo "Preflight passed: ARM64, systemd service install, sudo, disk $free_mib MiB, RAM available $available_mib MiB."
+          echo "No application, model, schedule, or task data was changed."
 
       - name: Install separate private-repository runner
+        if: inputs.mode == 'install'
         shell: bash
         env:
-          OFFLOAD_RUNNER_TOKEN: \${{ secrets.OFFLOAD_TASK_RUNNER_TOKEN_TEMP }}
+          OFFLOAD_RUNNER_TOKEN: ${{ secrets.OFFLOAD_TASK_RUNNER_TOKEN_TEMP }}
         run: |
           set -euo pipefail
           set +x
