@@ -1,0 +1,81 @@
+name: Register isolated Run All Tasks runner
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offloaded-runner-bootstrap
+  cancel-in-progress: false
+
+jobs:
+  register:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: [self-hosted, Linux, ARM64, oracle, jason-home]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout bootstrap workflow only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Preflight isolated runner prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v sudo >/dev/null
+          command -v systemctl >/dev/null
+          command -v curl >/dev/null
+          command -v tar >/dev/null
+          sudo -n true
+          test "$(uname -m)" = "aarch64"
+          echo "Oracle ARM64 runner-service prerequisites are available."
+
+      - name: Install separate private-repository runner
+        shell: bash
+        env:
+          OFFLOAD_RUNNER_TOKEN: \${{ secrets.OFFLOAD_TASK_RUNNER_TOKEN_TEMP }}
+        run: |
+          set -euo pipefail
+          set +x
+          test -n "$OFFLOAD_RUNNER_TOKEN"
+          runner_root="$HOME/.local/share/offloaded-run-all-tasks/actions-runner"
+          work_root="$HOME/.local/share/offloaded-run-all-tasks/work"
+          install -d -m 700 "$runner_root" "$work_root"
+          cd "$runner_root"
+          if [ -f .runner ]; then
+            sudo -n ./svc.sh install "$(id -un)" || true
+            sudo -n ./svc.sh start
+            ./svc.sh status
+            echo "Dedicated runner already configured; service is active."
+            exit 0
+          fi
+          release_json="$(python3 - <<'PY'
+          import json, urllib.request
+          req=urllib.request.Request('https://api.github.com/repos/actions/runner/releases/latest',headers={'User-Agent':'offloaded-runner-bootstrap','Accept':'application/vnd.github+json'})
+          with urllib.request.urlopen(req,timeout=20) as r: data=json.load(r)
+          assets=data.get('assets',[])
+          asset=next((x for x in assets if x.get('name','').startswith('actions-runner-linux-arm64-') and x.get('name','').endswith('.tar.gz')),None)
+          if not asset or not asset.get('browser_download_url','').startswith('https://github.com/actions/runner/releases/download/'):
+              raise SystemExit('No verified ARM64 runner release asset found')
+          print(json.dumps({'name':asset['name'],'url':asset['browser_download_url']}))
+          PY
+          )"
+          archive_name="$(python3 -c 'import json,sys;print(json.load(sys.stdin)["name"])' <<<"$release_json")"
+          archive_url="$(python3 -c 'import json,sys;print(json.load(sys.stdin)["url"])' <<<"$release_json")"
+          curl --fail --location --silent --show-error "$archive_url" --output "$runner_root/$archive_name"
+          tar -xzf "$runner_root/$archive_name" -C "$runner_root"
+          rm -f "$runner_root/$archive_name"
+          ./config.sh \
+            --unattended \
+            --url "https://github.com/jlc3718-source/offloaded-run-all-tasks" \
+            --token "$OFFLOAD_RUNNER_TOKEN" \
+            --name "oracle-offloaded-run-all-tasks" \
+            --labels "offloaded-run-all-tasks" \
+            --work "$work_root"
+          sudo -n ./svc.sh install "$(id -un)"
+          sudo -n ./svc.sh start
+          ./svc.sh status
+          echo "Dedicated task runner is installed as its own system service."
