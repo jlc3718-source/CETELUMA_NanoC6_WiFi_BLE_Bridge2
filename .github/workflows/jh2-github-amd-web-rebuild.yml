@@ -257,6 +257,33 @@ jobs:
           echo GITHUB_SOURCE_CANDIDATE_COMPILED
           node --test "$P/autonomous.test.mjs"
           echo AUTONOMOUS_TEST_SUITE_PASS
+          node --check "$P/curtain_library.mjs"
+          node --check "$P/web/curtain-library.js"
+          cat > "$P/library-recovery.test.mjs" <<'NODE'
+          import assert from 'node:assert/strict';
+          import {DatabaseSync} from 'node:sqlite';
+          import {createCurtainLibrary} from './curtain_library.mjs';
+          const db=new DatabaseSync(':memory:');
+          db.exec("CREATE TABLE curtain_internet_art(id TEXT,name TEXT,category TEXT,holiday TEXT,source TEXT,kind TEXT,frame_count INTEGER,sha256 TEXT,original_filename TEXT,parent_sequence TEXT,gif BLOB); CREATE TABLE curtain_internet_tags(id TEXT,holiday TEXT); CREATE TABLE curtain_funimada_optimization(id TEXT); CREATE TABLE curtain_internet_hidden_gallery(id TEXT); CREATE TABLE curtain_internet_to_import(id TEXT,state TEXT); CREATE TABLE curtain_factory_gifs(effect_id INTEGER,source TEXT,gif BLOB,frame_count INTEGER,sha256 TEXT); CREATE TABLE curtain_factory_examples(effect_id INTEGER,effect_type TEXT)");
+          const bytes=Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7','base64');
+          for(const [id,name,source] of [['a','Christmas tree','Internet'],['b','Christmas star','Funimada'],['c','Hidden','Internet'],['d','Pending','Internet']])db.prepare("INSERT INTO curtain_internet_art VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(id,name,'Holiday','Christmas',source,'gif',3,id,name,null,bytes);
+          db.exec("INSERT INTO curtain_funimada_optimization VALUES('b'); INSERT INTO curtain_internet_hidden_gallery VALUES('c'); INSERT INTO curtain_internet_to_import VALUES('d','pending')");
+          for(const id of [12,51,86])db.prepare("INSERT INTO curtain_factory_gifs VALUES(?,?,?,?,?)").run(id,'SmartDawn',bytes,3,String(id));
+          let enabled=false,hold=false,commands=[];
+          const lib=createCurtainLibrary({db,enabled:()=>enabled,relay:{masterOffActive:()=>hold,enqueue:(action,payload)=>{commands.push({action,payload});return {id:1,state:'queued'}}}});
+          const list=(s='all',q='')=>lib.list(new URLSearchParams({source:s,q}));
+          assert.equal(list().total,3);assert.equal(list('internet').total,1);assert.equal(list('funimada').total,1);assert.equal(list('factory').total,1);
+          assert.equal(list('all','Christmas').total,2);assert.equal(list('all','%').total,0);
+          assert.equal(lib.list(new URLSearchParams({limit:'1'})).items.length,1);
+          assert.equal(lib.preview('a','internet').mime,'image/gif');
+          assert.throws(()=>lib.preview('c','internet'),/not available/);assert.throws(()=>lib.preview('factory-51','factory'),/not available/);
+          enabled=true;assert.throws(()=>lib.play({id:'factory-12',library:'factory'}),/Disable AI Home/);enabled=false;
+          hold=true;assert.throws(()=>lib.play({id:'factory-12',library:'factory'}),/Master OFF/);hold=false;
+          assert.equal(lib.play({id:'factory-12',library:'factory'}).commandId,1);assert.deepEqual(commands,[{action:'effect',payload:{id:12}}]);
+          console.log('CURTAIN_LIBRARY_RECOVERY_TEST_PASS');
+          db.close();
+          NODE
+          node --no-warnings=ExperimentalWarning "$P/library-recovery.test.mjs"
           python3 - <<'PY'
           # Generate a real two-frame 1x1 GIF with differing palette indices.
           import os,pathlib,struct
