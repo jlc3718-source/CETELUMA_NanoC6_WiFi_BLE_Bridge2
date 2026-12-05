@@ -1,0 +1,84 @@
+name: Oracle AMD public dashboard diagnostics
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-amd-dashboard-diagnostics
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Verify current application services and public route without changing device state
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  result=subprocess.run(cmd+["bash -s"],input="set -eu\necho RECOVERY_SERVICE\nsystemctl show jh2-runtime-recovery.service --property=ActiveState,SubState,Result\necho CONTAINERS\nsudo -n docker ps -a --filter name=jason-home --format '{{.Names}} {{.Status}} {{.Ports}}'\necho NGINX\nsudo -n nginx -t 2>&1\nsystemctl is-active nginx\necho LOCAL_BACKENDS\nfor p in 8080 8081; do curl --max-time 10 -sS -o /dev/null -w \"port $p HTTP %{http_code}\\n\" \"http://127.0.0.1:$p/api/health\" || true; done\necho TLS_DASHBOARD\ncurl --max-time 20 -sS --resolve 141.148.12.165:443:127.0.0.1 -o /dev/null -w 'dashboard HTTP %{http_code} bytes %{size_download}\\n' https://141.148.12.165/jason-home-2/\necho CERTIFICATE\nsudo -n openssl x509 -in /etc/letsencrypt/live/jh2-amd-ip/fullchain.pem -noout -dates -checkip 141.148.12.165\necho RESOURCE_STATUS\nfree -m\ndf -h /\n",capture_output=True,text=True,timeout=90)
+                  log(result.stdout)
+                  if result.returncode: log("SERVER_DIAGNOSTICS_EXIT "+str(result.returncode))
+                  import urllib.request,urllib.error
+                  for path in ("/","/jason-home-2/","/jason-home-2/api/health","/jh2-recovery-tls-ready"):
+                      try:
+                          req=urllib.request.Request("https://"+ip+path,headers={"User-Agent":"Mozilla/5.0"})
+                          with urllib.request.urlopen(req,timeout=15) as r:
+                              body=r.read(2000000)
+                              log("PUBLIC_HTTP "+path+" "+str(r.status)+" bytes="+str(len(body))+" login_form="+str(b'id="login"' in body)+" dashboard="+str(b'v3_mockup.js' in body)+" content_type="+str(r.headers.get("Content-Type")))
+                      except urllib.error.HTTPError as e:log("PUBLIC_HTTP "+path+" "+str(e.code))
+                      except Exception as e:log("PUBLIC_CONNECTION_ERROR "+path+" "+type(e).__name__)
+          try:
+              main()
+          except Exception as e:
+              log("DIAGNOSTICS_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
