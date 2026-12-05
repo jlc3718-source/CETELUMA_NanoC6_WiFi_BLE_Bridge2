@@ -102,6 +102,10 @@ jobs:
             exit 92
           fi
           if [ "$OP" = "audit" ]; then
+            AI_PRIVATE_URL="http://10.0.0.49:11434"
+            echo "AI_DEPLOY_PRIVATE_AI_TARGET address=10.0.0.49"
+            if curl -fsS --connect-timeout 4 --max-time 8 "$AI_PRIVATE_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);print("AI_DEPLOY_JH2_HOST_PRIVATE_AI_OK model="+m["name"]+" digest="+m.get("digest","")[:12]) if m else print("AI_DEPLOY_JH2_HOST_PRIVATE_AI_WRONG_MODEL")'; then :; else echo "AI_DEPLOY_JH2_HOST_PRIVATE_AI_UNREACHABLE"; fi
+            sudo -n docker exec "$G" node -e 'void(async()=>{try{const r=await fetch("http://10.0.0.49:11434/api/tags",{signal:AbortSignal.timeout(7000)});if(!r.ok){console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_HTTP_FAIL code="+r.status);return;}const d=await r.json();const m=(d.models||[]).find(x=>x.name==="minicpm-v4.6:1b");if(m)console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_OK model="+m.name+" digest="+String(m.digest||"").slice(0,12));else console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_WRONG_MODEL")}catch(e){console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_UNREACHABLE code="+(e.cause?.code||"")+" error="+e.message)}})()' || true
             if [ -n "$PARENT" ]; then
               sudo -n docker inspect --format 'AI_DEPLOY_NET_PARENT name={{.Name}} id={{.Id}} running={{.State.Running}} network={{.HostConfig.NetworkMode}} networks={{json .NetworkSettings.Networks}}' "$PARENT"
               sudo -n docker exec "$G" sh -c 'echo AI_DEPLOY_NET_ROUTES; ip -4 route; echo AI_DEPLOY_NET_ADDRS; ip -4 addr' || true
