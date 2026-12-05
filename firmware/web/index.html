@@ -470,6 +470,7 @@ input[type=checkbox],input[type=range]{accent-color:#80d09a}
   if(!API_MODE)throw new Error("preview");
   const epoch=window.andersonAuthEpoch,token=window.andersonAuthToken||"",headers=new Headers(options.headers||{});
   if(token)headers.set("X-Anderson-Session",token);
+  if(window.andersonLightingOwner)headers.set("X-Anderson-Lighting",window.andersonLightingOwner);
   const {response,text}=await controllerRequest(url,{...options,headers},timeout);
   if(epoch!==window.andersonAuthEpoch||token!==(window.andersonAuthToken||"")){
     const error=new Error("Response belongs to a previous profile session.");error.staleSession=true;throw error;
@@ -678,6 +679,31 @@ function overlapHelp(){const e=$("overlapMode").value;$("overlapHelp").textConte
   });
   document.querySelector('[data-tab="settings"]')?.addEventListener("click",refresh);
   window.addEventListener("anderson-profile-selected",e=>{if(e.detail?.id==="jason")refresh()});
+})();
+</script>
+<script>
+(function(){
+ const modes=["Wave","Meteor","Streamer","Building Blocks","Flowing Water","Chase","Horse racing","Cycle","Breathe","Jump","Strobe","Twinkling stars","Stars wink","Warning","Collision","Fireworks","Comet","Gradient Meteor","Volcano","Superluminal","Rainbow Bridge","Gradient Overlay","Static Gradient","Static Fill"];
+ const $=id=>document.getElementById(id);
+ const shell=document.createElement("div");shell.hidden=true;shell.id="dualLightingShell";shell.style.cssText="position:fixed;inset:0;z-index:10000;background:rgba(6,13,24,.94);padding:24px;overflow:auto;display:none;align-items:center;justify-content:center";
+ shell.innerHTML='<div style="width:min(100%,480px);margin:auto;background:#132238;color:#eef4ff;border:1px solid #546783;border-radius:22px;padding:22px"><h2>Choose your lighting</h2><p id="lightingActiveLabel">Checking active system…</p><button id="openOldLighting" style="width:100%;padding:18px;margin:8px 0">Open Old Lighting</button><button id="openNewLighting" style="width:100%;padding:18px;margin:8px 0">Open New Lighting</button><p id="lightingSwitchError" role="status"></p><button id="closeLightingSelector" style="width:100%;padding:12px">Keep current lighting</button></div>';
+ document.body.append(shell);
+ const switcher=document.createElement("button");switcher.textContent="Switch Lighting";switcher.id="switchLightingSystem";switcher.hidden=true;switcher.style.cssText="position:fixed;right:12px;top:12px;z-index:300;padding:7px 10px;border-radius:14px;background:#172840;color:#f4f7ff;border:1px solid #6d87a6;font-size:12px";
+ document.body.append(switcher);
+ const panel=document.createElement("details");panel.id="nativeLightingControls";panel.hidden=true;panel.style.cssText="padding:16px;margin:10px 0;border:1px solid #63738b;border-radius:16px";
+ panel.innerHTML='<summary>New Lighting · Native RGBIC Effects</summary><div style="display:grid;gap:10px;padding-top:12px"><label>Effect <select id="newLightingEffect"></select></label><label>Colors (up to 8 HEX values separated by commas)<input id="newLightingColors" value="#FF0000,#00FF0B,#FFFFFF" style="width:100%"></label><label>Speed % <input id="newLightingSpeed" type="number" min="1" max="100" value="5"></label><label>Direction <input id="newLightingDirection" type="number" min="1" max="6" value="1"></label><label>Density % <input id="newLightingDensity" type="number" min="0" max="100" value="100"></label><label>Brightness % <input id="newLightingBrightness" type="number" min="1" max="100" value="100"></label><label>Variant <input id="newLightingVariant" type="number" min="0" max="255" value="0"></label><button id="runNewLightingEffect">Apply Native Effect</button><p id="newLightingStatus" role="status"></p></div>';
+ const home=document.querySelector('.page[data-page="home"]');if(home)home.append(panel);
+ modes.forEach((name,i)=>{let o=document.createElement("option");o.value=i<22?i+1:i===22?101:102;o.textContent=name;$("newLightingEffect").append(o)});
+ let busy=false;
+ async function status(){let res=await fetch("/api/lighting-system",{cache:"no-store"});if(!res.ok)throw Error("Controller unavailable");let d=await res.json();if(!["old","new"].includes(d.active))throw Error("Unknown lighting owner");window.andersonLightingOwner=d.active;panel.hidden=d.active!=="new";switcher.textContent=(d.active==="new"?"New":"Old")+" Lighting · Switch";$("lightingActiveLabel").textContent="Active: "+(d.active==="new"?"New Lighting":"Old Lighting");return d.active}
+ function show(){shell.hidden=false;shell.style.display="flex";$("lightingSwitchError").textContent="";status().catch(e=>$("lightingSwitchError").textContent=e.message)}
+ function hide(){shell.hidden=true;shell.style.display="none"}
+ async function select(system){if(busy)return;busy=true;try{let active=await status();if(active===system){hide();return}const res=await fetch("/api/lighting-system",{method:"POST",headers:{"Content-Type":"application/json","X-Anderson-Session":window.andersonAuthToken||"","X-Anderson-Lighting":active},body:JSON.stringify({system})});if(!res.ok)throw Error(await res.text());let d=await res.json();if(!d.rebooting){await status();hide();return}$("lightingSwitchError").textContent="Switching lighting. Controller is restarting safely…";for(let n=0;n<40;n++){await new Promise(r=>setTimeout(r,1000));try{let t=await fetch("/api/boot-status",{cache:"no-store"});let ready=await t.json();if(ready.ready&&await status()===system){location.reload();return}}catch{}}$("lightingSwitchError").textContent="Controller is restarting. Reopen Anderson Home when ready."}catch(e){$("lightingSwitchError").textContent=e.message}finally{busy=false}}
+ $("openOldLighting").onclick=()=>select("old");$("openNewLighting").onclick=()=>select("new");$("closeLightingSelector").onclick=()=>{if(!busy)hide()};switcher.onclick=show;
+ $("runNewLightingEffect").onclick=async()=>{const target=$("newLightingStatus");try{await status();if(window.andersonLightingOwner!=="new")throw Error("Switch to New Lighting first");let colors=$("newLightingColors").value.split(",").map(x=>x.trim());if(!colors.length||colors.length>8||colors.some(x=>!/^#?[0-9a-f]{6}$/i.test(x)))throw Error("Enter 1–8 six-digit HEX colors");const val=id=>Number($(id).value);await post("/api/native-effect",{mode:val("newLightingEffect"),variant:val("newLightingVariant"),direction:val("newLightingDirection"),density:val("newLightingDensity"),rate:val("newLightingSpeed"),brightness:val("newLightingBrightness"),colors});target.textContent="Native effect sent."}catch(e){target.textContent=e.message}};
+ window.addEventListener("anderson-profile-selected",()=>{switcher.hidden=false;show()});
+ window.addEventListener("anderson-profile-cleared",()=>{switcher.hidden=true;panel.hidden=true;hide()});
+ status().catch(()=>{});
 })();
 </script>
 </body></html>
