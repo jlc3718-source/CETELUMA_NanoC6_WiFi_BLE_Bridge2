@@ -29,7 +29,7 @@ save(n,s)
 # Route all planning and vision requests through the same private model endpoint.
 n='ai_home_gateway_authority.mjs'; s=read(n)
 s=s.replace('gemma4:12b',MODEL)
-pat=r"const primary\(\)=>createLocalAI\(\{url:process\.env\.JH2_LOCAL_AI_URL\|\|'[^']+',model:preferredPlanningModel\(\),request:gemmaRequest\}\);"
+pat=r"const primary=\(\)=>createLocalAI\(\{url:process\.env\.JH2_LOCAL_AI_URL\|\|'[^']+',model:preferredPlanningModel\(\),request:gemmaRequest\}\);"
 replacement="const primary=()=>createLocalAI({url:'"+AI_URL+"',model:preferredPlanningModel(),request:gemmaRequest});"
 s=regex_replace(s,pat,replacement,n)
 s=replace(s,'return {tick:async()=>{','return {scan:()=>vision.tick(),tick:async()=>{',n)
