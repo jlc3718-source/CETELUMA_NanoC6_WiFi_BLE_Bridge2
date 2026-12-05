@@ -1,6 +1,7 @@
 #include "EventColorThemes.h"
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include "LightingProfile.h"
 
 static constexpr uint32_t ORIGINAL_COLOR_DICTIONARY[] = {
   0x00BD4C,0xFFFFFA,0x28FF00,0xFF0000,0xFF0024,0x0D00FF,0xE08700,0x5B00E6,0xFF0D00
@@ -294,12 +295,12 @@ void applyMajorUsEventColors(size_t index,Theme& theme){
   if(eventColorThemeIncludesEvent(EventColorTheme::MajorUS,index))applyOriginalEventColors(index,theme);
 }
 const char* eventColorPresetName(size_t index){return index<16?PRESET_NAMES[index]:"";}
-uint32_t eventColorPresetDefault(size_t index){return index<16?PRESET_DEFAULTS[index]:0;}
+uint32_t eventColorPresetDefault(size_t index){return index<16?(newLighting()?newLightingPalette(index):PRESET_DEFAULTS[index]):0;}
 uint32_t eventColorPresetValue(size_t index){if(!presetLoaded)loadEventColorPresetOverrides();return index<16?presetValues[index]:0;}
 
 void loadEventColorPresetOverrides(){
-  for(size_t i=0;i<16;i++)presetValues[i]=PRESET_DEFAULTS[i];
-  Preferences p;if(!p.begin("anderson-colors",true)){presetLoaded=true;return;}
+  for(size_t i=0;i<16;i++)presetValues[i]=newLighting()?newLightingPalette(i):PRESET_DEFAULTS[i];
+  LightingPreferences p;if(!p.begin("anderson-colors",true)){presetLoaded=true;return;}
   String raw=p.getString("saved","");p.end();JsonDocument d;
   if(raw.length()&&!deserializeJson(d,raw)&&d.is<JsonArray>()&&d.as<JsonArray>().size()==16){
     size_t i=0;for(JsonVariant v:d.as<JsonArray>()){String s=v.as<String>();s.trim();if(s.startsWith("#"))s.remove(0,1);
@@ -310,7 +311,7 @@ void loadEventColorPresetOverrides(){
 bool saveEventColorPreset(size_t index,uint32_t color){
   if(index>=16)return false;if(!presetLoaded)loadEventColorPresetOverrides();uint32_t old=presetValues[index];presetValues[index]=color&0xFFFFFF;
   JsonDocument d;JsonArray a=d.to<JsonArray>();char h[8];for(size_t i=0;i<16;i++){snprintf(h,sizeof(h),"#%06lX",(unsigned long)presetValues[i]);a.add(h);}
-  String raw;serializeJson(d,raw);Preferences p;if(!p.begin("anderson-colors",false)){presetValues[index]=old;return false;}
+  String raw;serializeJson(d,raw);LightingPreferences p;if(!p.begin("anderson-colors",false)){presetValues[index]=old;return false;}
   size_t wrote=p.putString("saved",raw);String verify=p.getString("saved","");p.end();if(wrote!=raw.length()||verify!=raw){presetValues[index]=old;return false;}return true;
 }
 void applyOriginalEventColors(size_t index,Theme& theme){
