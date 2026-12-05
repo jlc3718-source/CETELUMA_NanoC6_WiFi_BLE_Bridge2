@@ -1,0 +1,158 @@
+name: Republish latest recovered December website interface
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: jh2-amd-web-cutover-preflight
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Republish December interface behavior and unblock saved automation display
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  remote=r'''
+          import pathlib,subprocess,os,fcntl,shutil,time,json,urllib.request
+          root=pathlib.Path.home()/'jh2-restore'
+          lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          stage=root/'github-web-candidate-47545194444'/'files'
+          name='jason-home-2-web'
+          def d(*args,timeout=120):return subprocess.run(['sudo','-n','docker',*args],capture_output=True,text=True,check=True,timeout=timeout).stdout
+          def say(*args):print(*args,flush=True)
+          def healthy():
+              for i in range(45):
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:8081/api/health',timeout=3) as r:
+                          if r.status==200:return
+                  except Exception:time.sleep(1)
+              raise RuntimeError('Gateway unhealthy')
+          assert d('inspect','-f','{{.State.Running}}',name).strip()=='true'
+          b=root/('december-ui-republish-'+str(time.time_ns()));b.mkdir(mode=0o700)
+          paths=['web/anderson_home.html','web/ai-home.js','web/curtain-library.js','ai_home_gateway_authority.mjs']
+          for path in paths:
+              dest=b/'original'/path;dest.parent.mkdir(parents=True,exist_ok=True);d('cp',name+':/app/'+path,str(dest))
+          shutil.copytree(b/'original',b/'staged')
+          for path in paths:
+              assert (stage/path).is_file()
+          # Restore the December 1 interface behavior from the tracked release:
+          # hide the retired legacy designer without removing its required DOM
+          # anchors from the older minified event-editor implementation.
+          p=b/'staged/web/anderson_home.html';s=p.read_text()
+          old='<button class="tab" data-tab="ai">AI</button>'
+          assert s.count(old)==1
+          s=s.replace(old,'')
+          assert s.count('</head>')==1
+          s=s.replace('</head>','<style>.page[data-page="ai"]{display:none!important}</style></head>')
+          s=s.replace('src="./ai-home.js"','src="./ai-home.js?v=20261205-december-ui"').replace('src="curtain-library.js"','src="curtain-library.js?v=20261205-december-ui"')
+          p.write_text(s)
+          p=b/'staged/web/ai-home.js';s=p.read_text()
+          a="loading=true;try{const result=await api('status');"
+          assert s.count(a)==1
+          s=s.replace(a,"loading=true;text(by('aihProgress'),'Loading saved weekly automation…');try{const result=await api('status');")
+          a="const r=await fetch('./api/ai-home',{"
+          assert s.count(a)==1
+          s=s.replace(a,"const r=await fetch('./api/ai-home',{signal:AbortSignal.timeout(45000),")
+          p.write_text(s)
+          p=b/'staged/web/curtain-library.js';s=p.read_text()
+          a="credentials:'same-origin',cache:'no-store',...options"
+          assert s.count(a)==1
+          s=s.replace(a,"credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(45000),...options")
+          p.write_text(s)
+          # Status must not block the saved weekly plan on a separately managed
+          # model availability probe. Reuse the real model status asynchronously.
+          p=b/'staged/ai_home_gateway_authority.mjs';s=p.read_text()
+          a="const model={get model(){return preferredPlanningModel()},status:async()=>primary().status(),"
+          assert s.count(a)==1
+          s=s.replace(a,"let modelHealth={ok:false},modelChecked=0,modelPending=false;\n const refreshModelHealth=()=>{if(!modelPending&&Date.now()-modelChecked>30000){modelPending=true;modelChecked=Date.now();void primary().status().then(v=>{modelHealth=v}).catch(()=>{modelHealth={ok:false}}).finally(()=>{modelPending=false})}};\n const model={get model(){return preferredPlanningModel()},status:async()=>{refreshModelHealth();return modelHealth},")
+          p.write_text(s)
+          for path in paths:
+              p=b/'staged'/path;p.chmod(0o644)
+              if path.endswith(('.mjs','.js')):
+                  image=d('inspect','-f','{{.Image}}',name).strip()
+                  d('run','--rm','--network','none','--user','0:0','--entrypoint','node','-v',str(p)+':/stage/'+p.name+':ro',image,'--check','/stage/'+p.name)
+          say('DECEMBER_UI_STAGE_PASS')
+          changed=False
+          try:
+              changed=True
+              for path in paths:d('cp',str(b/'staged'/path),name+':/app/'+path)
+              d('restart',name);healthy()
+              js="""const token=process.env.JH2_UPSTREAM_TOKEN;const login=await fetch('http://127.0.0.1:8081/api/session',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(!login.ok)throw Error('login');const h={cookie:login.headers.get('set-cookie').split(';')[0]};const html=await (await fetch('http://127.0.0.1:8081/',{headers:h})).text();if(html.includes('<button class="tab" data-tab="ai">AI</button>')||!html.includes('20261205-december-ui'))throw Error('html');const r=await fetch('http://127.0.0.1:8081/api/ai-home',{method:'POST',headers:{...h,'content-type':'application/json'},body:JSON.stringify({op:'status'}),signal:AbortSignal.timeout(45000)});const j=await r.json();if(!r.ok||!j.plans?.length)throw Error('plans');console.log('DECEMBER_UI_SAVED_PLANS',j.plans.length);for(const source of ['internet','funimada','factory']){const q=await fetch('http://127.0.0.1:8081/api/curtain/library?source='+source+'&limit=1',{headers:h});const a=await q.json();if(!q.ok||!a.total)throw Error('library');console.log('DECEMBER_UI_LIBRARY',source,a.total)}"""
+              out=d('exec',name,'node','--input-type=module','-e',js,timeout=100)
+              for l in out.splitlines():
+                  if l.startswith('DECEMBER_UI_'):say(l)
+              say('DECEMBER_UI_REPUBLISH_PASS')
+          except Exception:
+              if changed:
+                  for path in paths:d('cp',str(b/'original'/path),name+':/app/'+path)
+                  d('restart',name);healthy()
+                  say('DECEMBER_UI_ROLLBACK_PASS')
+              raise
+
+          '''
+                  result=subprocess.run(cmd+["python3 -"],input=remote,capture_output=True,text=True,timeout=1100)
+                  log(result.stdout)
+                  if result.returncode:
+                      import re
+                      log("CUTOVER_REMOTE_ERROR_CLASSES "+",".join(sorted(set(re.findall(r"\b(?:OperationalError|RuntimeError|AssertionError|PermissionError|CalledProcessError|TimeoutExpired|FileNotFoundError)\b",result.stderr)))))
+                      log("CUTOVER_REMOTE_TRACE_LINES "+",".join(re.findall(r'File "<stdin>", line (\d+)',result.stderr)))
+                      raise RuntimeError("Website cutover failed")
+          try:
+              main()
+          except Exception as e:
+              log("DECEMBER_UI_REPUBLISH_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
