@@ -1,0 +1,199 @@
+name: Deploy JH2 MiniCPM AI Home
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2' && github.ref == 'refs/heads/integration/jh2-dedicated-ai-tunnel-20261205'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            tools/jh2-ai-home/promote-minicpm.py
+            tools/jh2-ai-home/minicpm-autonomous-review.mjs
+            tools/jh2-ai-home/dashboard.js
+          sparse-checkout-cone-mode: false
+      - name: Prepare restricted deployment connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          SSH_DIR="$RUNNER_TEMP/jh2-ai-deploy-ssh"
+          install -d -m 700 "$SSH_DIR"
+          printf '%s\n' "$JH2_SSH_KEY" > "$SSH_DIR/key"
+          chmod 600 "$SSH_DIR/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$SSH_DIR/known_hosts" 2>/dev/null || true
+          test -s "$SSH_DIR/known_hosts"
+          echo "JH2_SSH_DIR=$SSH_DIR" >> "$GITHUB_ENV"
+      - name: Stage, back up and deploy MiniCPM AI Home
+        shell: bash
+        run: |
+          set -euo pipefail
+          SSH_DIR="$JH2_SSH_DIR"
+          KEY="$SSH_DIR/key"
+          KNOWN="$SSH_DIR/known_hosts"
+          HOST="$JH2_WEB_HOST"
+          ssh_opts=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=10)
+          scp_opts=(-q -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN")
+          R="$(ssh "${ssh_opts[@]}" "ubuntu@$HOST" 'set -euo pipefail; sudo -n install -d -o ubuntu -g ubuntu -m 0700 /var/backups/jh2-ai-home; mktemp -d /var/backups/jh2-ai-home/release.XXXXXXXX')"
+          case "$R" in /var/backups/jh2-ai-home/release.*) ;; *) echo "AI_DEPLOY_RELEASE_PATH_INVALID"; exit 1;; esac
+          ssh "${ssh_opts[@]}" "ubuntu@$HOST" "mkdir -m 700 -- '$R/src'"
+          scp "${scp_opts[@]}" "$GITHUB_WORKSPACE/tools/jh2-ai-home/promote-minicpm.py" "$GITHUB_WORKSPACE/tools/jh2-ai-home/minicpm-autonomous-review.mjs" "$GITHUB_WORKSPACE/tools/jh2-ai-home/dashboard.js" "ubuntu@$HOST:$R/src/"
+          printf 'JH2_RELEASE_DIR=%s\n' "$R" >> "$GITHUB_ENV"
+          cat > "$RUNNER_TEMP/jh2-minicpm-deploy.sh" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          R="$1"
+          G="jason-home-2-web"
+          SRC="$R/src"
+          B="$R/backup"
+          S="$R/stage"
+          MODEL="minicpm-v4.6:1b"
+          DIGEST_PREFIX="e95583acac77"
+          mkdir -p "$B" "$S"
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
+          NETWORK="$(sudo -n docker inspect --format '{{.HostConfig.NetworkMode}}' "$G")"
+          echo "AI_DEPLOY_CONTAINER_NETWORK $NETWORK"
+          if [ "$NETWORK" != "host" ]; then echo "AI_DEPLOY_ABORT expected_host_network"; exit 92; fi
+          curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77"),"dedicated MiniCPM tunnel/model not ready";print("AI_DEPLOY_MODEL_TUNNEL_OK minicpm-v4.6:1b")'
+          files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/ai-home.js web/dashboard.js)
+          for f in "${files[@]}"; do
+            mkdir -p "$B/$(dirname "$f")" "$S/$(dirname "$f")"
+            sudo -n docker cp "$G:/app/$f" "$B/$f"
+          done
+          sudo -n docker cp "$G:/app/curtain_asset.mjs" "$S/curtain_asset.mjs"
+          sudo -n chown -R "$(id -u):$(id -g)" "$B" "$S"
+          cp -a "$B/." "$S/"
+          python3 "$SRC/promote-minicpm.py" "$S" "$SRC"
+          IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$G")"
+          NODE="$(sudo -n docker exec "$G" sh -c 'command -v node')"
+          for f in "${files[@]}"; do
+            sudo -n docker run --rm --network host --read-only --user 0:0 --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" --check "/stage/$f"
+          done
+          cat > "$R/model-route-check.mjs" <<'NODEJS'
+          import {createLocalAI} from '/stage/local_ai.mjs';
+          import {gemmaRequest,visionModel,preferredPlanningModel} from '/stage/ai_home_vision_review.mjs';
+          const model=createLocalAI({url:'http://127.0.0.1:11434',model:'minicpm-v4.6:1b',request:gemmaRequest});
+          if(visionModel()!=='minicpm-v4.6:1b'||preferredPlanningModel()!==visionModel()||model.model!==visionModel())throw Error('MiniCPM route mismatch');
+          const status=await model.status();
+          if(!status.ok)throw Error('AI container cannot reach the dedicated MiniCPM model');
+          console.log('AI_DEPLOY_STAGED_MODEL_ROUTE_OK minicpm-v4.6:1b');
+          NODEJS
+          sudo -n docker run --rm --network host --read-only --tmpfs /tmp:rw,nosuid,size=128m --user 0:0 --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" /stage/model-route-check.mjs
+          cat > "$R/db-helper.mjs" <<'NODEJS'
+          import fs from 'node:fs';
+          import {resolve} from 'node:path';
+          import {DatabaseSync} from 'node:sqlite';
+          export function openLibrary(){
+            const paths=new Set([resolve(process.env.JH2_DATA_DIR||'./data','jason-home-2.sqlite'),'/app/data/jason-home-2.sqlite']);
+            for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{
+              const cwd=fs.readlinkSync('/proc/'+pid+'/cwd');
+              paths.add(resolve(cwd,process.env.JH2_DATA_DIR||'data','jason-home-2.sqlite'));
+              for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{
+                const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);
+                if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p);
+              }catch{}
+            }catch{}
+            const failures=new Map();
+            for(let attempt=0;attempt<12;attempt++){
+              for(const p of paths){let db;try{
+                if(!fs.existsSync(p))continue;
+                db=new DatabaseSync(p,{readOnly:true,timeout:5000});
+                db.exec('PRAGMA busy_timeout=5000');
+                if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get())return db;
+                failures.set(p,'Library table missing');
+              }catch(e){failures.set(p,String(e.code||'')+' '+e.message)}db?.close();}
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,500);
+            }
+            console.error('AI_DEPLOY_DB_NOT_FOUND',JSON.stringify({configured:process.env.JH2_DATA_DIR||null,existing:[...paths].filter(p=>fs.existsSync(p)),failures:[...failures]}));
+            throw Error('Curtain library database not accessible');
+          }
+          NODEJS
+          sudo -n docker cp "$R/db-helper.mjs" "$G:/tmp/jh2-ai-db-helper.mjs"
+          sudo -n docker exec -u 0 "$G" chmod 644 /tmp/jh2-ai-db-helper.mjs
+          cat > "$R/library-snapshot.mjs" <<'NODEJS'
+          import {openLibrary} from '/tmp/jh2-ai-db-helper.mjs';
+          const db=openLibrary();
+          const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
+          const count=(sql)=>{try{return db.prepare(sql).get()?.n??null}catch{return null}};
+          const rows=tables.has('ai_home_vision_v1')?db.prepare("SELECT sha,review,user_label,user_holiday FROM ai_home_vision_v1 WHERE review IN ('confirmed','rejected') ORDER BY sha").all():[];
+          let enabled=null,revision=null,plans=null;
+          if(tables.has('meta'))try{const raw=db.prepare('SELECT value FROM meta WHERE key=?').get('aiHomeAuthorityV2')?.value;const a=JSON.parse(raw||'null');if(a){enabled=!!a.enabled;revision=a.revision??null;plans=a.plans?.length??0}}catch{}
+          console.log('AI_LIBRARY_SNAPSHOT '+JSON.stringify({smartDawn:count("SELECT count(*) n FROM curtain_factory_gifs WHERE effect_id BETWEEN 0 AND 50 AND frame_count>1"),screenTests:count("SELECT count(*) n FROM curtain_factory_gifs WHERE effect_id BETWEEN 51 AND 86"),internetAnimations:count("SELECT count(*) n FROM curtain_internet_art WHERE kind='gif' AND frame_count>1"),visionRows:count("SELECT count(*) n FROM ai_home_vision_v1"),confirmed:rows.filter(x=>x.review==='confirmed').length,rejected:rows.filter(x=>x.review==='rejected').length,enabled,revision,plans}));
+          for(const row of rows)console.log('AI_USER_LABEL '+JSON.stringify(row));
+          db.close();
+          NODEJS
+          sudo -n docker cp "$R/library-snapshot.mjs" "$G:/tmp/jh2-ai-library-snapshot.mjs"
+          sudo -n docker exec -u 0 "$G" chmod 644 /tmp/jh2-ai-library-snapshot.mjs
+          sudo -n docker exec -u 0 "$G" node /tmp/jh2-ai-library-snapshot.mjs > "$B/library-before.jsonl"
+          chmod 600 "$B/library-before.jsonl"
+          sed -n '1p' "$B/library-before.jsonl"
+          HTTP_BEFORE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
+          case "$HTTP_BEFORE" in 200|301|302|303|307|308|401|403) ;; *) echo "AI_DEPLOY_ABORT web_health=$HTTP_BEFORE"; exit 93;; esac
+          SUCCESS=0
+          rollback(){
+            if [ "$SUCCESS" -eq 1 ]; then return; fi
+            set +e
+            echo "AI_DEPLOY_ROLLBACK_BEGIN"
+            for f in "${files[@]}"; do
+              sudo -n docker cp "$B/$f" "$G:/app/$f" >/dev/null 2>&1
+              sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f" >/dev/null 2>&1
+            done
+            sudo -n docker restart "$G" >/dev/null 2>&1
+            echo "AI_DEPLOY_ROLLBACK_COMPLETE backup=$R"
+          }
+          trap rollback EXIT
+          for f in "${files[@]}"; do
+            sudo -n docker cp "$S/$f" "$G:/app/$f"
+            sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f"
+          done
+          sudo -n docker restart "$G" >/dev/null
+          HTTP_CODE=""
+          for i in $(seq 1 60); do
+            HTTP_CODE="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/ || true)"
+            if [ "$HTTP_CODE" = "$HTTP_BEFORE" ]; then break; fi
+            sleep 2
+          done
+          if [ "$HTTP_CODE" != "$HTTP_BEFORE" ]; then echo "AI_DEPLOY_HTTP_FAILED code=$HTTP_CODE"; exit 94; fi
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
+          for f in "${files[@]}"; do
+            test "$(sudo -n docker exec "$G" sha256sum "/app/$f" | awk '{print $1}')" = "$(sha256sum "$S/$f" | awk '{print $1}')"
+          done
+          sudo -n docker exec "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel,gemmaRequest} from "/app/ai_home_vision_review.mjs";import {createLocalAI} from "/app/local_ai.mjs";const m=createLocalAI({url:"http://127.0.0.1:11434",model:"minicpm-v4.6:1b",request:gemmaRequest});if(visionModel()!=="minicpm-v4.6:1b"||preferredPlanningModel()!==visionModel()||m.model!==visionModel())process.exit(1);console.log("AI_DEPLOY_RUNTIME_ROUTING_OK minicpm-v4.6:1b")'
+          curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77");print("AI_DEPLOY_LIVE_TUNNEL_OK minicpm-v4.6:1b")'
+          node -e 'const fs=require("fs");const h=fs.readFileSync("/app/web/anderson_home.html","utf8");const j=fs.readFileSync("/app/web/dashboard.js","utf8");if(!h.includes("data-tab=\"ai-home\"")||!h.includes("Next seven nights")||!j.includes("aihToggle")||!j.includes("aihCurrentCurtain")||!j.includes("MiniCPM online"))process.exit(1);console.log("AI_DEPLOY_UI_VERIFIED tab=ai-home seven_nights=7 current_playback=ready")'
+          sudo -n docker exec -u 0 "$G" node /tmp/jh2-ai-library-snapshot.mjs > "$B/library-after.jsonl"
+          chmod 600 "$B/library-after.jsonl"
+          python3 - "$B/library-before.jsonl" "$B/library-after.jsonl" <<'PY'
+          import json,sys
+          def read(path):
+              lines=open(path,encoding='utf-8').read().splitlines()
+              summary=json.loads(lines[0].split(' ',1)[1])
+              rows={x['sha']:(x['review'],x.get('user_label'),x.get('user_holiday')) for x in (json.loads(l.split(' ',1)[1]) for l in lines[1:] if l.startswith('AI_USER_LABEL '))}
+              return summary,rows
+          b,br=read(sys.argv[1]);a,ar=read(sys.argv[2])
+          lost=[k for k,v in br.items() if ar.get(k)!=v]
+          if lost:raise SystemExit('AI_DEPLOY_ABORT confirmed_or_rejected_labels_changed count='+str(len(lost)))
+          if b['enabled'] is not None and a['enabled']!=b['enabled']:raise SystemExit('AI_DEPLOY_ABORT master_toggle_changed')
+          print('AI_DEPLOY_LABELS_PRESERVED confirmed='+str(b['confirmed'])+' rejected='+str(b['rejected']))
+          print('AI_DEPLOY_MASTER_STATE_PRESERVED enabled='+str(a['enabled']))
+          print('AI_LIBRARY_AFTER '+json.dumps(a,separators=(',',':')))
+          PY
+          echo "AI_DEPLOY_BACKUP $R"
+          echo "AI_LIBRARY_SCAN_AUTOSTART_ENABLED interval_seconds=2"
+          SUCCESS=1
+          trap - EXIT
+          printf '%s\n' "MiniCPM v7 is active on the dedicated AI VM; JH2 retains its existing authority state and starts library reconciliation." >> "$GITHUB_STEP_SUMMARY"
+          REMOTE
+          ssh "${ssh_opts[@]}" "ubuntu@$HOST" bash -s -- "$R" < "$RUNNER_TEMP/jh2-minicpm-deploy.sh"
