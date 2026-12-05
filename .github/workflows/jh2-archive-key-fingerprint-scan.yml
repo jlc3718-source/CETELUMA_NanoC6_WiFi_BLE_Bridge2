@@ -1,0 +1,125 @@
+name: Find November recovery key in verified December archive
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-archive-key-fingerprint-scan
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check archive private-key fingerprints without displaying or exporting key material
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone zstd >/dev/null
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  import pathlib,tarfile
+                  from cryptography.hazmat.primitives.asymmetric import rsa
+                  os.umask(0o077)
+                  cfg=os.path.join(tmp,"read.conf")
+                  pw=os.path.join(tmp,"passphrase")
+                  for dst,src in [(cfg,"jh2-restore/transfer-private/jh2-migration-recovery/readonly.conf"),(pw,"jh2-restore/transfer-private/jh2-migration-20261204.key")]:
+                      with open(dst,"wb") as out:
+                          if subprocess.run(cmd+["cat "+src],stdout=out,stderr=subprocess.DEVNULL,timeout=60).returncode:raise RuntimeError("Backup access unavailable")
+                  env=dict(os.environ,HOME=tmp,GNUPGHOME=os.path.join(tmp,"gnupg"))
+                  os.mkdir(env["GNUPGHOME"],0o700)
+                  reader=["rclone","--config",cfg,"--drive-root-folder-id","1xHCrx7YFtfO2HKggN9NMGVVKBMIJ6Ast"]
+                  expected="ab92baec2db32321b8da9c48ced59ea6caa2a992678a5f894d76041e5ca1d1f0"
+                  err=open(os.path.join(tmp,"pipeline-errors"),"wb")
+                  p1=subprocess.Popen(reader+["cat","jh2-readonly:jh2-filesystem-20261204.tar.zst.gpg"],stdout=subprocess.PIPE,stderr=err,env=env)
+                  p2=subprocess.Popen(["gpg","--batch","--pinentry-mode","loopback","--passphrase-file",pw,"--decrypt"],stdin=p1.stdout,stdout=subprocess.PIPE,stderr=err,env=env);p1.stdout.close()
+                  p3=subprocess.Popen(["zstd","-dc"],stdin=p2.stdout,stdout=subprocess.PIPE,stderr=err,env=env);p2.stdout.close()
+                  log("KEY_ARCHIVE_SCAN_STARTED")
+                  members=0;scanned=0;matches=[];encrypted_candidates=[]
+                  def fingerprint(key):
+                      if not isinstance(key,rsa.RSAPrivateKey) or key.key_size!=3072:return None
+                      der=key.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)
+                      return hashlib.sha256(der).hexdigest()
+                  try:
+                      with tarfile.open(fileobj=p3.stdout,mode="r|") as tf:
+                          for m in tf:
+                              members+=1
+                              if not m.isfile() or m.size<400 or m.size>262144:continue
+                              with tf.extractfile(m) as src:data=src.read()
+                              if b"PRIVATE KEY-----" not in data and not (data[:1]==b"\x30" and pathlib.PurePosixPath(m.name).suffix.lower() in (".key",".der",".p8")):continue
+                              scanned+=1
+                              key=None
+                              for loader in (serialization.load_pem_private_key,serialization.load_ssh_private_key,serialization.load_der_private_key):
+                                  try:key=loader(data,password=None);break
+                                  except (ValueError,TypeError,NotImplementedError):pass
+                              if key is None:
+                                  if b"ENCRYPTED PRIVATE KEY" in data:encrypted_candidates.append(m.name)
+                                  continue
+                              if fingerprint(key)==expected:
+                                  matches.append(m.name)
+                                  log("MATCHING_RECOVERY_KEY_FOUND "+json.dumps({"archive_path":m.name,"fingerprint":expected}))
+                              del key
+                              if scanned%100==0:log("KEY_CANDIDATES_CHECKED "+str(scanned))
+                      while p3.stdout.read(1024*1024):pass
+                      p3.stdout.close()
+                      codes=[p.wait(timeout=180) for p in (p1,p2,p3)]
+                      if any(codes):raise RuntimeError("Archive integrity validation failed")
+                      log("KEY_ARCHIVE_SCAN_COMPLETE "+json.dumps({"members":members,"candidate_keys_checked":scanned,"matches":matches,"encrypted_candidates_count":len(encrypted_candidates)}))
+                  finally:
+                      for p in (p1,p2,p3):
+                          if p.poll() is None:p.terminate()
+                      err.close()
+          try:
+              main()
+          except Exception as e:
+              log("KEY_ARCHIVE_SCAN_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
