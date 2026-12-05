@@ -1,1 +1,1 @@
-Rebuild v3.1.114 after restoring explicit legacy speed regression contract; signed publication after validation.
+Rebuild v3.1.114 with legacy palette and native RGB isolation regression checks.
