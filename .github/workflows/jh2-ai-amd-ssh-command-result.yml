@@ -85,10 +85,13 @@ jobs:
                   import inspect
                   log("COMMAND_LIST_SIGNATURE "+str(inspect.signature(agent.list_instance_agent_commands)))
                   commands=all_pages(agent.list_instance_agent_commands,compartment).data
-                  candidates=[c for c in commands if c.display_name=="JH2 AI authorized SSH key repair" and getattr(getattr(c,"target",None),"instance_id",None)==a.id]
+                  candidates=[]
+                  for item in commands:
+                      if item.display_name!="JH2 AI authorized SSH key repair":continue
+                      detail=agent.get_instance_agent_command(item.id).data
+                      if getattr(getattr(detail,"target",None),"instance_id",None)==a.id:candidates.append(detail)
                   if not candidates:
-                      log("PRIOR_COMMAND_NOT_FOUND")
-                      return
+                      raise RuntimeError("Prior command unavailable in tenancy inventory")
                   c=max(candidates,key=lambda c:c.time_created)
                   log("PRIOR_COMMAND_STATE "+str(getattr(c,"lifecycle_state","unknown")))
                   details=agent.get_instance_agent_command(c.id).data
