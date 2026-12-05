@@ -1,0 +1,77 @@
+  <section class="page" data-page="ai-home">
+    <style>
+      .ai2{display:grid;gap:18px}
+      .ai2Hero,.ai2Master,.ai2SectionHead,.ai2MediaRow{display:flex;align-items:center;justify-content:space-between;gap:14px}
+      .ai2Hero{align-items:flex-start;border-bottom:1px solid #ffffff18;padding-bottom:14px}
+      .ai2Eyebrow,.ai2Date{font-size:11px;font-weight:800;letter-spacing:.09em;color:#9eb2c9;text-transform:uppercase}
+      .ai2Hero h2{margin:4px 0}
+      .ai2Badge{border:1px solid #6b7889;border-radius:999px;padding:7px 11px;font-size:12px;font-weight:800;white-space:nowrap;color:#d1d8e1}
+      .ai2Badge.isOn{background:#1d533f;border-color:#62c89a;color:#f1fff7;box-shadow:0 0 14px #5bc89444}
+      .ai2Badge.isOff{background:#303944}
+      .ai2Master{background:#111923;border:1px solid #ffffff1c;border-radius:14px;padding:14px}
+      .ai2MasterText{flex:1}
+      .ai2MasterText strong{font-size:16px}
+      .ai2Button{border:1px solid #657385;background:#293340;color:#f4f7fb;border-radius:10px;padding:9px 12px;font:inherit;font-weight:750;cursor:pointer}
+      .ai2Button:hover:not(:disabled){filter:brightness(1.16)}
+      .ai2Button:disabled{opacity:.52;cursor:default}
+      .ai2MasterButton{min-width:188px;min-height:54px;font-size:15px}
+      .ai2MasterButton.isOn{background:linear-gradient(180deg,#347e60,#1c4d3a);border-color:#75dbac;color:#f2fff8;box-shadow:0 0 14px #5bc89444}
+      .ai2MasterButton.isOff{background:linear-gradient(180deg,#414b57,#28313a)}
+      .ai2Progress{border-radius:10px;padding:10px 12px;background:#172431;color:#d2dfef}
+      .ai2Section{display:grid;gap:10px}
+      .ai2SectionHead{align-items:baseline;flex-wrap:wrap}
+      .ai2SectionHead h3{margin:0}
+      .ai2Grid,.ai2Plans,.ai2HealthGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:11px}
+      .ai2Card,.ai2PlanCard,.ai2ReviewCard,.ai2HealthCard{min-width:0;border:1px solid #ffffff20;border-radius:13px;background:#121b25;padding:13px}
+      .ai2Card h3,.ai2PlanCard h4,.ai2ReviewCard h4,.ai2HealthCard h4{margin:0 0 7px}
+      .ai2Copy{flex:1;min-width:0}
+      .ai2Sub,.ai2StatusText,.ai2Footnote,.ai2Meta{margin:5px 0;color:#b5c2d1;font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+      .ai2Footnote{font-size:11px;color:#92a2b4}
+      .ai2Date{margin:0 0 6px}
+      .ai2Preview{width:112px;height:112px;object-fit:contain;image-rendering:pixelated;background:#080d13;border:1px solid #ffffff18;border-radius:9px;flex:none}
+      .ai2Swatches{display:flex;flex-wrap:wrap;gap:5px;margin:9px 0}
+      .ai2Swatches span{width:20px;height:20px;border-radius:50%;border:1px solid #ffffff88;box-shadow:0 1px 3px #0008}
+      .ai2Regen{margin-top:7px}
+      .ai2ReviewCard{display:grid;gap:7px}
+      .ai2Actions{display:flex;gap:7px;flex-wrap:wrap}
+      .ai2EditFields{display:grid;gap:7px}
+      .ai2Input{width:100%;box-sizing:border-box;border:1px solid #56687a;background:#0d141c;color:#eef3f8;border-radius:8px;padding:9px;font:inherit}
+      .ai2HealthRows{display:grid;gap:4px}
+      .ai2HealthRow{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;border-bottom:1px solid #ffffff12;padding:5px 0}
+      .ai2HealthRow strong{text-align:right;font-size:12px}
+      @media(max-width:560px){.ai2Hero,.ai2Master,.ai2MediaRow{align-items:flex-start}.ai2Master{flex-direction:column}.ai2MasterButton{width:100%}.ai2Preview{width:90px;height:90px}.ai2SectionHead{align-items:flex-start;flex-direction:column}}
+    </style>
+    <div class="panel ai2" id="aiHomeDashboard">
+      <header class="ai2Hero">
+        <div><div class="ai2Eyebrow">AUTONOMOUS SHOW DIRECTOR</div><h2>AI Home</h2><p class="ai2Sub">One control for AI ownership · seven nights of coordinated planning</p></div>
+        <div class="ai2Badge" id="ai2Badge" aria-live="polite">Checking AI control</div>
+      </header>
+      <section class="ai2Master" aria-label="AI Home master control">
+        <div class="ai2MasterText"><strong>AI Home master control</strong><p class="ai2Sub" id="ai2ControlDescription">Checking current authority…</p></div>
+        <button class="ai2Button ai2MasterButton" type="button" id="ai2Master" role="switch" aria-checked="false" disabled>Checking AI control…</button>
+      </section>
+      <div class="ai2Progress" id="ai2Progress" role="status" aria-live="polite">Connecting to AI Home…</div>
+      <section class="ai2Section">
+        <div class="ai2SectionHead"><h3>Currently playing</h3><span class="ai2Sub" id="ai2Model">Local AI status</span></div>
+        <div class="ai2Grid">
+          <article class="ai2Card" id="ai2Curtain"><h3>Curtain</h3><p class="ai2Sub">Checking current playback…</p></article>
+          <article class="ai2Card" id="ai2Exterior"><h3>Exterior lights</h3><p class="ai2Sub">Checking current scene…</p></article>
+        </div>
+      </section>
+      <section class="ai2Section">
+        <div class="ai2SectionHead"><h3>Next seven nights</h3><span class="ai2Sub">AI selects the date, animation, palette, and coordinated lighting show</span></div>
+        <div class="ai2Plans" id="ai2Plans"><p class="ai2Sub">Preparing the weekly plan…</p></div>
+      </section>
+      <section class="ai2Section">
+        <div class="ai2SectionHead"><h3>Animation library</h3><span class="ai2Sub">AI classification and optional review</span></div>
+        <p class="ai2Progress" id="ai2VisionStats">Waiting for the initial library scan…</p>
+        <div id="ai2Review"><p class="ai2Sub">Loading any labels that need review…</p></div>
+      </section>
+      <section class="ai2Section">
+        <div class="ai2SectionHead"><h3>System health</h3><button class="ai2Button" type="button" id="ai2HealthRefresh">Refresh status</button></div>
+        <p class="ai2Sub" id="ai2HealthUpdated">Checking Oracle, AI, and Nano…</p>
+        <div class="ai2HealthGrid" id="ai2HealthCards"><p class="ai2Sub">Loading read-only system status…</p></div>
+      </section>
+      <p class="ai2Footnote">Planning continues when AI control is OFF. OFF returns device control immediately to the original Jason Home 2 scheduler. No manual light or curtain settings are entered here.</p>
+    </div>
+  </section>
