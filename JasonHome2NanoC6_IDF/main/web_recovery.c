@@ -6,6 +6,8 @@
  * No direct in-place runtime flashing, no hidden auto updates.
  */
 #include "web_recovery.h"
+#include "oracle_endpoint.h"
+#include "oracle_endpoint_parse.h"
 #include "native_recovery.h"
 #include "signed_ota.h"
 #include "bridge.h"
@@ -65,7 +67,6 @@ static const char *HOME_HTML=
 "<html lang=\"en\"><head><meta charset=\"UTF-8\">\n"
 "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
 "<title>Jason Home 2 Nano</title>\n"
-"<script>if(location.pathname==='/'&&location.hostname.toLowerCase()==='craumer.tplinkdns.com')location.replace('https://150.136.245.51/jason-home-2/');</script>\n"
 "<style>\n"
 ":root{color-scheme:dark}*{box-sizing:border-box}\n"
 "body{font:16px system-ui,-apple-system,sans-serif;max-width:500px;margin:28px auto;padding:0 16px;background:#091624;color:#eef6ff}\n"
@@ -392,7 +393,7 @@ static esp_err_t denied(httpd_req_t *r){
 static esp_err_t health_get(httpd_req_t *r){
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.11-native-upload-flow");
+    cJSON_AddStringToObject(o,"version","2.0.22-native-upload-flow");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     return send_json(r,o);
@@ -462,12 +463,14 @@ static esp_err_t status_get(httpd_req_t *r){
     if(!local_only(r))return denied(r);
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.11-native-upload-flow");
+    cJSON_AddStringToObject(o,"version","2.0.22-native-upload-flow");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     cJSON_AddBoolToObject(o,"oracleConfigured",creds_ready);
     // The endpoint is a public web URL; the private API/bridge tokens never leave the Nano.
-    cJSON_AddStringToObject(o,"oracleWebUrl",saved_oracle_endpoint);
+    char discovered_endpoint[176]={0};
+    cJSON_AddStringToObject(o,"oracleWebUrl",jh2_endpoint_get(discovered_endpoint,sizeof(discovered_endpoint))?discovered_endpoint:saved_oracle_endpoint);
+    cJSON_AddNumberToObject(o,"oracleEndpointRevision",(double)jh2_endpoint_revision());
     cJSON_AddBoolToObject(o,"oracleRunning",jh2_bridge_ready());
     cJSON_AddBoolToObject(o,"storageReady",fs_ready);
     cJSON_AddBoolToObject(o,"setupAP",ap_enabled);
@@ -669,7 +672,6 @@ static esp_err_t local_probe_post(httpd_req_t *r){
 // A redirect is read-only, safe even if the browser appears external to the
 // Nano's private-LAN authorization check. Do not require Wi-Fi credentials,
 // Oracle pairing, BLE connection or active bridge availability.
-#define JH2_WEB_LAUNCH_URL "https://150.136.245.51/jason-home-2/"
 static bool is_jason_public_launch(httpd_req_t *r){
     if(strcmp(r->uri,"/")!=0)return false;
     char host[128]={0};
@@ -699,8 +701,17 @@ static bool home_lan_request(httpd_req_t *r){
     return saved_ssid[0]!=0;
 }
 static esp_err_t launch_oracle(httpd_req_t *r){
+    char endpoint[JH2_ENDPOINT_CAP+2]={0};
+    if(!jh2_endpoint_get(endpoint,sizeof(endpoint)-1)){
+        httpd_resp_set_status(r,"503 Service Unavailable");
+        httpd_resp_set_hdr(r,"Cache-Control","no-store");
+        httpd_resp_set_hdr(r,"Retry-After","10");
+        httpd_resp_set_type(r,"text/html; charset=utf-8");
+        return httpd_resp_sendstr(r,"<!doctype html><meta http-equiv='refresh' content='10'><title>Jason Home 2</title><p>Discovering the current secure Oracle address. Retrying in 10 seconds.</p>");
+    }
+    strcat(endpoint,"/");
     httpd_resp_set_status(r,"302 Found");
-    httpd_resp_set_hdr(r,"Location",JH2_WEB_LAUNCH_URL);
+    httpd_resp_set_hdr(r,"Location",endpoint);
     httpd_resp_set_hdr(r,"Cache-Control","no-store, no-cache, must-revalidate");
     httpd_resp_set_hdr(r,"Pragma","no-cache");
     return httpd_resp_send(r,NULL,0);
@@ -884,8 +895,6 @@ static bool save_config(cJSON *d){
  */
 static char jh2_builtin_oracle_token[65] __attribute__((used)) =
     "JH2V200PRIVATEORACLETOKENREPLACEME______________________________";
-static const char jh2_builtin_oracle_endpoint[] =
-    "https://150.136.245.51/jason-home-2";
 static const char jh2_builtin_oracle_bridge_id[] = "c6e361f91c250cbb";
 
 static bool seed_embedded_oracle_if_missing(void){
@@ -904,7 +913,11 @@ static bool seed_embedded_oracle_if_missing(void){
        valid_https(existing_endpoint->valuestring)){
         cJSON_Delete(cfg);return true;
     }
-    setstr(cfg,"oracleEndpoint",jh2_builtin_oracle_endpoint);
+    char verified_endpoint[176]={0};
+    if(!jh2_endpoint_get(verified_endpoint,sizeof(verified_endpoint))){
+        cJSON_Delete(cfg);return false;
+    }
+    setstr(cfg,"oracleEndpoint",verified_endpoint);
     setstr(cfg,"oracleBridgeId",jh2_builtin_oracle_bridge_id);
     setstr(cfg,"oracleBridgeToken",jh2_builtin_oracle_token);
     const bool ok=save_config(cfg);
@@ -1335,6 +1348,7 @@ bool jh2_web_start(void){
     // Initially read only NVS, preserving 1.1.79 Wi-Fi credentials.
     read_saved();
     if(!start_net()){ESP_LOGE(TAG,"Wi-Fi/AP setup failed");return false;}
+    jh2_endpoint_start();
     if(!preview_lock)preview_lock=xSemaphoreCreateMutex();
     if(!preview_lock){ESP_LOGE(TAG,"Preview mutex allocation failed");return false;}
     httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
@@ -1381,7 +1395,7 @@ bool jh2_web_start(void){
     };
     for(size_t i=0;i<sizeof(routes)/sizeof(routes[0]);i++)
         if(httpd_register_uri_handler(web_server,&routes[i])!=ESP_OK)return false;
-    ESP_LOGW(TAG,"2.0.11 OPEN SETUP WIFI AND HTTP READY; no Oracle or filesystem required");
+    ESP_LOGW(TAG,"2.0.22 OPEN SETUP WIFI AND HTTP READY; no Oracle or filesystem required");
     // After the AP is broadcasting and HTTP routes are registered, recover
     // old Oracle secrets and optional Wi-Fi profiles. Failure is nonfatal.
     fs_ready=mount_store();

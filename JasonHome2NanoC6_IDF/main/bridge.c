@@ -10,6 +10,7 @@
  * enables functional migration without replacing the production Nano.
  */
 #include "bridge.h"
+#include "oracle_endpoint.h"
 #include "esp_wifi.h"
 #include "esp_coexist.h"
 #include "esp_bt.h"
@@ -103,6 +104,9 @@ static void jh2_load_auto_ota(void){
 #define MAX_TOKEN 65
 
 static char endpoint[MAX_ENDPOINT]={0},bridge_token[MAX_TOKEN]={0},bridge_id[MAX_NAME]={0};
+static void effective_endpoint(char out[MAX_ENDPOINT]){
+    if(!jh2_endpoint_get(out,MAX_ENDPOINT))snprintf(out,MAX_ENDPOINT,"%s",endpoint);
+}
 static char ssid[33]={0},password[65]={0};
 static char boot_id[17]={0};
 static volatile bool bridge_active=false;
@@ -117,7 +121,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.21"
+#define NATIVE_FW_VERSION "2.0.22"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -459,6 +463,11 @@ static bool accept_rotated_credentials(const cJSON *credential){
         ESP_LOGE(TAG,"Received invalid bridge credential rotation; preserving current token");
         return false;
     }
+    char active[MAX_ENDPOINT]={0};
+    if(jh2_endpoint_get(active,sizeof(active))&&strcmp(active,next_endpoint)){
+        ESP_LOGW(TAG,"Credential rotation endpoint differs from signed discovery; preserving current pairing");
+        return false;
+    }
     cJSON *secrets=load_json("/littlefs/secrets.json");
     if(!secrets)return false;
     cJSON_DeleteItemFromObjectCaseSensitive(secrets,"oracleEndpoint");
@@ -516,7 +525,8 @@ static cJSON *https_json_sync(const char *request_text){
     static char connected_url[MAX_ENDPOINT+80]={0};
     static uint32_t request_count=0;
     char url[MAX_ENDPOINT+80];
-    int written=snprintf(url,sizeof(url),"%s/api/curtain-bridge/sync",endpoint);
+    char active[MAX_ENDPOINT]={0};effective_endpoint(active);
+    int written=snprintf(url,sizeof(url),"%s/api/curtain-bridge/sync",active);
     if(written<=0||written>=(int)sizeof(url))return NULL;
     if(sync_http && strcmp(connected_url,url)!=0){
         esp_http_client_cleanup(sync_http);
@@ -528,7 +538,7 @@ static cJSON *https_json_sync(const char *request_text){
         esp_http_client_config_t cfg={
             .url=url,.cert_pem=(const char *)tls_roots_pem_start,
             .event_handler=receive_http,.user_data=&response,
-            .timeout_ms=13000,.buffer_size=2048,.buffer_size_tx=2048,
+            .timeout_ms=13000,.buffer_size=2048,.buffer_size_tx=2048,.disable_auto_redirect=true,
             .keep_alive_enable=true,.keep_alive_idle=15,
             .keep_alive_interval=5,.keep_alive_count=3,
         };
@@ -569,7 +579,8 @@ static cJSON *https_json_sync(const char *request_text){
 static cJSON *https_json(const char *path,const char *request_text){
     if(strcmp(path,"/api/curtain-bridge/sync")==0)
         return https_json_sync(request_text);
-    const size_t endpoint_len=strlen(endpoint),path_len=strlen(path);
+    char active[MAX_ENDPOINT]={0};effective_endpoint(active);
+    const size_t endpoint_len=strlen(active),path_len=strlen(path);
     if(endpoint_len+path_len+1>MAX_ENDPOINT+256)return NULL;
     char *url=malloc(endpoint_len+path_len+1);
     if(!url)return NULL;
@@ -579,14 +590,14 @@ static cJSON *https_json(const char *path,const char *request_text){
     if(public_firmware){
         free(url);url=strdup(FIRMWARE_URL);if(!url)return NULL;
     }else{
-        memcpy(url,endpoint,endpoint_len);
+        memcpy(url,active,endpoint_len);
         memcpy(url+endpoint_len,path,path_len+1);
     }
     http_output out={0};
     esp_http_client_config_t config={
         .url=url,.cert_pem=(const char *)tls_roots_pem_start,
         .event_handler=receive_http,.user_data=&out,
-        .timeout_ms=13000,.buffer_size=2048,.buffer_size_tx=2048,
+        .timeout_ms=13000,.buffer_size=2048,.buffer_size_tx=2048,.disable_auto_redirect=true,
     };
     esp_http_client_handle_t http=esp_http_client_init(&config);
     free(url);
@@ -621,15 +632,16 @@ bool jh2_bridge_factory_preview(uint8_t effect,uint8_t **bytes,size_t *length){
     if(bytes)*bytes=NULL;
     if(length)*length=0;
     if(!bytes||!length||effect>87||!jh2_bridge_ready())return false;
+    char active[MAX_ENDPOINT]={0};effective_endpoint(active);
     char url[MAX_ENDPOINT+80];
     const int n=snprintf(url,sizeof(url),"%s/api/curtain-bridge/preview/%u",
-                         endpoint,(unsigned)effect);
+                         active,(unsigned)effect);
     if(n<1||(size_t)n>=sizeof(url))return false;
     http_output out={0};
     const esp_http_client_config_t cfg={
         .url=url,.cert_pem=(const char *)tls_roots_pem_start,
         .event_handler=receive_http,.user_data=&out,
-        .timeout_ms=11000,.buffer_size=2048,.buffer_size_tx=1024,
+        .timeout_ms=11000,.buffer_size=2048,.buffer_size_tx=1024,.disable_auto_redirect=true,
     };
     esp_http_client_handle_t http=esp_http_client_init(&cfg);
     if(!http)return false;
@@ -651,6 +663,7 @@ bool jh2_bridge_factory_preview(uint8_t effect,uint8_t **bytes,size_t *length){
 }
 bool jh2_bridge_signed_firmware(bool install,char *version,size_t version_size,
                                 char *error,size_t error_size){
+    char active[MAX_ENDPOINT]={0};effective_endpoint(active);
     if(error&&error_size)error[0]=0;
     if(version&&version_size)version[0]=0;
     // Once SHA-256 verified and staged, Install requires no further network.
@@ -679,7 +692,7 @@ bool jh2_bridge_signed_firmware(bool install,char *version,size_t version_size,
             // No flashing in the HTTP handler: Check downloads and verifies
             // in the background, Install only changes boot selection.
             if(!jh2_ota_staged_ready()){
-                (void)jh2_ota_stage_signed_via_oracle(manifest,NATIVE_FW_VERSION,endpoint,bridge_token,error,error_size);
+                (void)jh2_ota_stage_signed_via_oracle(manifest,NATIVE_FW_VERSION,active,bridge_token,error,error_size);
                 available=false;
                 if(error&&error_size&&jh2_ota_download_active())
                     snprintf(error,error_size,"Downloading signed firmware; please wait");
@@ -687,7 +700,7 @@ bool jh2_bridge_signed_firmware(bool install,char *version,size_t version_size,
         }else{
             // A click on Check starts the download automatically.
             if(!jh2_ota_staged_ready()&&!jh2_ota_download_active())
-                available=jh2_ota_stage_signed_via_oracle(manifest,NATIVE_FW_VERSION,endpoint,bridge_token,error,error_size);
+                available=jh2_ota_stage_signed_via_oracle(manifest,NATIVE_FW_VERSION,active,bridge_token,error,error_size);
             else available=true;
         }
     }
@@ -755,6 +768,7 @@ static bool slot_progress_native(void *context,uint32_t parts,uint32_t minimum,
     return jh2_ble_upload_progress((uint32_t*)context,parts,minimum,15000,error);
 }
 static void handle_command(const cJSON *row,const cJSON *assets){
+    char active[MAX_ENDPOINT]={0};effective_endpoint(active);
     cJSON *id=cJSON_GetObjectItemCaseSensitive(row,"id");
     cJSON *action=cJSON_GetObjectItemCaseSensitive(row,"action");
     cJSON *payload=cJSON_GetObjectItemCaseSensitive(row,"payload");
@@ -837,7 +851,7 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         // New image replaces a previous loop atomically at the BLE worker
         // boundary. Do not make the caller send a separate Stop first.
         bool idle=stop_image_stream_and_wait();
-        bool started=idle&&bytes&&jh2_asset_stream_start(endpoint,bridge_token,sha,bytes,current,asset_report);
+        bool started=idle&&bytes&&jh2_asset_stream_start(active,bridge_token,sha,bytes,current,asset_report);
         append_ack(current,started?"downloaded":"failed",
            started?"Authenticated Oracle image stream started":
                     (!idle?"Previous image stream is still stopping":
@@ -867,7 +881,7 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         staged_native_sha[0]=0;staged_native_size=0;staged_native_cid=0;
         bool ready=sha&&safe_hex64(sha)&&cid&&bytes&&!NATIVE_SLOT_READ_ONLY;
         if(ready){jh2_native_sequence_stop();ready=stop_image_stream_and_wait();}
-        if(ready)ready=jh2_asset_stage_native(endpoint,bridge_token,sha,bytes,cid);
+        if(ready)ready=jh2_asset_stage_native(active,bridge_token,sha,bytes,cid);
         if(ready){
             memcpy(staged_native_sha,sha,64);staged_native_sha[64]=0;
             staged_native_size=bytes;staged_native_cid=cid;
@@ -926,7 +940,7 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         unsigned matches=0;uint16_t slot=0;uint8_t *file=NULL;
         bool good=bytes&&safe_hex64(sha)&&!NATIVE_SLOT_READ_ONLY;
         if(good){jh2_native_sequence_stop();good=stop_image_stream_and_wait();}
-        if(good)good=jh2_asset_fetch_ram(endpoint,bridge_token,sha,bytes,&file);
+        if(good)good=jh2_asset_fetch_ram(active,bridge_token,sha,bytes,&file);
         if(good){
             bool known=jh2_ble_target_section(&matches,&slot);
             uint32_t cursor=jh2_ble_notice_cursor();
@@ -1319,8 +1333,12 @@ static void oracle_task(void *ctx){
         }
         char *data=cJSON_PrintUnformatted(body);
         cJSON_Delete(body);
+        uint64_t before_revision=jh2_endpoint_revision();
         cJSON *reply=data?https_json("/api/curtain-bridge/sync",data):NULL;
         free(data);
+        if(before_revision!=jh2_endpoint_revision()){
+            cJSON_Delete(reply);reply=NULL;
+        }
         if(!reply){
             vTaskDelay(pdMS_TO_TICKS(retry_ms));
             if(retry_ms<8000)retry_ms*=2;
@@ -1406,6 +1424,7 @@ static void oracle_link_task(void *ctx){
         oracle_link_status="No valid bridge token saved. Use the signed-in Oracle pairing page.";
     }else{
         oracle_link_status="Verifying bridge ID and token with Oracle...";
+        char active[MAX_ENDPOINT]={0};effective_endpoint(active);
         cJSON *bootstrap=https_json("/api/curtain-bridge/bootstrap",NULL);
         const cJSON *valid=bootstrap?cJSON_GetObjectItemCaseSensitive(bootstrap,"ok"):NULL;
         const cJSON *identity=bootstrap?cJSON_GetObjectItemCaseSensitive(bootstrap,"bridgeId"):NULL;
@@ -1413,7 +1432,7 @@ static void oracle_link_task(void *ctx){
         if(cJSON_IsTrue(valid)&&cJSON_IsString(identity)&&identity->valuestring&&
            strcmp(identity->valuestring,bridge_id)==0&&
            cJSON_IsString(address)&&address->valuestring&&
-           strcmp(address->valuestring,endpoint)==0){
+           strcmp(address->valuestring,active)==0){
             oracle_link_verified=true;
             oracle_link_status="Bridge verified. Starting Oracle synchronization.";
             jh2_bridge_start();
