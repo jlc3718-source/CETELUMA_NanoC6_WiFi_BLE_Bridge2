@@ -685,7 +685,7 @@ jobs:
               break;
             }catch{}finally{db?.close()}}
             if(!found)console.log('AI_WEB_LIBRARY database_not_found');
-            NODE
+          NODE
           fi
           """
                   web_result = subprocess.run(web_ssh + ["bash", "-s", "--", operation], input=web_remote,
