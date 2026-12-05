@@ -78,6 +78,10 @@ jobs:
                       subprocess.run(['python3',str(source.parent/'recover-curtain-bridge.py'),str(p),str(source)],check=True)
                       new=f.read_text()
                       assert 'stageAiAsset,setAiHomeAuthority,aiHomePlayback' in new
+                  elif fn=='gateway':
+                      subprocess.run(['python3',str(source.parent/'recover-gateway.py'),str(p),str(source.parent)],check=True)
+                      new=f.read_text()
+                      assert '"/api/ai-home"' in new and '"/api/system-health"' in new
                   elif fn=='html':
                       # Recreate the November 30 preview-link prerequisite only on the clean GitHub base.
                       # The final autonomous patch removes it and adds the real native tab.
@@ -179,6 +183,43 @@ jobs:
             echo CURTAIN_AUTHORITY_TEST_BLOCKED
           else
             node --no-warnings=ExperimentalWarning "$P/curtain-authority-recovery.test.mjs"
+          fi
+          if ! grep -q '^server.mjs:' "$P/REBUILD-STATUS.txt"; then
+            # Only a throwaway database and loopback stub; never the live controller.
+            export JH2_PORT=18081 JH2_UPSTREAM_TOKEN=isolated-recovery-test-only
+            export JH2_DATA_DIR="$RUNNER_TEMP/jh2-gateway-test-data"
+            export JH2_UPSTREAM_URL=http://127.0.0.1:18080
+            export JH2_LOCAL_AI_URL=http://127.0.0.1:11434
+            cat > "$RUNNER_TEMP/gateway-stub.mjs" <<'NODE'
+          import http from 'node:http';
+          http.createServer((req,res)=>{
+            res.setHeader('content-type','application/json');
+            res.end(JSON.stringify({ok:true,enabled:false,revision:0,calendar:{settings:{enabled:true,on:1020,off:1380},events:[],customSchedules:[]}}));
+          }).listen(18080,'127.0.0.1');
+          NODE
+            node "$RUNNER_TEMP/gateway-stub.mjs" > "$RUNNER_TEMP/gateway-stub.log" 2>&1 &
+            STUB_PID=$!
+            node --no-warnings=ExperimentalWarning "$P/server.mjs" > "$RUNNER_TEMP/gateway-test.log" 2>&1 &
+            GATE_PID=$!
+            trap 'kill "$GATE_PID" "$STUB_PID" 2>/dev/null || true' EXIT
+            for i in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:18081/api/health >/dev/null; then break; fi
+              sleep 1
+            done
+            curl -fsS http://127.0.0.1:18081/api/health >/dev/null || { cat "$RUNNER_TEMP/gateway-test.log"; exit 1; }
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"op":"status"}' http://127.0.0.1:18081/api/ai-home)
+            test "$code" = 401
+            cookie=$(curl -fsS -D - -o /dev/null -H 'Content-Type: application/json' -d '{"token":"isolated-recovery-test-only"}' http://127.0.0.1:18081/api/session | sed -n 's/^[Ss]et-[Cc]ookie: \([^;]*\).*/\1/p' | tr -d '\r')
+            test -n "$cookie"
+            curl -fsS -H "Cookie: $cookie" http://127.0.0.1:18081/ai-home.js >/dev/null
+            curl -fsS -H "Cookie: $cookie" http://127.0.0.1:18081/api/system-health | node -e 'let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>{const j=JSON.parse(s);if(!j.ok||!j.oracle.memoryTotalBytes)process.exit(1)})'
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $cookie" -H 'Origin: https://invalid.example' -H 'Content-Type: application/json' -d '{"op":"status"}' http://127.0.0.1:18081/api/ai-home)
+            test "$code" = 403
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $cookie" -H 'Content-Type: application/json' -d '{"op":"invalid"}' http://127.0.0.1:18081/api/ai-home)
+            test "$code" = 400
+            echo GATEWAY_AUTHENTICATION_HEALTH_TEST_PASS
+            kill "$GATE_PID" "$STUB_PID" 2>/dev/null || true
+            trap - EXIT
           fi
           echo GITHUB_SOURCE_CANDIDATE_COMPILED
           node --test "$P/autonomous.test.mjs" || echo AUTONOMOUS_TEST_REQUIRES_ADAPTER_RECONSTRUCTION
