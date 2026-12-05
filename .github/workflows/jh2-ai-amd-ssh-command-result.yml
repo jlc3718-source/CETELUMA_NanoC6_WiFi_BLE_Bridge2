@@ -1,0 +1,114 @@
+name: Diagnose prior AI SSH agent command result
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-amd-ssh
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Verify existing VM and repair using OCI authorized agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches=[v for v in all_pages(compute.list_instances,compartment).data if v.display_name=="jason-home-ai-amd" and v.lifecycle_state=="RUNNING" and v.shape==SHAPE]
+              assert len(matches)==1
+              a=matches[0]
+              vs=[network.get_vnic(v.vnic_id).data for v in all_pages(compute.list_vnic_attachments,compartment,instance_id=a.id).data if v.lifecycle_state=="ATTACHED"]
+              v=next(v for v in vs if v.is_primary)
+              assert v.public_ip=="158.101.103.99" and v.private_ip=="10.0.0.49"
+              log("AI_VM_VERIFIED "+a.display_name+" "+a.shape)
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f:f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  pub=subprocess.check_output(["ssh-keygen","-y","-f",key],text=True).strip()
+                  pub_parts=pub.split()
+                  assert len(pub_parts)>=2
+                  pub=" ".join(pub_parts[:2])
+                  existing=a.metadata.get("ssh_authorized_keys","")
+                  present=any(line.split()[:2]==pub.split() for line in existing.splitlines())
+                  log("EXISTING_MANAGED_KEY_IN_VM_METADATA "+str(present))
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","IdentitiesOnly=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+v.public_ip]
+                  def test():
+                      result=subprocess.run(cmd+["printf 'AI_SSH_VERIFIED\\n'; id -un; uname -m; free -m; df -h /"],capture_output=True,text=True,timeout=25)
+                      if not result.returncode:
+                          log(result.stdout)
+                          return True
+                      e=result.stderr.lower()
+                      log("AI_SSH_FAILURE "+("KEY_REJECTED" if "permission denied" in e else "TIMEOUT" if "timed out" in e else "CONNECTION_REFUSED" if "refused" in e else "OTHER"))
+                      return False
+                  if test():return
+                  agent=oci.compute_instance_agent.ComputeInstanceAgentClient(conf,**options)
+                  # Inspect the command already submitted rather than issuing another repair.
+                  import inspect
+                  log("COMMAND_LIST_SIGNATURE "+str(inspect.signature(agent.list_instance_agent_commands)))
+                  commands=all_pages(agent.list_instance_agent_commands,compartment).data
+                  candidates=[c for c in commands if c.display_name=="JH2 AI authorized SSH key repair" and getattr(getattr(c,"target",None),"instance_id",None)==a.id]
+                  if not candidates:
+                      log("PRIOR_COMMAND_NOT_FOUND")
+                      return
+                  c=max(candidates,key=lambda c:c.time_created)
+                  log("PRIOR_COMMAND_STATE "+str(getattr(c,"lifecycle_state","unknown")))
+                  details=agent.get_instance_agent_command(c.id).data
+                  log("PRIOR_COMMAND_STATE_DETAIL "+str(getattr(details,"lifecycle_state","unknown")))
+                  log("EXECUTION_GET_SIGNATURE "+str(inspect.signature(agent.get_instance_agent_command_execution)))
+                  try:
+                      ex=agent.get_instance_agent_command_execution(c.id,a.id).data
+                      log("COMMAND_EXECUTION_STATE "+str(getattr(ex,"lifecycle_state","unknown")))
+                      log("COMMAND_EXECUTION_EXIT "+str(getattr(ex,"exit_code","unknown")))
+                      output=str(getattr(ex,"content",None) or getattr(ex,"output",None) or "")
+                      # Never log raw command outputs; only known diagnostic categories.
+                      low=output.lower()
+                      for marker,terms in (("SUDO_DENIED",("not in the sudoers","password is required","not allowed to execute")),("KEY_APPENDED",("ai_managed_key_appended",)),("PERMISSION_DENIED",("permission denied",)),("NO_UBUNTU_ACCOUNT",("unknown user","no such user"))):
+                          if any(t in low for t in terms):log("COMMAND_RESULT "+marker)
+                  except ServiceError as e:log("EXECUTION_READ_FAILED "+str(e.status)+" "+str(e.code))
+                  if test():return
+                  log("AI_SSH_STILL_BLOCKED")
+          try:
+              main()
+          except Exception as e:
+              log("AI_SSH_REPAIR_FAILED "+type(e).__name__+(" status="+str(e.status)+" code="+str(e.code) if isinstance(e,ServiceError) else ""))
+              raise SystemExit(1)
+          PY
