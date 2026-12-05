@@ -42,11 +42,13 @@ jobs:
           EXPECTED_DIGEST_PREFIX = "e95583acac77"
           REGION = "us-ashburn-1"
           TARGET = "jason-home-ai-amd"
+          WEB_TARGET = "Jason-Home-2-AMD-Temporary"
+          EXPECTED_WEB_PUBLIC = "141.148.12.165"
           SHAPE = "VM.Standard.E2.1.Micro"
           EXPECTED_PUBLIC = "158.101.103.99"
           EXPECTED_PRIVATE = "10.0.0.49"
           operation = os.environ.get("JH2_OPERATION", "")
-          if operation not in ("inspect", "install", "plan", "prewarm", "art"):
+          if operation not in ("inspect", "install", "plan", "prewarm", "art", "network"):
               raise SystemExit("Unsupported operation")
 
           def log(s):
@@ -85,6 +87,27 @@ jobs:
               raise RuntimeError("Dedicated AI VM original boot attachment is not unique")
           log("AI_TARGET_VERIFIED name=" + TARGET + " shape=" + SHAPE)
           log("AI_BOOT_ATTACHMENT_VERIFIED attached=true")
+          web_private = ""
+          web_public = ""
+          if operation == "network":
+              web_matches = [x for x in all_pages(compute.list_instances, compartment).data
+                             if x.display_name == WEB_TARGET and x.lifecycle_state == "RUNNING"]
+              if len(web_matches) != 1:
+                  raise RuntimeError("Existing JH2 web VM is not uniquely running")
+              web_vm = web_matches[0]
+              web_vnics = [network.get_vnic(a.vnic_id).data
+                           for a in all_pages(compute.list_vnic_attachments, compartment, instance_id=web_vm.id).data
+                           if a.lifecycle_state == "ATTACHED"]
+              web_primary = next((v for v in web_vnics if v.is_primary), None)
+              if not web_primary or web_primary.public_ip != EXPECTED_WEB_PUBLIC:
+                  raise RuntimeError("Existing JH2 web VM address mismatch")
+              ai_subnet = network.get_subnet(primary.subnet_id).data
+              web_subnet = network.get_subnet(web_primary.subnet_id).data
+              web_private = web_primary.private_ip
+              web_public = web_primary.public_ip
+              log("AI_PRIVATE_NETWORK same_vcn=" + str(ai_subnet.vcn_id == web_subnet.vcn_id).lower()
+                  + " same_subnet=" + str(primary.subnet_id == web_primary.subnet_id).lower()
+                  + " ai_private=" + str(primary.private_ip) + " web_private=" + str(web_private))
 
           with tempfile.TemporaryDirectory(prefix="jh2-ai-bootstrap-") as tmp:
               key = os.path.join(tmp, "ssh_key")
@@ -100,6 +123,7 @@ jobs:
               REMOTE = r"""set -euo pipefail
           trap 'rc=$?; echo AI_REMOTE_FAILURE rc=$rc line=$LINENO >&2' ERR
           OP="$1"
+          WEB_PRIVATE="${2:-}"
           MODEL="minicpm-v4.6:1b"
           DIGEST_PREFIX="e95583acac77"
           SWAP="/var/lib/jh2-ai/swapfile"
@@ -392,6 +416,17 @@ jobs:
             echo "AI_ART_QUALIFICATION_COMPLETE model=$MODEL"
             exit 0
           fi
+          if [ "$OP" = "network" ]; then
+            if [ -z "$WEB_PRIVATE" ]; then echo AI_WEB_PRIVATE_IP_MISSING; exit 78; fi
+            if timeout 4 bash -c ":</dev/tcp/${WEB_PRIVATE}/22" >/dev/null 2>&1; then
+              echo AI_PRIVATE_WEB_TCP22 reachable
+            else
+              echo AI_PRIVATE_WEB_TCP22 blocked
+            fi
+            LISTENERS=$(ss -ltnH | awk '$4 ~ /:11434$/ {print $4}' | tr '\\n' ' ')
+            echo "AI_AI_OLLAMA_LISTENERS ${LISTENERS:-none}"
+            exit 0
+          fi
           if [ "$OP" = "inspect" ]; then exit 0; fi
           if [ "$(uname -m)" != "x86_64" ] || [ "$ID" != "ubuntu" ]; then echo AI_PLATFORM_UNSUPPORTED; exit 31; fi
           AVAIL_MIB=$(df -Pm / | awk 'NR==2{print $4}')
@@ -553,7 +588,10 @@ jobs:
           fi
           echo "AI_BOOTSTRAP_COMPLETE model=$MODEL context=4096"
           """
-              p = subprocess.Popen(ssh + ["bash", "-s", "--", operation],
+              remote_args = ["bash", "-s", "--", operation]
+              if operation == "network":
+                  remote_args.append(web_private)
+              p = subprocess.Popen(ssh + remote_args,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, bufsize=1)
               try:
@@ -571,5 +609,31 @@ jobs:
               if return_code:
                   log("AI_REMOTE_STAGE_FAILED exit=" + str(return_code))
                   raise SystemExit(1)
+              if operation == "network":
+                  web_ssh = ssh[:-1] + ["ubuntu@" + web_public]
+                  web_remote = r"""set -euo pipefail
+          for port in 11434 11435; do
+            if ss -ltnH | awk -v p=":$port" '$4 ~ (p "$") {found=1} END {exit !found}'; then
+              echo "AI_WEB_PORT_${port}_IN_USE"
+            else
+              echo "AI_WEB_PORT_${port}_FREE"
+            fi
+          done
+          if command -v ollama >/dev/null 2>&1; then echo AI_WEB_OLLAMA_BINARY_PRESENT; else echo AI_WEB_OLLAMA_BINARY_ABSENT; fi
+          if systemctl is-active --quiet ollama 2>/dev/null; then echo AI_WEB_OLLAMA_SERVICE_ACTIVE; else echo AI_WEB_OLLAMA_SERVICE_INACTIVE; fi
+          if curl -fsS --max-time 3 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then
+            echo AI_WEB_LOOPBACK_11434_API_READY
+          else
+            echo AI_WEB_LOOPBACK_11434_API_UNAVAILABLE
+          fi
+          """
+                  web_result = subprocess.run(web_ssh + ["bash", "-s"], input=web_remote,
+                                              capture_output=True, text=True, timeout=45)
+                  for line in web_result.stdout.splitlines():
+                      if line.startswith("AI_"):
+                          log(line[:300])
+                  if web_result.returncode:
+                      log("AI_WEB_STATUS_SSH_FAILED rc=" + str(web_result.returncode))
+                      raise SystemExit(1)
               log("AI_REMOTE_STAGE_SUCCESS operation=" + operation)
           PY
