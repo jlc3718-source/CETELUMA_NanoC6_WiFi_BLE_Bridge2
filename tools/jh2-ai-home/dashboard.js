@@ -15,7 +15,7 @@ let reviewKey='',reviewTimers=[],reviewBusy=false;
 function drawReview(v){
  const panel=by('aihReview');if(!panel||!v)return;
  const info=by('aihReviewStatus');
- text(info,v.analyzed+' / '+v.total+' analyzed · '+(v.automatic||0)+' auto-classified · '+v.confirmed+' confirmed · '+v.pending+' need review'+(v.busy?' · Analyzing animation…':'')+(v.lastError?' · '+v.lastError:''));
+ const scanned=Number(v.scanned??v.analyzed??0),total=Number(v.total??0),visual=Number(v.visionAnalyzed??0);\n text(info,scanned+' / '+total+' scanned · '+visual+' visually classified · '+(v.automatic||0)+' auto-labeled · '+(v.confirmed||0)+' confirmed · '+(v.pending||0)+' to review · '+(v.deferred||0)+' deferred · '+(v.model||'MiniCPM')+(v.busy?' · Analyzing animation…':'')+(v.lastError?' · '+v.lastError:''));
  const key=JSON.stringify(v.items);if(key===reviewKey)return;reviewKey=key;
  reviewTimers.forEach(clearTimeout);reviewTimers=[];
  const list=by('aihReviewItems');list.replaceChildren();
@@ -75,7 +75,7 @@ function draw(s){
  drawRocker(s);
  text(by('aihControlText'),s.enabled?'AI controls lights and curtain automatically.':'Original settings control playback. AI continues preparing shows.');
  text(by('aihProgress'),!s.authorityReady?'Waiting for the lighting scheduler':!s.authoritySynced?'Synchronizing AI authority':(s.lastError?'Automatically retrying: '+s.lastError:s.planning?'AI is preparing upcoming shows…':s.status||'Preparing shows'));
- text(by('aihModel'),s.modelReady?'Local AI online':'Local AI unavailable');
+ text(by('aihModel'),s.modelReady?'MiniCPM online · minicpm-v4.6:1b':'MiniCPM unavailable');
  by('aihStop').disabled=busy||!s.enabled||s.holdUntil>Date.now();
  text(by('aihStop'),s.holdUntil>Date.now()?'Tonight stopped':'Stop tonight');
  const box=by('aihPlans');
@@ -137,7 +137,7 @@ function installSystemHealth(){
  const response=await fetch('./api/system-health',{credentials:'same-origin',cache:'no-store'});const d=await response.json();if(!response.ok)throw Error(d.error||'Health unavailable');
  cards.replaceChildren();timers=[];const o=d.oracle||{},n=d.curtainNano||{},a=d.ai||{};
  let c=block('Oracle server','Live host metrics');fields(c,[['Memory used',bytes(o.memoryUsedBytes)],['Memory available',bytes(o.memoryAvailableBytes)],['Total RAM',bytes(o.memoryTotalBytes)],['CPU load (1 min)',o.load1m==null?'Not reported':o.load1m+' / '+o.cores+' cores'],['Disk available',bytes(o.diskAvailableBytes)],['Uptime',duration(o.uptimeSeconds)],['Gateway RAM',bytes(o.processRssBytes)]]);bar(c,o.memoryUsedBytes,o.memoryTotalBytes);countdown(c,'Daily reboot · 8:30 AM',nextAt(8,30));
- c=block('AI Home / Ollama',a.error?'Status temporarily unavailable':a.modelReady?'AI available':'AI unavailable');fields(c,[['Primary model',a.model],['AI control',typeof a.enabled==='boolean'?(a.enabled?'ON':'OFF'):'Unknown'],['Animations analyzed',a.analyzed==null?'Not reported':a.analyzed+' / '+a.total],['Confirmed',a.confirmed],['Automatic',a.automatic],['Needs review',a.pending],['Interpretation',a.busy?'Working':a.busy===false?'Idle':'Unknown'],['Prepared nights',a.preparedNights],['Loaded models',a.residentModels?.length?a.residentModels.map(x=>x.name).join(', '):a.residentModels?'None (unloaded)':'Not reported'],['Loaded model RAM',bytes(a.residentBytes)]]);bar(c,a.analyzed,a.total);
+ c=block('AI Home / Dedicated AI VM',a.error?'Status temporarily unavailable':a.modelReady?'AI available':'AI unavailable');fields(c,[['Primary model',a.model],['AI control',typeof a.enabled==='boolean'?(a.enabled?'ON':'OFF'):'Unknown'],['Animations scanned',a.analyzed==null?'Not reported':a.analyzed+' / '+a.total],['Confirmed',a.confirmed],['Automatic',a.automatic],['Needs review',a.pending],['Interpretation',a.busy?'Working':a.busy===false?'Idle':'Unknown'],['Prepared nights',a.preparedNights],['Loaded models',a.residentModels?.length?a.residentModels.map(x=>x.name).join(', '):a.residentModels?'None (unloaded)':'Not reported'],['Loaded model footprint',bytes(a.residentBytes)]]);bar(c,a.analyzed,a.total);
  c=block('Jason Home 2 · Curtain Nano',n.online?'Online':'Offline / stale');fields(c,[['Firmware',n.firmware],['Uptime',duration(n.uptimeSeconds)],['Free heap RAM',bytes(n.heapFree)],['Minimum free heap',bytes(n.heapMin)],['Total heap',bytes(n.heapTotal)],['Curtain Bluetooth',n.connected===true?'Connected':n.connected===false?'Disconnected':'Not reported'],['Queued commands',n.queued],['Local artwork cache free',bytes(n.cacheAvailableBytes)]]);countdown(c,'Curtain controller reboot · 8:00 AM',nextAt(8,0));countdown(c,'Nano reboot · 8:15 AM',nextAt(8,15));
  updated.textContent='Updated '+new Date(d.at).toLocaleTimeString()+' · read-only monitoring';tick();
  }catch(e){updated.textContent='Unable to refresh health: '+e.message}finally{working=false;refresh.disabled=false}}
@@ -149,7 +149,7 @@ function init(){
  if(!by('aihToggle'))return;
  drawRocker(null);
  if(!by('aihCurrentCurtain')){const section=element('section','aihCard');section.id='aihCurrentCurtain';section.append(element('p','sub','Checking current curtain playback…'));by('aihProgress').after(section);}
- if(!by('aihReview')){const section=element('section','aihCard');section.id='aihReview';const status=element('p','sub','Checking local vision…');status.id='aihReviewStatus';const items=element('div','aihPlans');items.id='aihReviewItems';section.append(element('h3','','AI Animation Review'),element('p','sub','Only uncertain or conflicting classifications need review. Clear filename/catalog matches are classified automatically; visual recognition runs independently.'),status,items);by('aiHomeDashboard').append(section);}
+ if(!by('aihReview')){const section=element('section','aihCard');section.id='aihReview';const status=element('p','sub','Checking MiniCPM vision…');status.id='aihReviewStatus';const items=element('div','aihPlans');items.id='aihReviewItems';section.append(element('h3','','AI Animation Review'),element('p','sub','MiniCPM examines animation frames and filenames. Clear matches are labeled automatically; uncertain matches wait here. Confirmed and rejected labels are preserved.'),status,items);by('aiHomeDashboard').append(section);}
  by('aihToggle').addEventListener('click',()=>action('enable',{enabled:!state?.enabled}));
  by('aihStop').addEventListener('click',()=>action('stop',{}));
  const p=page();new MutationObserver(()=>{if(p.classList.contains('active'))void refresh()}).observe(p,{attributes:true,attributeFilter:['class']});
