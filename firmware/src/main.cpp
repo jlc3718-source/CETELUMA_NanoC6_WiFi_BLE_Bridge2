@@ -116,11 +116,11 @@ static uint16_t parseTime(const String& s,uint16_t def){if(s.length()<5)return d
 static String fmtTime(uint16_t m){char b[6];snprintf(b,sizeof(b),"%02d:%02d",m/60,m%60);return b;}
 static String fmtDisplayTime(uint16_t m){uint8_t h=(uint8_t)((m/60U)%24U),min=(uint8_t)(m%60U);const bool pm=h>=12U;uint8_t h12=(uint8_t)(h%12U);if(!h12)h12=12U;char b[12];snprintf(b,sizeof(b),"%u:%02u %s",h12,min,pm?"PM":"AM");return String(b);}
 static bool timeValid(){return time(nullptr)>1700000000;}
-static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.110";
+static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.111";
 static bool bootFirmwareCheckPending=true,bootRecoveryMode=false,bootMarkedHealthy=false;
 static uint32_t bootHealthyAfter=0;
 static constexpr uint32_t BOOT_HEALTHY_GRACE_MS=120UL*1000UL;
-static void clearBootRecoveryAttempts(){LightingPreferences p;if(!p.begin("anderson-boot",false))return;p.putUChar("attempts",0);p.end();}
+static bool clearBootRecoveryAttempts(){LightingPreferences p;if(!p.begin("anderson-boot",false))return false;const bool ok=(p.getUChar("attempts",255)==0||p.putUChar("attempts",0)>0)&&p.getUChar("attempts",255)==0;p.end();return ok;}
 static void noteBootAttempt(){
   LightingPreferences p;if(!p.begin("anderson-boot",false))return;
   uint8_t attempts=p.getString("version","")==ANDERSON_FIRMWARE_VERSION?p.getUChar("attempts",0):0;
@@ -820,6 +820,9 @@ void setupRoutes(){
     if(mode!="old"&&mode!="new"){server.send(400,"text/plain","Choose Old or New Lighting");return;}
     LightingSystem next=mode=="new"?LightingSystem::New:LightingSystem::Old;
     if(next==lightingBootOwner()){sendJson("{\"ok\":true,\"rebooting\":false}");return;}
+    // An authenticated, fully initialized mode switch is an intentional reboot,
+    // not a failed startup. Verify the shared recovery counter is cleared first.
+    if(!bleTxReady||!clearBootRecoveryAttempts()){server.send(503,"text/plain","Could not prepare a safe mode restart; current lighting remains active");return;}
     if(!saveNextLightingOwner(next)){server.send(507,"text/plain","Selection could not be saved; current lighting remains active");return;}
     // No power-off frame is sent. No new owner starts in this boot.
     // The reboot destroys old BLE connections, queued commands and workers.
