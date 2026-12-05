@@ -1,1 +1,1 @@
-Rebuild v3.1.114 with legacy palette and native RGB isolation regression checks.
+Rebuild v3.1.114 after adding runtime validation of both calibrated and native RGB palettes.
