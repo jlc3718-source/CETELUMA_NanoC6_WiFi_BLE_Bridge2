@@ -69,7 +69,7 @@ jobs:
           import pathlib,subprocess,sqlite3,os,fcntl,shutil,time,json,re
           root=pathlib.Path.home()/'jh2-restore'
           lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          stage=root/'github-web-candidate-47540550053'
+          stage=root/'github-web-candidate-47545194444'
           candidate=stage/'files'
           assert (candidate/'core/server.js').is_file() and (candidate/'server.mjs').is_file()
           test=stage/('acceptance-'+str(time.time_ns()))
@@ -131,6 +131,22 @@ jobs:
             assert.equal(res.status,200);
             const status=await res.json();assert.ok(Array.isArray(status.plans));assert.ok(status.vision);assert.ok(status.curtain);assert.equal(status.authorityReady,true);
             console.log('ISOLATED_REAL_LIBRARY_STATUS_PASS');
+            assert.equal((await req(18081,'/curtain-library.js',{headers})).status,200);
+            assert.ok(markup.includes('curtain-library.js'));
+            for(const library of ['internet','funimada','factory']){
+              const res=await req(18081,'/api/curtain/library?source='+library+'&limit=3',{headers});
+              assert.equal(res.status,200,library);
+              const data=await res.json();assert.ok(data.total>0,library);assert.ok(data.items.length>0&&data.items.length<=3);
+              assert.ok(data.items.every(a=>a.library===library));
+              const item=data.items[0],params=new URLSearchParams({id:item.id,library:item.library});
+              const preview=await req(18081,'/api/curtain/library/preview?'+params,{headers});
+              assert.equal(preview.status,200,library+' preview');assert.ok(/^image\//.test(preview.headers.get('content-type')));assert.ok((await preview.arrayBuffer()).byteLength>0);
+              console.log('ISOLATED_GALLERY_PASS',library,data.total);
+            }
+            assert.equal((await req(18081,'/api/curtain/library?source=factory&q=E-86',{headers})).status,200);
+            const excluded=await (await req(18081,'/api/curtain/library?source=factory&q=E-86',{headers})).json();assert.equal(excluded.total,0);
+            assert.equal((await req(18081,'/api/curtain/library?source=funimada')).status,401);
+            console.log('ISOLATED_GALLERY_API_ACCEPTANCE_PASS');
             const health=await req(18081,'/api/system-health',{headers});assert.equal(health.status,200);
             const sys=await health.json();assert.ok(sys.oracle.memoryTotalBytes>0);assert.equal(sys.ai.error,undefined);
             console.log('ISOLATED_SYSTEM_HEALTH_PASS');
