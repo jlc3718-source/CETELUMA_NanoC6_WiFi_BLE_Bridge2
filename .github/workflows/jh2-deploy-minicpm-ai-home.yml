@@ -188,52 +188,65 @@ jobs:
           console.log('AI_DEPLOY_STAGED_MODEL_ROUTE_OK minicpm-v4.6:1b');
           NODEJS
           sudo -n docker run --rm --network "$NETWORK" --read-only --tmpfs /tmp:rw,nosuid,size=128m --user 0:0 --env "JH2_AI_BRIDGE_URL=$AI_URL" --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" /stage/model-route-check.mjs
-          cat > "$R/db-helper.mjs" <<'NODEJS'
-          import fs from 'node:fs';
-          import {resolve} from 'node:path';
-          import {DatabaseSync} from 'node:sqlite';
-          export function openLibrary(){
-            const paths=new Set([resolve(process.env.JH2_DATA_DIR||'./data','jason-home-2.sqlite'),'/app/data/jason-home-2.sqlite']);
-            for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{
-              const cwd=fs.readlinkSync('/proc/'+pid+'/cwd');
-              paths.add(resolve(cwd,process.env.JH2_DATA_DIR||'data','jason-home-2.sqlite'));
-              for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{
-                const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);
-                if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p);
-              }catch{}
-            }catch{}
-            const failures=new Map();
-            for(let attempt=0;attempt<12;attempt++){
-              for(const p of paths){let db;try{
-                if(!fs.existsSync(p))continue;
-                db=new DatabaseSync(p,{readOnly:true,timeout:5000});
-                db.exec('PRAGMA busy_timeout=5000');
-                if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").get())return db;
-                failures.set(p,'Library table missing');
-              }catch(e){failures.set(p,String(e.code||'')+' '+e.message)}db?.close();}
-              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,500);
-            }
-            console.error('AI_DEPLOY_DB_NOT_FOUND',JSON.stringify({configured:process.env.JH2_DATA_DIR||null,existing:[...paths].filter(p=>fs.existsSync(p)),failures:[...failures]}));
-            throw Error('Curtain library database not accessible');
-          }
-          NODEJS
-          sudo -n docker cp "$R/db-helper.mjs" "$G:/tmp/jh2-ai-db-helper.mjs"
-          sudo -n docker exec -u 0 "$G" chmod 644 /tmp/jh2-ai-db-helper.mjs
-          cat > "$R/library-snapshot.mjs" <<'NODEJS'
-          import {openLibrary} from '/tmp/jh2-ai-db-helper.mjs';
-          const db=openLibrary();
-          const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
-          const count=(sql)=>{try{return db.prepare(sql).get()?.n??null}catch{return null}};
-          const rows=tables.has('ai_home_vision_v1')?db.prepare("SELECT sha,review,user_label,user_holiday FROM ai_home_vision_v1 WHERE review IN ('confirmed','rejected') ORDER BY sha").all():[];
-          let enabled=null,revision=null,plans=null;
-          if(tables.has('meta'))try{const raw=db.prepare('SELECT value FROM meta WHERE key=?').get('aiHomeAuthorityV2')?.value;const a=JSON.parse(raw||'null');if(a){enabled=!!a.enabled;revision=a.revision??null;plans=a.plans?.length??0}}catch{}
-          console.log('AI_LIBRARY_SNAPSHOT '+JSON.stringify({smartDawn:count("SELECT count(*) n FROM curtain_factory_gifs WHERE effect_id BETWEEN 0 AND 50 AND frame_count>1"),screenTests:count("SELECT count(*) n FROM curtain_factory_gifs WHERE effect_id BETWEEN 51 AND 86"),internetAnimations:count("SELECT count(*) n FROM curtain_internet_art WHERE kind='gif' AND frame_count>1"),visionRows:count("SELECT count(*) n FROM ai_home_vision_v1"),confirmed:rows.filter(x=>x.review==='confirmed').length,rejected:rows.filter(x=>x.review==='rejected').length,enabled,revision,plans}));
-          for(const row of rows)console.log('AI_USER_LABEL '+JSON.stringify(row));
-          db.close();
-          NODEJS
-          sudo -n docker cp "$R/library-snapshot.mjs" "$G:/tmp/jh2-ai-library-snapshot.mjs"
-          sudo -n docker exec -u 0 "$G" chmod 644 /tmp/jh2-ai-library-snapshot.mjs
-          sudo -n docker exec -u 0 "$G" node /tmp/jh2-ai-library-snapshot.mjs > "$B/library-before.jsonl"
+          echo AI_DEPLOY_LIGHTWEIGHT_LIBRARY_SNAPSHOT
+          free -m
+          sudo -n docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' "$G"
+          cat > "$R/library-snapshot.py" <<'PY'
+          import json, os, pathlib, sqlite3, subprocess, sys, urllib.parse
+          name=sys.argv[1]
+          info=json.loads(subprocess.check_output(["docker","inspect",name]))[0]
+          pid=info["State"]["Pid"]
+          root=pathlib.Path("/proc")/str(pid)/"root"
+          env=dict(x.split("=",1) for x in info["Config"]["Env"] if "=" in x)
+          work=info["Config"].get("WorkingDir") or "/app"
+          data=env.get("JH2_DATA_DIR","data")
+          configured=pathlib.PurePosixPath(data)
+          if not configured.is_absolute(): configured=pathlib.PurePosixPath(work)/configured
+          candidates=[root/str(configured).lstrip("/")/"jason-home-2.sqlite",root/"app/data/jason-home-2.sqlite"]
+          for m in info.get("Mounts",[]):
+              if m.get("Source"): candidates.append(pathlib.Path(m["Source"])/"jason-home-2.sqlite")
+          pids=subprocess.check_output(["docker","top",name,"-eo","pid"],text=True).splitlines()[1:]
+          for p in pids:
+              for fd in (pathlib.Path("/proc")/p.strip()/"fd").glob("*"):
+                  try:
+                      target=os.readlink(fd)
+                      if target.startswith("/") and target.endswith((".db",".sqlite",".sqlite3")):
+                          candidates.append(root/target.lstrip("/"))
+                  except OSError: pass
+          db=None
+          for p in dict.fromkeys(candidates):
+              if not p.is_file(): continue
+              try:
+                  conn=sqlite3.connect("file:"+urllib.parse.quote(str(p),safe="/")+"?mode=ro",uri=True,timeout=10)
+                  conn.execute("PRAGMA query_only=ON")
+                  conn.execute("PRAGMA cache_size=-1024")
+                  conn.execute("PRAGMA temp_store=FILE")
+                  if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").fetchone():
+                      db=conn;break
+                  conn.close()
+              except sqlite3.Error: continue
+          if db is None: raise SystemExit("AI_DEPLOY_DB_NOT_FOUND")
+          tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+          def count(sql):
+              try: return db.execute(sql).fetchone()[0]
+              except sqlite3.Error: return None
+          db.row_factory=sqlite3.Row
+          rows=[dict(r) for r in db.execute("SELECT sha,review,user_label,user_holiday FROM ai_home_vision_v1 WHERE review IN ('confirmed','rejected') ORDER BY sha")] if "ai_home_vision_v1" in tables else []
+          enabled=revision=plans=None
+          if "meta" in tables:
+              r=db.execute("SELECT value FROM meta WHERE key=?",("aiHomeAuthorityV2",)).fetchone()
+              if r:
+                  authority=json.loads(r[0])
+                  if isinstance(authority,dict):
+                      enabled=authority.get("enabled")
+                      revision=authority.get("revision")
+                      plans=len(authority.get("plans") or [])
+          result=dict(smartDawn=count("SELECT count(*) FROM curtain_factory_gifs WHERE effect_id BETWEEN 0 AND 50 AND frame_count>1"),screenTests=count("SELECT count(*) FROM curtain_factory_gifs WHERE effect_id BETWEEN 51 AND 86"),internetAnimations=count("SELECT count(*) FROM curtain_internet_art WHERE kind='gif' AND frame_count>1"),visionRows=count("SELECT count(*) FROM ai_home_vision_v1"),confirmed=sum(r["review"]=="confirmed" for r in rows),rejected=sum(r["review"]=="rejected" for r in rows),enabled=enabled,revision=revision,plans=plans)
+          print("AI_LIBRARY_SNAPSHOT "+json.dumps(result))
+          for row in rows: print("AI_USER_LABEL "+json.dumps(row))
+          db.close()
+          PY
+          sudo -n python3 "$R/library-snapshot.py" "$G" > "$B/library-before.jsonl"
           chmod 600 "$B/library-before.jsonl"
           sed -n '1p' "$B/library-before.jsonl"
           python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).readline().split(" ",1)[1]); assert d["enabled"] is False,"AI master must be verified OFF before production deployment"' "$B/library-before.jsonl"
@@ -259,7 +272,7 @@ jobs:
           sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel,gemmaRequest} from "/app/ai_home_vision_review.mjs";import {createLocalAI} from "/app/local_ai.mjs";const m=createLocalAI({url:process.env.JH2_AI_BRIDGE_URL,model:"minicpm-v4.6:1b",request:gemmaRequest});if(visionModel()!=="minicpm-v4.6:1b"||preferredPlanningModel()!==visionModel()||m.model!==visionModel()||!(await m.status()).ok)process.exit(1);console.log("AI_DEPLOY_RUNTIME_ROUTING_OK minicpm-v4.6:1b")'
           curl -fsS --max-time 12 "$AI_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77");print("AI_DEPLOY_LIVE_TUNNEL_OK minicpm-v4.6:1b")'
           sudo -n docker exec "$G" node -e 'const fs=require("fs");const h=fs.readFileSync("/app/web/anderson_home.html","utf8");const j=fs.readFileSync("/app/web/ai-home.js","utf8");for(const s of ["data-page=\"ai-home\"","aiHomeDashboard","Currently playing","Next seven nights","Animation library","System health"])if(!h.includes(s))throw Error("Missing AI Home panel "+s);for(const s of ["ai2Master","ai2Curtain","ai2Exterior","ai2Plans","ai2Review","ai2HealthCards","MiniCPM"])if(!j.includes(s))throw Error("Missing AI Home control "+s);if(h.includes("aihStop")||h.includes("aihToggle")||j.includes("aihStop")||j.includes("aihToggle"))throw Error("Old AI Home controls remain");console.log("AI_DEPLOY_UI_VERIFIED AI-only master weekly playback review health")'
-          sudo -n docker exec -u 0 "$G" node /tmp/jh2-ai-library-snapshot.mjs > "$B/library-after.jsonl"
+          sudo -n python3 "$R/library-snapshot.py" "$G" > "$B/library-after.jsonl"
           chmod 600 "$B/library-after.jsonl"
           python3 - "$B/library-before.jsonl" "$B/library-after.jsonl" <<'PY'
           import json,sys
@@ -280,6 +293,6 @@ jobs:
           echo "AI_LIBRARY_SCAN_AUTOSTART_ENABLED interval_seconds=2"
           SUCCESS=1
           trap - EXIT
-          printf '%s\n' "MiniCPM v7 is active on the dedicated AI VM; JH2 retains its existing authority state and starts library reconciliation." >> "$GITHUB_STEP_SUMMARY"
+          echo AI_DEPLOY_SUCCESS
           REMOTE
           ssh "${ssh_opts[@]}" "ubuntu@$HOST" bash -s -- "$R" "$JH2_OPERATION" < "$RUNNER_TEMP/jh2-minicpm-deploy.sh"
