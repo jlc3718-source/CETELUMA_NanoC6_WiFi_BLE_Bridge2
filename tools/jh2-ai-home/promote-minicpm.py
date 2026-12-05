@@ -17,8 +17,9 @@ def regex_replace(s,pattern,value,name):
     return out
 # Install the latest reconciler, preserving reviewed rows and migrating reliable saved evidence.
 v=(repo/'minicpm-autonomous-review.mjs').read_text()
+old_guard="if(url.protocol!=='http:'||url.hostname!=='172.18.0.1'||url.port!=='11434')throw Error('MiniCPM endpoint must use the private JH2 bridge');"
 new_guard="if(url.protocol!=='http:'||url.hostname!=='"+u.hostname+"'||url.port!=='"+str(u.port)+"')throw Error('MiniCPM endpoint must use the private JH2 bridge');"
-v=regex_replace(v,r"if\s*\(\s*url\.protocol\s*!==\s*['\"]http:.*?throw Error\(\s*['\"]MiniCPM endpoint must be local Ollama['\"]\s*\);",new_guard,'MiniCPM bridge allowlist')
+v=replace(v,old_guard,new_guard,'MiniCPM bridge allowlist')
 save('ai_home_vision_review.mjs',v)
 # Allow saved still images while retaining the existing animation decoder.
 n='ai_home_autonomous.mjs'; s=read(n)
