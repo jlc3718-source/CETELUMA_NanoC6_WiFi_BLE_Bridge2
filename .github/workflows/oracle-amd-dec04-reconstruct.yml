@@ -1,0 +1,103 @@
+name: Oracle AMD December 4 isolated application reconstruction
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-amd-dec04-reconstruct
+  cancel-in-progress: false
+jobs:
+  reconstruct:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ee60f18142d4d2c5d8b6d1ebacbeda5225bab97e
+          persist-credentials: false
+      - name: Rebuild pinned web source and archived core source on AMD64 and restore isolated services
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  remote="import os,sys,json,pathlib,subprocess,shutil,sqlite3,time,fcntl\nb=pathlib.Path.home()/'jh2-restore'\nstage=b/'runtime-hosted-stage'\ndata=b/'data-stage'\nwork=b/'amd-dec04-local'\nos.umask(0o077)\nlock=open(b/'amd-dec04-reconstruct.lock','a')\nfcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)\ndef call(args,check=True,**kw):\n return subprocess.run(args,check=check,**kw)\ndef dock(*args,check=True,**kw):\n return call(['sudo','-n','docker',*args],check=check,**kw)\ndef log(*x): print(*x,flush=True)\nassert (b/'data-stage.ready').is_file() and (b/'runtime-hosted-stage.ready').is_file()\nconfigs={}\nfor p in stage.glob('var/lib/docker/containers/*/config.v2.json'):\n d=json.loads(p.read_text())\n if d.get('Name') in ['/jason-home','/jason-home-2-web']: configs[d['Name']]=(d,p)\nassert set(configs)=={'/jason-home','/jason-home-2-web'}\nassert configs['/jason-home-2-web'][0]['Config']['Image'].endswith('ee60f18142d4d2c5d8b6d1ebacbeda5225bab97e')\nassert configs['/jason-home'][0]['Config']['Image']=='jasonhomeserver-jason-home'\npairs=[('/jason-home','home/ubuntu/repo/JasonHomeServer/data','jason-home.sqlite','jh2-dec04-core-local','jh2-dec04-core:amd'),('/jason-home-2-web','opt/jason-home-2/data','jason-home-2.sqlite','jh2-dec04-web-local','jh2-dec04-web:amd')]\nfor name,rel,db,container,image in pairs:\n d,p=configs[name]\n m=d.get('MountPoints',{}).get('/data')\n assert m and m.get('Source')=='/'+rel, 'Unexpected original data mount'\n host=json.loads((p.parent/'hostconfig.json').read_text())\n log('CONFIG_MAPPED',name,'network',host.get('NetworkMode'),'image',d['Config']['Image'],'data',rel)\n # The selector does not necessarily capture the full image store, including containerd snapshots.\n mapping=stage/'var/lib/docker/image/overlay2/layerdb/mounts'/p.parent.name/'mount-id'\n log('WRITABLE_LAYER_METADATA_PRESENT',name,mapping.is_file())\n assert (data/rel/db).is_file()\n assert dock('image','inspect',image,'--format','{{.Architecture}}',capture_output=True,text=True).stdout.strip()=='amd64'\nexisting=dock('ps','-a','--format','{{.Names}}',capture_output=True,text=True).stdout.splitlines()\nif any(x in existing for x in ('jason-home','jason-home-2-web')): raise RuntimeError('Production container already present; do not replace')\nif any(p[3] in existing for p in pairs): raise RuntimeError('Local recovery containers already present; inspect rather than duplicate')\nneed=sum(int(call(['du','-sb',str(data/p[1])],capture_output=True,text=True).stdout.split()[0]) for p in pairs)\nassert shutil.disk_usage(b).free>need+2*1024**3, 'Insufficient disk for rollback-preserving working copy'\nwork.mkdir(mode=0o700,exist_ok=False)\nfor name,rel,db,container,image in pairs:\n dst=work/container\n call(['cp','-a','--reflink=auto',str(data/rel),str(dst)])\n with sqlite3.connect((dst/db).as_uri()+'?mode=ro',uri=True) as con:\n  con.execute('PRAGMA cache_size=-8192')\n  con.execute('PRAGMA temp_store=FILE')\n  assert con.execute('PRAGMA quick_check(1)').fetchone()==('ok',), 'Working database quick_check failed'\n log('WORKING_DB_VERIFIED',db,(dst/db).stat().st_size)\n # Use the original container's application environment, never print its values.\n d,p=configs[name]\n c=d['Config']\n args=['create','--name',container,'--network','none' if name=='/jason-home' else 'container:jh2-dec04-core-local','--mount','type=bind,source='+str(dst)+',target=/data','--restart','no']\n for e in c.get('Env',[]):\n  if e.split('=',1)[0] not in {'PATH','HOSTNAME','HOME','NODE_VERSION','YARN_VERSION'}: args+=['--env',e]\n if c.get('User'): args+=['--user',c['User']]\n if c.get('WorkingDir'): args+=['--workdir',c['WorkingDir']]\n args+=[image]\n # Use the original command if present; the rebuilt Node images use their standard entrypoints.\n args+=c.get('Cmd') or []\n # Ownership changes affect only the disposable working copy.\n call(['sudo','-n','chown','-R','1000:1000',str(dst)])\n # Never emit docker stderr here: configuration may contain private environment values.\n if dock(*args,check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode: raise RuntimeError('Container creation failed: '+container)\n log('CONTAINER_CREATED',container)\n # No external network, no Nano device commands, no AI inference.\n if dock('start',container,check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode: raise RuntimeError('Container start failed: '+container)\n log('CONTAINER_STARTED',container)\nfor name,port in [('jh2-dec04-core-local',8080),('jh2-dec04-web-local',8081)]:\n ok=False\n for i in range(30):\n  result=dock('exec',name,'node','-e',\"fetch('http://127.0.0.1:\"+str(port)+\"/api/health',{signal:AbortSignal.timeout(3000)}).then(r=>{console.log(r.status);process.exit(r.ok?0:1)}).catch(()=>process.exit(1))\",check=False,capture_output=True,text=True)\n  if not result.returncode: ok=True; break\n  time.sleep(2)\n if not ok:\n  # Only report error class, not arbitrary application logs.\n  raw=dock('logs','--tail','60',name,check=False,capture_output=True,text=True)\n  import re\n  log('LOCAL_HEALTH_FAILED',name,'error_classes',sorted(set(re.findall(r'\\b(?:Error|TypeError|ReferenceError|SyntaxError|SQLITE_[A-Z_]+|EACCES|ENOENT|EADDRINUSE|ECONNREFUSED|ERR_[A-Z_]+)\\b',raw.stdout+raw.stderr))))\n  raise RuntimeError('Local health failed')\n log('LOCAL_HEALTH_PASS',name,port)\nresult=dock('exec','jh2-dec04-web-local','node','-e',\"fetch('http://127.0.0.1:8081/',{redirect:'manual',signal:AbortSignal.timeout(5000)}).then(r=>{console.log(r.status);process.exit([200,301,302,303,307,308,401,403].includes(r.status)?0:1)}).catch(()=>process.exit(1))\",check=False,capture_output=True,text=True)\nassert not result.returncode,'UI route failed'\nlog('LOCAL_UI_HTTP_PASS',result.stdout.strip())\nlog('ISOLATED_RECONSTRUCTION_COMPLETE; external ingress and exact live-patch recovery not yet qualified')\n"
+                  # Check the original transfer without restarting or interrupting it.
+                  pre=subprocess.run(cmd+["set -eu; test -s ~/jh2-restore/data-stage.ready; test -f ~/jh2-restore/runtime-hosted-stage.ready; systemctl show jh2-runtime-recovery.service --property=ActiveState,SubState,Result; sudo -n docker info --format '{{.Architecture}}'; sudo -n docker ps -a --format '{{.Names}}'; df -h /"],capture_output=True,text=True,timeout=60)
+                  if pre.returncode: raise RuntimeError("AMD preflight failed")
+                  log(pre.stdout)
+                  if any(n in pre.stdout.splitlines() for n in ("jason-home","jason-home-2-web","jh2-dec04-core-local","jh2-dec04-web-local")): raise RuntimeError("Existing application containers; inspect before creating duplicates")
+                  # Pull only known source/build inputs, never application data or environment files.
+                  core=os.path.join(tmp,"core")
+                  os.mkdir(core,0o700)
+                  source=subprocess.Popen(cmd+["tar -C ~/jh2-restore/runtime-hosted-stage/home/ubuntu/repo/JasonHomeServer -cf - Dockerfile package.json package-lock.json tsconfig.json src"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                  extract=subprocess.run(["tar","-xf","-","-C",core],stdin=source.stdout,capture_output=True)
+                  source.stdout.close()
+                  if extract.returncode or source.wait(): raise RuntimeError("Archived core source missing")
+                  log("ARCHIVED_CORE_SOURCE_READY")
+                  for tag,context,dockerfile in (("jh2-dec04-core:amd",core,os.path.join(core,"Dockerfile")),("jh2-dec04-web:amd",".","JasonHome2Server/Dockerfile")):
+                      subprocess.run(["docker","build","--platform","linux/amd64","-t",tag,"-f",dockerfile,context],check=True,timeout=900)
+                      log("AMD_IMAGE_BUILT "+tag)
+                  sender=subprocess.Popen(["docker","save","jh2-dec04-core:amd","jh2-dec04-web:amd"],stdout=subprocess.PIPE)
+                  compress=subprocess.Popen(["gzip","-1"],stdin=sender.stdout,stdout=subprocess.PIPE)
+                  sender.stdout.close()
+                  load=subprocess.run(cmd+["set -o pipefail; gzip -dc | sudo -n docker load"],stdin=compress.stdout,capture_output=True,text=True,timeout=900)
+                  compress.stdout.close()
+                  if load.returncode or compress.wait() or sender.wait(): raise RuntimeError("Native image transfer failed")
+                  log("AMD_IMAGES_LOADED")
+                  result=subprocess.run(cmd+["python3 -"],input=remote,capture_output=True,text=True,timeout=900)
+                  log(result.stdout)
+                  if result.returncode: raise RuntimeError("Isolated reconstruction failed (see last verified milestone)")
+          try:
+              main()
+          except Exception as e:
+              log("RECONSTRUCTION_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
