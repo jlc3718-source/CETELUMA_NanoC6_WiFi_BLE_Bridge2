@@ -1,8 +1,7 @@
 name: Oracle free-tier rebuild
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '7,17,27,37,47,57 * * * *'
+  # Scheduled provisioning paused at user's request.
 concurrency:
   group: oracle-free-tier-rebuild
   cancel-in-progress: false
