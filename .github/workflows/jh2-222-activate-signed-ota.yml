@@ -1,0 +1,65 @@
+name: Activate verified JH2 Nano 2.0.22 signed OTA channel
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: jh2-nano-dynamic-endpoint-release
+  cancel-in-progress: false
+jobs:
+  activate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: jh2-nanoc6-ota
+      - name: Verify published exact source, firmware signature and hash before activating
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=jason-home-2-nanoc6-v2.0.22
+          source=f7d4cf78fdf4869e76616d1d0ec2c912835c2b0b
+          test "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" = "$source"
+          git fetch origin "$source"
+          git show "$source:JasonHome2NanoC6_IDF/main/ota_public.pem" > "$RUNNER_TEMP/jh2-signing-public.pem"
+          mkdir "$RUNNER_TEMP/jh2-222"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/jh2-222"
+          python3 - <<'PY'
+          import json,base64,hashlib,os,subprocess
+          from pathlib import Path
+          p=Path(os.environ['RUNNER_TEMP'])
+          d=p/'jh2-222'
+          m=json.loads((d/'latest.json').read_text())
+          f=dict(x.split('=',1) for x in m['payload'].strip().splitlines())
+          b=(d/'jh2-runtime-2.0.22.bin').read_bytes()
+          assert f['product']=='jason-home-2-nanoc6' and f['version']=='2.0.22' and f['commit']=='f7d4cf78fdf4869e76616d1d0ec2c912835c2b0b'
+          assert f['sha256']==hashlib.sha256(b).hexdigest() and int(f['bytes'])==len(b)<=0x160000
+          old=dict(x.split('=',1) for x in json.loads(Path('latest.json').read_text())['payload'].strip().splitlines())
+          assert old['product']==f['product'] and tuple(map(int,old['version'].split('.'))) <= (2,0,22)
+          for name in ('latest.json','oracle-endpoint.json'):
+              mm=json.loads((d/name).read_text())
+              (p/'payload').write_text(mm['payload'])
+              (p/'signature').write_bytes(base64.b64decode(mm['signature'],validate=True))
+              subprocess.run(['openssl','dgst','-sha256','-verify',str(p/'jh2-signing-public.pem'),'-signature',str(p/'signature'),str(p/'payload')],check=True)
+          assert (d/'oracle-endpoint.json').read_bytes()==Path('oracle-endpoint.json').read_bytes()
+          print('EXACT_222_SIGNED_OTA_VALIDATED',len(b),f['sha256'])
+          PY
+          cp "$RUNNER_TEMP/jh2-222/latest.json" latest.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add latest.json
+          if ! git diff --cached --quiet; then
+            git commit -m 'Activate signed JH2 Nano 2.0.22 runtime OTA'
+            git push origin HEAD:refs/heads/jh2-nanoc6-ota
+          fi
+          for i in $(seq 1 12); do
+            if curl -fLsS --max-time 15 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/jh2-nanoc6-ota/latest.json?verify=$GITHUB_RUN_ID-$i" -o "$RUNNER_TEMP/live.json" && cmp latest.json "$RUNNER_TEMP/live.json"; then
+              echo PUBLIC_222_OTA_CHANNEL_VERIFIED
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
