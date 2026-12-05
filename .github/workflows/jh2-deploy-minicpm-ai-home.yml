@@ -96,12 +96,12 @@ jobs:
           import {DatabaseSync} from 'node:sqlite';
           export function openLibrary(){
             const paths=new Set([resolve(process.env.JH2_DATA_DIR||'./data','jason-home-2.sqlite'),'/app/data/jason-home-2.sqlite']);
-            for(const pid of fs.readdirSync('/proc').filter(x=>/^\\d+$/.test(x)))try{
+            for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x)))try{
               const cwd=fs.readlinkSync('/proc/'+pid+'/cwd');
               paths.add(resolve(cwd,process.env.JH2_DATA_DIR||'data','jason-home-2.sqlite'));
               for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{
                 const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);
-                if(p.startsWith('/')&&/\\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p);
+                if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p);
               }catch{}
             }catch{}
             const failures=new Map();
