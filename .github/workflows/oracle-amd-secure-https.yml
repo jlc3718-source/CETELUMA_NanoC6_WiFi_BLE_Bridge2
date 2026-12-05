@@ -1,0 +1,90 @@
+name: Oracle AMD secure HTTPS preparation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-amd-secure-https
+  cancel-in-progress: false
+jobs:
+  secure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Prepare isolated HTTPS ingress and renew trusted IP certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  prep=subprocess.run(cmd+["bash -s"],input="set -euo pipefail\numask 077\nB=\"$HOME/jh2-restore\"\nsudo -n true\ntest -f \"$B/data-stage.ready\"\ntest -f \"$B/runtime-hosted-stage.ready\"\ntest \"$(sudo -n docker inspect -f '{{.State.Running}}' jh2-dec04-core-local)\" = true\ntest \"$(sudo -n docker inspect -f '{{.State.Running}}' jh2-dec04-web-local)\" = true\nsudo -n docker exec jh2-dec04-web-local node -e \"fetch('http://127.0.0.1:8081/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\"\necho ISOLATED_GATEWAY_STILL_HEALTHY\necho ARCHIVED_NGINX_ROUTE_MAP\ngrep -E '^[[:space:]]*(listen|server_name|location|ssl_certificate[[:space:]]|proxy_pass)[[:space:]]' \"$B/runtime-hosted-stage/etc/nginx/sites-available/jason-home\" | sed -E 's#(https?://[^/[:space:]]+/)[^;[:space:]]*#\\1[route]#' || true\necho CURRENT_NGINX_LISTENERS\nsudo -n ss -ltnH | awk '{print $4}' | sort -u\nsudo -n nginx -t >/dev/null 2>&1\nS=/etc/nginx/sites-available/jh2-amd-https\nL=/etc/nginx/sites-enabled/jh2-amd-https\nif sudo -n test -e \"$S\"; then\n  sudo -n grep -q 'server_name 141.148.12.165;' \"$S\"\n  echo EXISTING_DEDICATED_SITE_PRESERVED\nelse\n  sudo -n mkdir -p /var/www/jh2-amd-acme/.well-known/acme-challenge\n  sudo -n chmod 755 /var/www/jh2-amd-acme /var/www/jh2-amd-acme/.well-known /var/www/jh2-amd-acme/.well-known/acme-challenge\n  sudo -n tee \"$S\" >/dev/null <<'NG'\nserver {\n    listen 80;\n    server_name 141.148.12.165;\n    location ^~ /.well-known/acme-challenge/ {\n        root /var/www/jh2-amd-acme;\n        default_type text/plain;\n        try_files $uri =404;\n    }\n    location / { return 503; }\n}\nNG\n  sudo -n ln -s \"$S\" \"$L\"\n  if ! sudo -n nginx -t >/dev/null 2>&1; then\n    sudo -n unlink \"$L\"\n    sudo -n mv \"$S\" \"$S.failed-preflight\"\n    echo NGINX_CONFIG_TEST_FAILED\n    exit 1\n  fi\nfi\nsudo -n systemctl enable --now nginx >/dev/null 2>&1\nsudo -n systemctl reload nginx\nsudo -n mkdir -p /var/www/jh2-amd-acme/.well-known/acme-challenge\necho PREPARED_HTTP_ACME_SITE\nprintf '%s' jh2-amd-certificate-readiness | sudo -n tee /var/www/jh2-amd-acme/.well-known/acme-challenge/jh2-readiness >/dev/null\nsudo -n chmod 644 /var/www/jh2-amd-acme/.well-known/acme-challenge/jh2-readiness\ntest \"$(curl -fsS --max-time 10 -H 'Host: 141.148.12.165' http://127.0.0.1/.well-known/acme-challenge/jh2-readiness)\" = jh2-amd-certificate-readiness\necho LOCAL_ACME_READY\n",capture_output=True,text=True,timeout=120)
+                  log(prep.stdout)
+                  if prep.returncode: raise RuntimeError("HTTPS preparation failed")
+                  import urllib.request
+                  url="http://"+ip+"/.well-known/acme-challenge/jh2-readiness"
+                  try:
+                      with urllib.request.urlopen(url,timeout=15) as response:
+                          if response.read()!=b"jh2-amd-certificate-readiness": raise RuntimeError("Wrong challenge response")
+                  except Exception as e:
+                      log("PUBLIC_HTTP_REACHABILITY_FAILED "+type(e).__name__)
+                      raise
+                  log("PUBLIC_ACME_HTTP_VERIFIED")
+                  tls=subprocess.run(cmd+["bash -s"],input="set -euo pipefail\numask 077\nS=/etc/nginx/sites-available/jh2-amd-https\nL=/etc/nginx/sites-enabled/jh2-amd-https\nsudo -n true\nsudo -n grep -q 'server_name 141.148.12.165;' \"$S\"\n# Use a dedicated environment, not the OS Python packages.\nC=/opt/jh2-amd-certbot/bin/certbot\nif ! sudo -n test -x \"$C\"; then\n  if ! sudo -n python3 -m venv /opt/jh2-amd-certbot >/dev/null 2>&1; then\n    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends python3-venv >/dev/null\n    sudo -n python3 -m venv /opt/jh2-amd-certbot >/dev/null\n  fi\n  sudo -n /opt/jh2-amd-certbot/bin/pip install --quiet --disable-pip-version-check certbot >/dev/null\nfi\nsudo -n \"$C\" --version\nsudo -n \"$C\" --help all 2>/dev/null | grep -q -- '--ip-address'\necho CERTBOT_IP_SUPPORT_READY\nN=jh2-amd-ip\nP=/etc/letsencrypt/live/$N\nif ! sudo -n openssl x509 -in \"$P/fullchain.pem\" -noout -checkip 141.148.12.165 -checkend 86400 >/dev/null 2>&1; then\n  if ! sudo -n \"$C\" certonly --non-interactive --agree-tos --register-unsafely-without-email --preferred-profile shortlived --webroot --webroot-path /var/www/jh2-amd-acme --cert-name \"$N\" --ip-address 141.148.12.165 >/dev/null 2>&1; then\n    echo CERTIFICATE_ISSUANCE_FAILED\n    sudo -n grep -Ei '(^.*(unauthorized|connection refused|timeout|rate.?limit|invalid response|failed authorization|no route|rejectedIdentifier|unsupported|problem type|error:).*)' /var/log/letsencrypt/letsencrypt.log 2>/dev/null | tail -6 | sed -E 's#https?://[^[:space:]]+#[url]#g' | cut -c1-240 || true\n    exit 1\n  fi\nfi\nsudo -n openssl x509 -in \"$P/fullchain.pem\" -noout -checkip 141.148.12.165 -dates\necho TRUSTED_IP_CERTIFICATE_PRESENT\nsudo -n cp -an \"$S\" \"$S.before-tls\"\nsudo -n tee \"$S\" >/dev/null <<'NG'\nserver {\n    listen 80;\n    server_name 141.148.12.165;\n    location ^~ /.well-known/acme-challenge/ {\n        root /var/www/jh2-amd-acme;\n        default_type text/plain;\n        try_files $uri =404;\n    }\n    location / { return 301 https://141.148.12.165$request_uri; }\n}\nserver {\n    listen 443 ssl;\n    server_name 141.148.12.165;\n    ssl_certificate /etc/letsencrypt/live/jh2-amd-ip/fullchain.pem;\n    ssl_certificate_key /etc/letsencrypt/live/jh2-amd-ip/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    location = /jh2-recovery-tls-ready { return 200 \"TLS ready\\n\"; }\n    location / { return 503; }\n}\nNG\nif ! sudo -n nginx -t >/dev/null 2>&1; then\n    sudo -n cp \"$S.before-tls\" \"$S\"\n    echo TLS_NGINX_CONFIG_FAILED\n    exit 1\nfi\nsudo -n systemctl reload nginx\ncurl -fsS --max-time 15 --resolve '141.148.12.165:443:127.0.0.1' https://141.148.12.165/jh2-recovery-tls-ready\nsudo -n rm -f /var/www/jh2-amd-acme/.well-known/acme-challenge/jh2-readiness\nsudo -n tee /etc/systemd/system/jh2-amd-certbot-renew.service >/dev/null <<'UNIT'\n[Unit]\nDescription=Renew dedicated Jason Home 2 AMD IP certificate\n[Service]\nType=oneshot\nExecStart=/opt/jh2-amd-certbot/bin/certbot renew --cert-name jh2-amd-ip --quiet --deploy-hook \"/bin/systemctl reload nginx\"\nUNIT\nsudo -n tee /etc/systemd/system/jh2-amd-certbot-renew.timer >/dev/null <<'UNIT'\n[Unit]\nDescription=Check Jason Home 2 AMD IP certificate renewal twice daily\n[Timer]\nOnCalendar=*-*-* 00,12:00:00\nRandomizedDelaySec=1800\nPersistent=true\n[Install]\nWantedBy=timers.target\nUNIT\nsudo -n systemctl daemon-reload\nsudo -n systemctl enable --now jh2-amd-certbot-renew.timer >/dev/null 2>&1\necho TLS_RENEWAL_TIMER_ACTIVE\n",capture_output=True,text=True,timeout=1250)
+                  log(tls.stdout)
+                  if tls.returncode: raise RuntimeError("TLS setup failed")
+                  with urllib.request.urlopen("https://"+ip+"/jh2-recovery-tls-ready",timeout=20) as response:
+                      if response.read().strip()!=b"TLS ready": raise RuntimeError("Incorrect HTTPS response")
+                  log("PUBLIC_TRUSTED_HTTPS_VERIFIED; application remains isolated pending cutover")
+          try:
+              main()
+          except Exception as e:
+              log("HTTPS_PREPARATION_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
