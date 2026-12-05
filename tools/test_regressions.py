@@ -187,7 +187,9 @@ assert 'return semanticColorVisual(t,savedColorLabels[e]);' in web
 assert 'function semanticColorVisual(e,t=""){const n=t||semanticColorName(e);return SEMANTIC_COLOR_VISUAL[n]' in web
 # Existing event overrides using named palette defaults must pick up later preset edits;
 # truly custom RGB values must remain untouched by the default-to-preset resolver.
-assert 't.colors[c]=o.colors[c];applyModernEventColors(t);' in main
+assert 't.colors[c]=o.colors[c];if(!newLighting())applyModernEventColors(t);' in main
+assert 'if(newLighting()&&o.paletteOption&&applyHolidayOption(i,o.paletteOption,t))return t;' in main
+assert 'next.colors[c]=newLighting()?t.colors[c]:andersonCorrectColor(t.colors[c])' in main
 assert 'presetIndexForDefault(c)' in t('firmware/src/EventColorThemes.cpp')
 assert 'if(savedColors.some(e=>normHex(e)===t))return t;' in web
 
