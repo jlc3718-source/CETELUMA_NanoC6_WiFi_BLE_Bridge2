@@ -221,6 +221,33 @@ jobs:
             kill "$GATE_PID" "$STUB_PID" 2>/dev/null || true
             trap - EXIT
           fi
+          # Replay the previously qualified schedule phase policy from GitHub.
+          python3 - <<'PY'
+          import os,pathlib,re,textwrap
+          p=pathlib.Path(os.environ['P'])
+          workflow=(pathlib.Path(os.environ['GITHUB_WORKSPACE'])/'updates/.github/workflows/jh2-schedule-phase-repair.yml').read_text()
+          def heredoc(name):
+              pattern=r'cat > "\$R/'+re.escape(name)+r'" <<\'JS\'\n(.*?)\n          JS'
+              matches=re.findall(pattern,workflow,re.S)
+              assert len(matches)==1,'Expected unique schedule source '+name
+              return textwrap.dedent(matches[0])+'\n'
+          helper=heredoc('helper.mjs').replace("from '/app/dist/shared/scheduler.js'","from './shared/scheduler.js'")
+          tail=heredoc('test-tail.mjs')
+          f=p/'core/server.js';s=f.read_text()
+          a='function aiHomeScene(a,now) {'
+          b='function validateAiHomeAuthority(input) {'
+          call='aiScene=aiHomeScene(aiAuthority,now);'
+          assert s.count(a)==1 and s.count(b)==1 and s.count(call)==1
+          start=s.index(a);end=s.index(b,start)
+          s=s[:start]+helper+'\n'+s[end:]
+          s=s.replace(call,'aiScene=aiHomeScene(aiAuthority,now,calendar);',1)
+          f.write_text(s)
+          (p/'core/schedule-phase-recovery.test.mjs').write_text(helper+tail)
+          print('SCHEDULE_PHASE_POLICY_REPLAY_WRITTEN')
+          PY
+          node --check "$P/core/server.js"
+          node "$P/core/schedule-phase-recovery.test.mjs"
+          echo SCHEDULE_PHASE_BOUNDARY_TEST_PASS
           echo GITHUB_SOURCE_CANDIDATE_COMPILED
           node --test "$P/autonomous.test.mjs"
           echo AUTONOMOUS_TEST_SUITE_PASS
