@@ -10,6 +10,7 @@ on:
           - inspect
           - install
           - plan
+          - prewarm
         default: inspect
 permissions:
   contents: read
@@ -44,7 +45,7 @@ jobs:
           EXPECTED_PUBLIC = "158.101.103.99"
           EXPECTED_PRIVATE = "10.0.0.49"
           operation = os.environ.get("JH2_OPERATION", "")
-          if operation not in ("inspect", "install", "plan"):
+          if operation not in ("inspect", "install", "plan", "prewarm"):
               raise SystemExit("Unsupported operation")
 
           def log(s):
@@ -101,6 +102,47 @@ jobs:
           MODEL="minicpm-v4.6:1b"
           DIGEST_PREFIX="e95583acac77"
           SWAP="/var/lib/jh2-ai/swapfile"
+          setup_preloader() {
+            sudo -n install -d -o root -g root -m 0755 /usr/local/sbin
+            sudo -n tee /usr/local/sbin/jh2-ai-model-preload.sh >/dev/null <<'PRELOAD'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          MODEL="minicpm-v4.6:1b"
+          READY=0
+          for _ in $(seq 1 120); do
+            if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then READY=1; break; fi
+            sleep 2
+          done
+          if [ "$READY" -ne 1 ]; then echo AI_PRELOAD_API_NOT_READY; exit 1; fi
+          curl -fsS --max-time 900 -H 'Content-Type: application/json' \
+            --data-binary '{"model":"minicpm-v4.6:1b","prompt":"","keep_alive":-1,"stream":false}' \
+            http://127.0.0.1:11434/api/generate >/dev/null
+          PRELOAD
+            sudo -n chmod 0755 /usr/local/sbin/jh2-ai-model-preload.sh
+            sudo -n tee /etc/systemd/system/jh2-ai-model-preload.service >/dev/null <<'UNIT'
+          [Unit]
+          Description=Keep the JH2 MiniCPM AI model ready
+          After=ollama.service
+          Requires=ollama.service
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/jh2-ai-model-preload.sh
+          RemainAfterExit=yes
+          TimeoutStartSec=20min
+          UNIT
+            sudo -n tee /etc/systemd/system/jh2-ai-model-preload.timer >/dev/null <<'TIMER'
+          [Unit]
+          Description=Preload the JH2 AI model shortly after boot
+          [Timer]
+          OnBootSec=2min
+          Unit=jh2-ai-model-preload.service
+          [Install]
+          WantedBy=timers.target
+          TIMER
+            sudo -n systemctl daemon-reload
+            sudo -n systemctl enable jh2-ai-model-preload.timer >/dev/null
+            echo AI_PRELOAD_UNITS_ENABLED
+          }
           echo "AI_STAGE operation=$OP"
           . /etc/os-release
           echo "AI_OS id=$ID version=$VERSION_ID"
@@ -168,7 +210,7 @@ jobs:
             "format":schema,
             "think":False,
             "stream":False,
-            "keep_alive":"15m",
+            "keep_alive":-1,
             "options":{"num_ctx":4096,"num_predict":380,"num_thread":2,"num_batch":256,"temperature":0.2}
           }))
           PLAN_REQUEST
@@ -200,6 +242,65 @@ jobs:
             exit 0
           fi
 
+          if [ "$OP" = "prewarm" ]; then
+            if ! command -v ollama >/dev/null 2>&1 || ! systemctl is-active --quiet ollama; then echo AI_PREWARM_SERVICE_NOT_READY; exit 55; fi
+            sudo -n install -d -o root -g root -m 0755 /etc/systemd/system/ollama.service.d
+            sudo -n tee /etc/systemd/system/ollama.service.d/10-jh2-ai.conf >/dev/null <<'CONF'
+          [Service]
+          Environment="OLLAMA_HOST=127.0.0.1:11434"
+          Environment="OLLAMA_CONTEXT_LENGTH=4096"
+          Environment="OLLAMA_NUM_PARALLEL=1"
+          Environment="OLLAMA_MAX_LOADED_MODELS=1"
+          Environment="OLLAMA_KEEP_ALIVE=-1"
+          CONF
+            sudo -n systemctl daemon-reload
+            sudo -n systemctl enable ollama >/dev/null
+            sudo -n systemctl restart ollama
+            READY=0
+            for _ in $(seq 1 60); do
+              if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then READY=1; break; fi
+              sleep 2
+            done
+            if [ "$READY" -ne 1 ]; then echo AI_PREWARM_OLLAMA_RESTART_FAILED; exit 57; fi
+            if ! sudo -n systemctl show ollama -p Environment --value | grep -q 'OLLAMA_KEEP_ALIVE=-1'; then echo AI_PREWARM_KEEPALIVE_CONFIG_FAILED; exit 58; fi
+            if ! ollama show "$MODEL" >/dev/null 2>&1; then echo AI_PREWARM_MODEL_MISSING; exit 56; fi
+            MODEL_ROW=$(ollama list | awk -v m="$MODEL" 'NR>1 && $1==m {print $2, $3; exit}')
+            read -r MODEL_DIGEST MODEL_SIZE <<EOF
+          $MODEL_ROW
+          EOF
+            if [[ "$MODEL_DIGEST" != "$DIGEST_PREFIX"* ]]; then echo AI_PREWARM_MODEL_DIGEST_MISMATCH; exit 66; fi
+            LISTENERS=$(ss -ltnH | awk '$4 ~ /:11434$/ {print $4}' | tr '\n' ' ')
+            case "$LISTENERS" in *127.0.0.1:11434*|*'[::1]:11434'*) ;; *) echo AI_LOOPBACK_BIND_FAILED; exit 38;; esac
+            case "$LISTENERS" in *0.0.0.0:11434*|*'[::]:11434'*|*'*:11434'*) echo AI_PUBLIC_BIND_REJECTED; exit 39;; esac
+            setup_preloader
+            START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+            sudo -n systemctl start jh2-ai-model-preload.service
+            if ! sudo -n systemctl is-active --quiet jh2-ai-model-preload.service; then echo AI_PRELOAD_UNIT_NOT_ACTIVE; exit 59; fi
+            if ! sudo -n systemctl is-enabled --quiet jh2-ai-model-preload.timer; then echo AI_PRELOAD_TIMER_NOT_ENABLED; exit 60; fi
+            PS_LINE=$(ollama ps | awk -v m="$MODEL" 'NR>1 && $1==m {print; exit}')
+            if [ -z "$PS_LINE" ]; then echo AI_MODEL_NOT_LOADED_AFTER_PREWARM; exit 61; fi
+            echo "AI_MODEL_PRELOADED_RUNTIME $PS_LINE"
+            python3 - <<'PREWARM_METRICS'
+          import pathlib, subprocess
+          v={}
+          for line in pathlib.Path('/proc/meminfo').read_text().splitlines():
+              k,_,x=line.partition(':')
+              if k in ('MemAvailable','SwapTotal','SwapFree'): v[k]=int(x.split()[0])
+          cg=pathlib.Path('/sys/fs/cgroup')/pathlib.Path(subprocess.check_output(['systemctl','show','-p','ControlGroup','--value','ollama'],text=True).strip().lstrip('/'))
+          def read(name):
+              try:return int((cg/name).read_text().strip())
+              except Exception:return -1
+          swap_used=max(0,v.get('SwapTotal',0)-v.get('SwapFree',0))
+          print('AI_PREWARM_MEMORY available_mib=%d swap_used_mib=%d service_current_mib=%d service_peak_mib=%d service_swap_mib=%d'%(
+              v.get('MemAvailable',0)//1024,swap_used//1024,read('memory.current')//(1024*1024),
+              read('memory.peak')//(1024*1024),read('memory.swap.current')//(1024*1024)))
+          PREWARM_METRICS
+            OOM_COUNT=$(sudo -n journalctl -k --since "$START_TIME" --no-pager -o cat 2>/dev/null | grep -Eci 'out of memory|killed process' || true)
+            echo "AI_PREWARM_OOM_EVENTS count=$OOM_COUNT"
+            if [ "$OOM_COUNT" -ne 0 ]; then echo AI_OOM_DURING_PREWARM; exit 62; fi
+            echo "AI_PREWARM_COMPLETE model=$MODEL keep_alive=indefinite timer=enabled"
+            exit 0
+          fi
           if [ "$OP" = "inspect" ]; then exit 0; fi
           if [ "$(uname -m)" != "x86_64" ] || [ "$ID" != "ubuntu" ]; then echo AI_PLATFORM_UNSUPPORTED; exit 31; fi
           AVAIL_MIB=$(df -Pm / | awk 'NR==2{print $4}')
@@ -235,7 +336,7 @@ jobs:
           Environment="OLLAMA_CONTEXT_LENGTH=4096"
           Environment="OLLAMA_NUM_PARALLEL=1"
           Environment="OLLAMA_MAX_LOADED_MODELS=1"
-          Environment="OLLAMA_KEEP_ALIVE=5m"
+          Environment="OLLAMA_KEEP_ALIVE=-1"
           CONF
           sudo -n systemctl daemon-reload
           sudo -n systemctl enable ollama >/dev/null
@@ -272,6 +373,7 @@ jobs:
           if ! ollama show "$MODEL" >/dev/null 2>&1; then echo AI_MODEL_NOT_PERSISTED; exit 44; fi
           if ! sudo -n systemctl is-enabled --quiet ollama; then echo AI_SERVICE_NOT_PERSISTENT; exit 45; fi
           echo AI_SERVICE_RESTART_PERSISTENCE_VERIFIED
+          setup_preloader
           TEXT_OK=0
           echo AI_TEXT_TEST_BEGIN think=false
           if python3 - <<'TEXT_REQUEST' | curl -fsS --max-time 900 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434/api/chat | python3 -c 'import json,sys;d=json.load(sys.stdin);m=d.get("message") or {};r=" ".join(str(m.get("content","")).split());assert r,"empty response";assert len(r.split())<=45,"response too long";low=r.lower();assert not any(x in low for x in ("let me think","the user wants","okay, the user","i should answer")),"reasoning-style output";assert not str(m.get("thinking","")).strip(),"thinking field populated";print("AI_TEXT_TEST_OK chars=%d words=%d seconds=%.1f eval_tokens=%s output=%s"%(len(r),len(r.split()),float(d.get("total_duration",0))/1e9,d.get("eval_count","?"),r[:180]))'
@@ -345,6 +447,15 @@ jobs:
           OOM_COUNT=$(sudo -n journalctl -k --since "$START_TIME" --no-pager -o cat 2>/dev/null | grep -Eci 'out of memory|killed process' || true)
           echo "AI_OOM_EVENTS count=$OOM_COUNT"
           if [ "$OOM_COUNT" -ne 0 ]; then echo AI_OOM_DURING_TEST; exit 47; fi
+          sudo -n systemctl start jh2-ai-model-preload.service
+          if ! sudo -n systemctl is-active --quiet jh2-ai-model-preload.service; then echo AI_PRELOAD_UNIT_NOT_ACTIVE; exit 63; fi
+          if ! sudo -n systemctl is-enabled --quiet jh2-ai-model-preload.timer; then echo AI_PRELOAD_TIMER_NOT_ENABLED; exit 64; fi
+          PS_LINE=$(ollama ps | awk -v m="$MODEL" 'NR>1 && $1==m {print; exit}')
+          if [ -z "$PS_LINE" ]; then echo AI_MODEL_NOT_LOADED_AFTER_PREWARM; exit 65; fi
+          echo "AI_MODEL_PRELOADED_RUNTIME $PS_LINE"
+          OOM_COUNT=$(sudo -n journalctl -k --since "$START_TIME" --no-pager -o cat 2>/dev/null | grep -Eci 'out of memory|killed process' || true)
+          echo "AI_OOM_EVENTS_AFTER_PREWARM count=$OOM_COUNT"
+          if [ "$OOM_COUNT" -ne 0 ]; then echo AI_OOM_DURING_PREWARM; exit 67; fi
           if [ "$TEXT_OK" -ne 1 ] || [ "$VISION_OK" -ne 1 ]; then
             echo "AI_QUALIFICATION_FAILED text=$TEXT_OK vision=$VISION_OK"
             exit 48
