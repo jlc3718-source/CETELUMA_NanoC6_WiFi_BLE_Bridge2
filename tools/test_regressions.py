@@ -38,10 +38,11 @@ assert re.search(r'\.title=[A-Za-z_$][\w$]*\+" "\+[A-Za-z_$][\w$]*', web) and "p
 speed_block=re.search(r'static const uint8_t EVENT_SPEEDS\[\]\s*=\s*\{(.*?)\};',ev,re.S); assert speed_block
 speed_values=[int(x) for x in re.findall(r'\b\d+\b',speed_block.group(1))]; assert len(speed_values)==210 and max(speed_values)<=2
 assert 'EVENT_SPEEDS[index]>2?2:EVENT_SPEEDS[index]' in ev
-assert 'scheduledEventSpeedHint=constrain(o.speed,1,2)' in main and 'next.speed=constrain(sp,1,2)' in main
-assert 'sp=min((uint8_t)2,qs)' in main
+assert 'static int profileMaxSpeed(int oldMax=5){return newLighting()?8:oldMax;}' in main
+assert 'scheduledEventSpeedHint=constrain(o.speed,1,profileMaxSpeed(2))' in main and 'next.speed=constrain(sp,1,profileMaxSpeed(2))' in main
+assert 'sp=min((uint8_t)profileMaxSpeed(2),qs)' in main
 assert 'String raw=String("v5|")' in main and 'if(runningTheme.effect==Effect::Breath)runningTheme.effect=Effect::Strobe;' in main
-assert re.search(r'\.max=["\']2["\']', web) and 'id="eventsSpeed" type="range" min="1" max="2"' in web
+assert 'speedInput.max=window.andersonLightingOwner==="new"?"8":"2"' in web and 'id="eventsSpeed" type="range" min="1" max="2"' in web
 assert 'savedColorLabels' in web and re.search(r'\.name\|\|NAMED_COLOR_PALETTE\[[^\]]+\]\?\.name', web)
 
 assert web.index('let savedColors=[],savedColorLabels=[];') < web.index('function semanticColorName') < web.index('function renderColorBuilder')
@@ -131,7 +132,8 @@ assert 'eventAllowedInActiveSchedule' in main and 'eventAllowedInActiveSchedule'
 assert 'MAJOR_US_EVENT_INDEX[]={' in original and '5,10,25,24,26,45,60,64,86,94,104,108,105,117,' in original and '143,134,133,144,145,146,172,178,192,196,201,207,208,209' in original
 assert 'MAJOR_US_FEDERAL_EVENT_INDEX[]={5,10,25,94,105,117,143,172,192,196,207}' in original
 assert 'favorite holiday event count' in original and 'applyOriginalEventColors(index,theme);' in original
-assert 'MAJOR_US_EVENT_COLOR_INDEX' in original and 'eventColorPresetCount(EventColorTheme theme){return theme==EventColorTheme::V3029?16U:9U;}' in original
+assert 'MAJOR_US_EVENT_COLOR_INDEX' in original and 'eventColorPresetCount(EventColorTheme theme){return (theme==EventColorTheme::V3029||theme==EventColorTheme::MajorExpanded)?16U:9U;}' in original
+assert 'newLighting()&&id=="major16"' in main and '!(newLighting()&&id=="major16")' in main
 for name in ["New Year's Day","Martin Luther King Jr. Day","Presidents' Day / Washington's Birthday","Memorial Day","Juneteenth","Independence Day","Labor Day","Indigenous Peoples' Day / Columbus Day","Veterans Day","Thanksgiving","Christmas Day"]: assert name in ev,name
 major_colors=re.search(r'static constexpr uint8_t MAJOR_US_EVENT_COLOR_INDEX\[\]\[4\]=\{(.*?)\};',original,re.S); assert major_colors
 assert max(int(x) for x in re.findall(r'\b\d+\b',major_colors.group(1)))<=8
@@ -185,7 +187,9 @@ assert 'return semanticColorVisual(t,savedColorLabels[e]);' in web
 assert 'function semanticColorVisual(e,t=""){const n=t||semanticColorName(e);return SEMANTIC_COLOR_VISUAL[n]' in web
 # Existing event overrides using named palette defaults must pick up later preset edits;
 # truly custom RGB values must remain untouched by the default-to-preset resolver.
-assert 't.colors[c]=o.colors[c];applyModernEventColors(t);' in main
+assert 't.colors[c]=o.colors[c];if(!newLighting())applyModernEventColors(t);' in main
+assert 'if(newLighting()&&o.paletteOption&&applyHolidayOption(i,o.paletteOption,t))return t;' in main
+assert 'next.colors[c]=newLighting()?t.colors[c]:andersonCorrectColor(t.colors[c])' in main
 assert 'presetIndexForDefault(c)' in t('firmware/src/EventColorThemes.cpp')
 assert 'if(savedColors.some(e=>normHex(e)===t))return t;' in web
 

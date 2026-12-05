@@ -46,7 +46,7 @@ class BleController {
   void applyTheme(const Theme& theme,uint8_t brightness,uint8_t speedLevel,uint32_t nowMs,bool force=false);
  private:
   struct PendingFrame {
-    uint8_t data[9]{};
+    uint8_t data[95]{};
     uint8_t len=0;
     uint8_t sendsRemaining=0;
     uint8_t failures=0;
@@ -59,6 +59,7 @@ class BleController {
     String address;
     uint32_t generation=0,nextConnectAt=0,commandGeneration=0;
     uint32_t connectionAttempts=0,connectionFailures=0;
+    uint8_t sequence=0;
     uint8_t lastFailure=0; // 0 none, 1 BLE link failed, 2 GATT characteristic missing
     bool seenLastScan=false;
     uint8_t observedAddressType=0;

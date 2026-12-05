@@ -1,0 +1,19 @@
+name: Anderson dual-lighting development
+on:
+  push:
+    branches: ['anderson/dual-lighting-development']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test Surplife packet parity
+        run: |
+          g++ -std=c++17 -O2 -Wall -I firmware/include tools/test_surplife_protocol.cpp -o /tmp/test-surplife
+          /tmp/test-surplife
+      - name: Compile and test exclusive ownership barrier
+        run: |
+          g++ -std=c++17 -O2 -Wall -I firmware/include tools/test_lighting_ownership.cpp -o /tmp/test-ownership
+          /tmp/test-ownership

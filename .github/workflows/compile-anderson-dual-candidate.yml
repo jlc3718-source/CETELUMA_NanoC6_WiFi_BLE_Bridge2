@@ -1,0 +1,193 @@
+name: Build isolated Anderson dual-lighting candidate
+
+on:
+  push:
+    branches: ['anderson/dual-lighting-development']
+    paths: ['.github/workflows/compile-anderson-dual-candidate.yml', 'firmware/**', 'FIRMWARE_VERSION.txt', 'tools/**']
+  workflow_dispatch:
+    inputs:
+      full_image:
+        description: Include a full serial-recovery image
+        type: boolean
+        default: false
+
+concurrency:
+  group: anderson-dual-candidate-build
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  validate-source:
+    name: Validate source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test new protocol and ownership barrier
+        run: |
+          g++ -std=c++17 -O2 -I firmware/include tools/test_surplife_protocol.cpp -o /tmp/surp && /tmp/surp
+          g++ -std=c++17 -O2 -I firmware/include tools/test_lighting_ownership.cpp -o /tmp/ownership && /tmp/ownership
+      - name: Check maintenance, Wi-Fi recovery, and update timing
+        run: python tools/test_maintenance.py
+      - name: Check Anderson source regressions
+        run: python tools/test_regressions.py
+      - name: Verify all named color swatches and LED output conversions
+        run: python tools/test_named_colors.py
+      - name: Check audited delivery invariants
+        run: python tools/test_audit_fixes.py
+      - name: Validate direct GitHub diagnostic upload, credentials and regression invariants
+        run: python tools/test_github_logging.py
+      - name: Check BLE connection and queue recovery
+        run: python tools/test_connection_recovery.py
+      - name: Check WLED state delivery and offline recovery
+        run: python tools/test_wled.py
+      - name: Check profile races, OFF priority, and boot updater
+        run: python tools/test_auth_boot_fixes.py
+      - name: Simulate solar dates and OTA failure paths
+        run: python tools/test_runtime_fixes.py
+      - name: Check scheduled event coverage
+        run: python tools/audit_event_coverage.py --start-year 2026 --end-year 2037 --require-full
+
+  build-firmware:
+    name: Compile, verify, and package firmware
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    env:
+      PLATFORMIO_BUILD_CACHE_DIR: ${{ github.workspace }}/.pio-build-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: tools/requirements-build.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: tools/package-lock.json
+      - name: Install build dependencies
+        run: |
+          python -m pip install -q -r tools/requirements-build.txt
+          npm ci --prefix tools --no-audit --no-fund
+      - name: Resolve firmware version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(tr -d '\r\n' < FIRMWARE_VERSION.txt)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+[a-z]?$ ]]
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Restore PlatformIO dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio/platforms
+            ~/.platformio/packages
+            firmware/.pio/libdeps
+          key: ${{ runner.os }}-pio-v2-${{ hashFiles('firmware/platformio.ini', 'tools/requirements-build.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pio-v2-
+      - name: Restore compiled objects
+        id: objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .pio-build-cache
+          key: ${{ runner.os }}-anderson-objects-v2-${{ hashFiles('firmware/platformio.ini') }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-anderson-objects-v2-${{ hashFiles('firmware/platformio.ini') }}-${{ github.ref_name }}-
+      - name: Install verified Espressif GCC 15.2 for ESP32-C6
+        shell: bash
+        run: |
+          set -euo pipefail
+          # ESP-IDF v6.1 official linux-amd64 compiler archive and checksum.
+          ARCHIVE="$RUNNER_TEMP/anderson-riscv32-esp-elf-15.2.tar.xz"
+          ROOT="$RUNNER_TEMP/anderson-riscv-toolchain"
+          URL="https://github.com/espressif/crosstool-NG/releases/download/esp-15.2.0_20251204/riscv32-esp-elf-15.2.0_20251204-x86_64-linux-gnu.tar.xz"
+          curl -fL --retry 3 --retry-delay 3 --connect-timeout 30 -o "$ARCHIVE" "$URL"
+          printf '%s  %s\n' 'ace5aae6afe98f754947be043d40173e2e22ace57754b11a394b7238eefa01cf' "$ARCHIVE" | sha256sum --check -
+          mkdir -p "$ROOT"
+          tar -xJf "$ARCHIVE" -C "$ROOT"
+          CXX="$(find "$ROOT" -type f -name riscv32-esp-elf-g++ -print -quit)"
+          test -n "$CXX" && test -x "$CXX"
+          BIN_DIR="$(dirname "$CXX")"
+          test -x "$BIN_DIR/riscv32-esp-elf-gcc"
+          "$CXX" --version | head -n 1
+          printf 'int c6_probe(){return 42;}\n' | "$CXX" -x c++ - -march=rv32imac_zicsr_zifencei_zaamo_zalrsc -c -o "$RUNNER_TEMP/anderson-riscv-probe.o"
+          test -s "$RUNNER_TEMP/anderson-riscv-probe.o"
+          echo "ANDERSON_GCC_BIN_DIR=$BIN_DIR" >> "$GITHUB_ENV"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+      - name: Prepare release
+        run: python tools/release.py prepare
+      - name: Compile NanoC6 firmware
+        run: |
+          set -euo pipefail
+          # The SHA-256 verified vendor compiler is independent of the
+          # PlatformIO registry's incomplete/conflicting GCC package.
+          test -n "${ANDERSON_GCC_BIN_DIR:-}"
+          test -x "$ANDERSON_GCC_BIN_DIR/riscv32-esp-elf-g++"
+          export PATH="$ANDERSON_GCC_BIN_DIR:$PATH"
+          pio run -d firmware -e m5stack-nanoc6 -j 4
+      - name: Check WLED JSON protocol with the installed ArduinoJson dependency
+        run: python tools/test_wled.py --require-protocol
+      - name: Capture linker diagnostics
+        run: |
+          set -euo pipefail
+          test -s firmware/.pio/build/m5stack-nanoc6/firmware.elf
+          test -s firmware/.pio/build/m5stack-nanoc6/firmware.map
+          mkdir -p build-diagnostics
+          cp firmware/.pio/build/m5stack-nanoc6/firmware.elf build-diagnostics/
+          cp firmware/.pio/build/m5stack-nanoc6/firmware.map build-diagnostics/
+      - name: Upload short-lived linker diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anderson-Linker-Diagnostics-v${{ steps.version.outputs.version }}
+          path: build-diagnostics/*
+          retention-days: 7
+          if-no-files-found: error
+      - name: Package firmware
+        env:
+          FULL_IMAGE: ${{ inputs.full_image }}
+        run: |
+          if [ "${FULL_IMAGE:-false}" = true ]; then
+            python tools/release.py package --full
+          else
+            python tools/release.py package
+          fi
+      - name: Verify packaged app image and manifest
+        env:
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib,json,os
+          root=Path('release');version=os.environ['VERSION'];expected_commit=os.environ['EXPECTED_COMMIT']
+          manifest=json.loads((root/'release.json').read_text());name=f'and_{version}.bin';app=root/name;data=app.read_bytes();digest=hashlib.sha256(data).hexdigest()
+          assert manifest.get('version')==version
+          assert manifest.get('commit')==expected_commit
+          assert int(manifest.get('ota_slot_bytes',0))==0x1E0000
+          assert data and data[0]==0xE9 and len(data)<0x1E0000
+          meta=manifest.get('files',{}).get(name);assert meta and meta.get('bytes')==len(data) and meta.get('sha256')==digest
+          print(f'VERIFIED {name}: {len(data)} bytes sha256={digest}')
+          PY
+      - name: Upload verified firmware candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: Anderson-Home-NanoC6-v${{ steps.version.outputs.version }}
+          path: release/*
+          if-no-files-found: error
+      - name: Save compiled objects for the next revision
+        if: steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .pio-build-cache
+          key: ${{ steps.objects.outputs.cache-primary-key }}

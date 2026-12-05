@@ -1,6 +1,8 @@
 #include "EventColorThemes.h"
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include "LightingProfile.h"
+#include "NewLightingCatalog.h"
 
 static constexpr uint32_t ORIGINAL_COLOR_DICTIONARY[] = {
   0x00BD4C,0xFFFFFA,0x28FF00,0xFF0000,0xFF0024,0x0D00FF,0xE08700,0x5B00E6,0xFF0D00
@@ -273,14 +275,15 @@ static uint32_t resolvedPresetColor(uint32_t c){
   int i=presetIndexForDefault(c);return i>=0?presetValues[i]:(c&0xFFFFFF);
 }
 const char* eventColorThemeName(EventColorTheme theme){
+  if(theme==EventColorTheme::MajorExpanded)return "Major Holidays - Expanded Colors";
   if(theme==EventColorTheme::MajorUS)return "Major U.S. Government Holidays - Basic Colors";
   if(theme==EventColorTheme::V3028)return "Expanded Holidays - Basic Colors";
   return "Expanded Holidays - Expanded Colors";
 }
-const char* eventColorThemeId(EventColorTheme theme){return theme==EventColorTheme::MajorUS?"1":(theme==EventColorTheme::V3028?"3.0.28":"3.0.29");}
-size_t eventColorPresetCount(EventColorTheme theme){return theme==EventColorTheme::V3029?16U:9U;}
+const char* eventColorThemeId(EventColorTheme theme){return theme==EventColorTheme::MajorExpanded?"major16":theme==EventColorTheme::MajorUS?"1":(theme==EventColorTheme::V3028?"3.0.28":"3.0.29");}
+size_t eventColorPresetCount(EventColorTheme theme){return (theme==EventColorTheme::V3029||theme==EventColorTheme::MajorExpanded)?16U:9U;}
 bool eventColorThemeIncludesEvent(EventColorTheme theme,size_t index){
-  if(theme!=EventColorTheme::MajorUS)return true;
+  if(theme!=EventColorTheme::MajorUS&&theme!=EventColorTheme::MajorExpanded)return true;
   for(size_t i=0;i<sizeof(MAJOR_US_EVENT_INDEX)/sizeof(MAJOR_US_EVENT_INDEX[0]);i++)if(MAJOR_US_EVENT_INDEX[i]==index)return true;
   return false;
 }
@@ -294,12 +297,12 @@ void applyMajorUsEventColors(size_t index,Theme& theme){
   if(eventColorThemeIncludesEvent(EventColorTheme::MajorUS,index))applyOriginalEventColors(index,theme);
 }
 const char* eventColorPresetName(size_t index){return index<16?PRESET_NAMES[index]:"";}
-uint32_t eventColorPresetDefault(size_t index){return index<16?PRESET_DEFAULTS[index]:0;}
+uint32_t eventColorPresetDefault(size_t index){return index<16?(newLighting()?newLightingPalette(index):PRESET_DEFAULTS[index]):0;}
 uint32_t eventColorPresetValue(size_t index){if(!presetLoaded)loadEventColorPresetOverrides();return index<16?presetValues[index]:0;}
 
 void loadEventColorPresetOverrides(){
-  for(size_t i=0;i<16;i++)presetValues[i]=PRESET_DEFAULTS[i];
-  Preferences p;if(!p.begin("anderson-colors",true)){presetLoaded=true;return;}
+  for(size_t i=0;i<16;i++)presetValues[i]=newLighting()?newLightingPalette(i):PRESET_DEFAULTS[i];
+  LightingPreferences p;if(!p.begin("anderson-colors",true)){presetLoaded=true;return;}
   String raw=p.getString("saved","");p.end();JsonDocument d;
   if(raw.length()&&!deserializeJson(d,raw)&&d.is<JsonArray>()&&d.as<JsonArray>().size()==16){
     size_t i=0;for(JsonVariant v:d.as<JsonArray>()){String s=v.as<String>();s.trim();if(s.startsWith("#"))s.remove(0,1);
@@ -310,7 +313,7 @@ void loadEventColorPresetOverrides(){
 bool saveEventColorPreset(size_t index,uint32_t color){
   if(index>=16)return false;if(!presetLoaded)loadEventColorPresetOverrides();uint32_t old=presetValues[index];presetValues[index]=color&0xFFFFFF;
   JsonDocument d;JsonArray a=d.to<JsonArray>();char h[8];for(size_t i=0;i<16;i++){snprintf(h,sizeof(h),"#%06lX",(unsigned long)presetValues[i]);a.add(h);}
-  String raw;serializeJson(d,raw);Preferences p;if(!p.begin("anderson-colors",false)){presetValues[index]=old;return false;}
+  String raw;serializeJson(d,raw);LightingPreferences p;if(!p.begin("anderson-colors",false)){presetValues[index]=old;return false;}
   size_t wrote=p.putString("saved",raw);String verify=p.getString("saved","");p.end();if(wrote!=raw.length()||verify!=raw){presetValues[index]=old;return false;}return true;
 }
 void applyOriginalEventColors(size_t index,Theme& theme){
@@ -318,3 +321,9 @@ void applyOriginalEventColors(size_t index,Theme& theme){
   for(uint8_t i=0;i<count;i++)theme.colors[i]=resolvedPresetColor(ORIGINAL_COLOR_DICTIONARY[ORIGINAL_EVENT_COLOR_INDEX[index][i]]);
 }
 void applyModernEventColors(Theme& theme){for(uint8_t i=0;i<theme.colorCount;i++)theme.colors[i]=resolvedPresetColor(theme.colors[i]);}
+
+void applyNewLightingEventDefaults(size_t index,EventColorTheme theme,Theme& value){
+  if(index>=210)return;const auto& entry=NEW_EVENT_DEFAULTS[index];value.effect=nativeEffect(entry.mode);value.colorCount=entry.count;
+  for(uint8_t i=0;i<entry.count;++i){uint8_t slot=entry.slots[i];if(theme==EventColorTheme::MajorUS||theme==EventColorTheme::V3028)slot=NEW_BASIC_SLOT[slot];value.colors[i]=eventColorPresetValue(slot);}
+}
+uint8_t newLightingEventSpeed(size_t index){return index<210?NEW_EVENT_DEFAULTS[index].speed:4;}

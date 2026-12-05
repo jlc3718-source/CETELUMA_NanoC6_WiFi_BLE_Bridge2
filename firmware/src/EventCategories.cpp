@@ -1,5 +1,6 @@
 #include "EventCategories.h"
 #include <Preferences.h>
+#include "LightingProfile.h"
 
 static constexpr char EVENT_CATEGORY_NS[] = "anderson-cat";
 static constexpr uint32_t ALL_CATEGORIES_MASK = (1UL << EVENT_CATEGORY_COUNT) - 1UL;
@@ -41,7 +42,7 @@ static uint32_t enabledMask = ALL_CATEGORIES_MASK;
 static bool loaded = false;
 
 void eventCategoriesBegin(){
-  Preferences p;
+  LightingPreferences p;
   if(!p.begin(EVENT_CATEGORY_NS,true)){enabledMask=ALL_CATEGORIES_MASK;loaded=true;return;}
   enabledMask=p.getUInt("mask",ALL_CATEGORIES_MASK)&ALL_CATEGORIES_MASK;
   p.end();loaded=true;
@@ -56,5 +57,5 @@ bool eventCategoryAllowsEvent(size_t eventIndex){return eventCategoryEnabled(eve
 bool eventCategorySetEnabled(uint8_t categoryIndex,bool enabled){
   if(categoryIndex>=EVENT_CATEGORY_COUNT)return false;if(!loaded)eventCategoriesBegin();
   uint32_t bit=1UL<<categoryIndex,next=enabled?(enabledMask|bit):(enabledMask&~bit);if(next==enabledMask)return true;
-  Preferences p;if(!p.begin(EVENT_CATEGORY_NS,false))return false;size_t wrote=p.putUInt("mask",next);bool ok=wrote>0&&(p.getUInt("mask",~next)&ALL_CATEGORIES_MASK)==next;p.end();if(!ok)return false;enabledMask=next;return true;
+  LightingPreferences p;if(!p.begin(EVENT_CATEGORY_NS,false))return false;size_t wrote=p.putUInt("mask",next);bool ok=wrote>0&&(p.getUInt("mask",~next)&ALL_CATEGORIES_MASK)==next;p.end();if(!ok)return false;enabledMask=next;return true;
 }

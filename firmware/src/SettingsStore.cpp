@@ -9,10 +9,10 @@ static bool putBoolChecked(Preferences& p,const char* key,bool value){if(p.getBo
 static bool putU64Checked(Preferences& p,const char* key,uint64_t value){if(p.getULong64(key,~value)==value)return true;return p.putULong64(key,value)>0&&p.getULong64(key,~value)==value;}
 
 void SettingsStore::begin(){
-  prefs.begin("anderson",false);s.ssid=prefs.getString("ssid","Anderson");s.password=prefs.getString("pass","HarleyD5");s.tz=prefs.getString("tz","EST5EDT,M3.2.0,M11.1.0");
+  prefs.begin("anderson",false);Preferences wifi;wifi.begin("anderson",true);s.ssid=wifi.getString("ssid","Anderson");s.password=wifi.getString("pass","HarleyD5");wifi.end();s.tz=prefs.getString("tz","EST5EDT,M3.2.0,M11.1.0");
   s.onMinutes=prefs.getUShort("on",17*60);s.offMinutes=prefs.getUShort("off",23*60);s.leadDays=prefs.getUChar("lead",2);s.trailDays=prefs.getUChar("trail",0);s.overlap=prefs.getUChar("overlap",0);
   s.schedulerEnabled=prefs.getBool("sched",true);s.schedule2Enabled=prefs.getBool("sched2",true);s.schedule1StartAtDusk=prefs.getBool("s1dusk",false);s.schedule2EndMinutes=prefs.getUShort("s2end",6*60);s.schedule2EndAtDawn=prefs.getBool("s2dawn",true);s.schedule2Brightness=prefs.getUChar("s2bright",10);if(s.schedule2EndMinutes>=1440)s.schedule2EndMinutes=6*60;if(s.schedule2Brightness<1||s.schedule2Brightness>100)s.schedule2Brightness=10;s.enabledMask=prefs.getULong64("enabled",UINT64_MAX);s.favoriteMask=prefs.getULong64("favorite",(1ULL<<26)|(1ULL<<27)|(1ULL<<29));
-  s.bleAddress=prefs.getString("bleaddr","");s.bleProtocol=prefs.getUChar("bleproto",0);s.bleAddress2=prefs.getString("bleaddr2","");s.bleProtocol2=prefs.getUChar("bleproto2",0);s.bleName=prefs.getString("blename","");s.bleName2=prefs.getString("blename2","");s.pixelCount=prefs.getUShort("pixels",100);
+  s.bleAddress=prefs.getString("bleaddr",newLighting()?lightingAddress(0):"");s.bleProtocol=prefs.getUChar("bleproto",0);s.bleAddress2=prefs.getString("bleaddr2",newLighting()?lightingAddress(1):"");s.bleProtocol2=prefs.getUChar("bleproto2",0);s.bleName=prefs.getString("blename",newLighting()?lightingControllerName(0):"");s.bleName2=prefs.getString("blename2",newLighting()?lightingControllerName(1):"");s.pixelCount=prefs.getUShort("pixels",100);
   JsonDocument wled;
   if(!deserializeJson(wled,prefs.getString("wledcfg","{}"))&&(wled["schema"]|0)==1){
     String a=wled["host1"]|String(""),b=wled["host2"]|String("");
@@ -35,5 +35,5 @@ bool SettingsStore::saveWled(const AppSettings& next){
   s.wledHost=next.wledHost;s.wledHost2=next.wledHost2;s.wledEnabled=next.wledEnabled;s.wledEnabled2=next.wledEnabled2;return true;
 }
 bool SettingsStore::saveAll(){return writeSettings(s)&&putU64Checked(prefs,"enabled",s.enabledMask)&&putU64Checked(prefs,"favorite",s.favoriteMask)&&saveBle()&&saveWled(s);}
-bool SettingsStore::saveWiFi(const String& ssid,const String& pass){String oldSsid=s.ssid,oldPass=s.password;if(!putStringChecked(prefs,"ssid",ssid)||!putStringChecked(prefs,"pass",pass)){putStringChecked(prefs,"ssid",oldSsid);putStringChecked(prefs,"pass",oldPass);return false;}s.ssid=ssid;s.password=pass;return true;}
+bool SettingsStore::saveWiFi(const String& ssid,const String& pass){Preferences wifi;if(!wifi.begin("anderson",false))return false;String oldSsid=s.ssid,oldPass=s.password;if(!putStringChecked(wifi,"ssid",ssid)||!putStringChecked(wifi,"pass",pass)){putStringChecked(wifi,"ssid",oldSsid);putStringChecked(wifi,"pass",oldPass);wifi.end();return false;}wifi.end();s.ssid=ssid;s.password=pass;return true;}
 bool SettingsStore::clearWiFi(){return saveWiFi("","");}
