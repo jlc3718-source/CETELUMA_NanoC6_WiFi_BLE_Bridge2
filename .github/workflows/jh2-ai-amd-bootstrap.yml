@@ -185,9 +185,57 @@ jobs:
           if ! ollama show "$MODEL" >/dev/null 2>&1; then echo AI_MODEL_NOT_PERSISTED; exit 44; fi
           if ! sudo -n systemctl is-enabled --quiet ollama; then echo AI_SERVICE_NOT_PERSISTENT; exit 45; fi
           echo AI_SERVICE_RESTART_PERSISTENCE_VERIFIED
-          python3 -c 'import json;print(json.dumps({"model":"minicpm-v4.6:1b","prompt":"In one short sentence, explain what a 40-by-40 LED curtain is used for.","stream":False,"keep_alive":"5m","options":{"num_ctx":4096,"num_predict":32}}))' |
-            curl -fsS --max-time 900 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434/api/generate |
-            python3 -c 'import json,sys;d=json.load(sys.stdin);r=" ".join(str(d.get("response","")).split());assert r,"empty model response";print("AI_TEXT_TEST_OK chars=%d total_seconds=%.1f eval_tokens=%s output=%s"%(len(r),float(d.get("total_duration",0))/1e9,d.get("eval_count","?"),r[:180]))'
+          TEXT_OK=0
+          echo AI_TEXT_TEST_BEGIN think=false
+          if python3 - <<'TEXT_REQUEST' | curl -fsS --max-time 900 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434/api/chat | python3 -c 'import json,sys;d=json.load(sys.stdin);m=d.get("message") or {};r=" ".join(str(m.get("content","")).split());assert r,"empty response";assert len(r.split())<=45,"response too long";low=r.lower();assert not any(x in low for x in ("let me think","the user wants","okay, the user","i should answer")),"reasoning-style output";assert not str(m.get("thinking","")).strip(),"thinking field populated";print("AI_TEXT_TEST_OK chars=%d words=%d seconds=%.1f eval_tokens=%s output=%s"%(len(r),len(r.split()),float(d.get("total_duration",0))/1e9,d.get("eval_count","?"),r[:180]))'
+          import json
+          print(json.dumps({
+              "model": "minicpm-v4.6:1b",
+              "messages": [{"role": "user", "content": "In one short sentence, state what a 40-by-40 LED curtain can display."}],
+              "think": False,
+              "stream": False,
+              "keep_alive": "5m",
+              "options": {"num_ctx": 4096, "num_predict": 64, "num_thread": 2, "num_batch": 256, "temperature": 0}
+          }))
+          TEXT_REQUEST
+          then
+            TEXT_OK=1
+          else
+            echo AI_TEXT_TEST_FAILED
+          fi
+          VISION_OK=0
+          echo AI_VISION_TEST_BEGIN fixture=40x40-red-heart
+          if python3 - <<'VISION_REQUEST' | curl -fsS --max-time 900 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434/api/generate | python3 -c 'import json,sys;d=json.load(sys.stdin);r=" ".join(str(d.get("response","")).split());assert r,"empty response";assert "heart" in r.lower(),"heart not identified";print("AI_VISION_TEST_OK chars=%d seconds=%.1f eval_tokens=%s output=%s"%(len(r),float(d.get("total_duration",0))/1e9,d.get("eval_count","?"),r[:180]))'
+          import base64, json, struct, sys, zlib
+          w = h = 40
+          rows = []
+          for py in range(h):
+              row = bytearray([0])
+              for px in range(w):
+                  x = (px - 19.5) / 15.0
+                  y = (18.0 - py) / 14.0
+                  inside = (x*x + y*y - 1)**3 - x*x*y**3 <= 0
+                  row.extend((220, 24, 72) if inside else (255, 255, 255))
+              rows.append(bytes(row))
+          def chunk(kind, data):
+              return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b"")
+          payload = {
+              "model": "minicpm-v4.6:1b",
+              "prompt": "Identify the single object in this image. Reply with only a short object label.",
+              "images": [base64.b64encode(png).decode("ascii")],
+              "think": False,
+              "stream": False,
+              "keep_alive": "5m",
+              "options": {"num_ctx": 4096, "num_predict": 48, "num_thread": 2, "num_batch": 256, "temperature": 0}
+          }
+          json.dump(payload, sys.stdout)
+          VISION_REQUEST
+          then
+            VISION_OK=1
+          else
+            echo AI_VISION_TEST_FAILED
+          fi
           PS_LINE=$(ollama ps | awk -v m="$MODEL" 'NR>1 && $1==m {print; exit}')
           if [ -z "$PS_LINE" ]; then echo AI_MODEL_NOT_LOADED_AFTER_TEST; exit 46; fi
           echo "AI_MODEL_RUNTIME $PS_LINE"
@@ -210,15 +258,29 @@ jobs:
           OOM_COUNT=$(sudo -n journalctl -k --since "$START_TIME" --no-pager -o cat 2>/dev/null | grep -Eci 'out of memory|killed process' || true)
           echo "AI_OOM_EVENTS count=$OOM_COUNT"
           if [ "$OOM_COUNT" -ne 0 ]; then echo AI_OOM_DURING_TEST; exit 47; fi
+          if [ "$TEXT_OK" -ne 1 ] || [ "$VISION_OK" -ne 1 ]; then
+            echo "AI_QUALIFICATION_FAILED text=$TEXT_OK vision=$VISION_OK"
+            exit 48
+          fi
           echo "AI_BOOTSTRAP_COMPLETE model=$MODEL context=4096"
           """
-              p = subprocess.run(ssh + ["bash", "-s", "--", operation], input=REMOTE,
-                                 text=True, capture_output=True, timeout=2700)
-              for line in p.stdout.splitlines():
-                  if line.startswith("AI_"):
-                      log(line[:600])
-              if p.returncode:
-                  log("AI_REMOTE_STAGE_FAILED exit=" + str(p.returncode))
+              p = subprocess.Popen(ssh + ["bash", "-s", "--", operation],
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, bufsize=1)
+              try:
+                  p.stdin.write(REMOTE)
+                  p.stdin.close()
+                  for line in p.stdout:
+                      if line.startswith("AI_"):
+                          log(line.rstrip()[:600])
+                  return_code = p.wait(timeout=2700)
+              except subprocess.TimeoutExpired:
+                  p.kill()
+                  p.wait()
+                  log("AI_REMOTE_STAGE_TIMEOUT")
+                  raise SystemExit(1)
+              if return_code:
+                  log("AI_REMOTE_STAGE_FAILED exit=" + str(return_code))
                   raise SystemExit(1)
               log("AI_REMOTE_STAGE_SUCCESS operation=" + operation)
           PY
