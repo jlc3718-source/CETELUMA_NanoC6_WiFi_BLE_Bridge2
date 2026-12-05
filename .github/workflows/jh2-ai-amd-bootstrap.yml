@@ -443,7 +443,7 @@ jobs:
             fi
             sudo -n chown root:root "$TUNNEL_KEY"
             sudo -n chmod 0600 "$TUNNEL_KEY"
-            TUNNEL_PUBLIC=$(sudo -n ssh-keygen -y -f "$TUNNEL_KEY" 2>/dev/null)
+            TUNNEL_PUBLIC=$(sudo -n ssh-keygen -y -f "$TUNNEL_KEY" 2>/dev/null | awk '{print $1, $2, "jh2-ai-web-tunnel"}')
             case "$TUNNEL_PUBLIC" in ssh-ed25519\ *) ;; *) echo AI_TUNNEL_PUBLIC_KEY_INVALID; exit 82;; esac
             echo "AI_TUNNEL_PUBLIC_KEY $TUNNEL_PUBLIC"
             exit 0
@@ -710,7 +710,7 @@ jobs:
                       if key_result.returncode:
                           log("AI_WEB_TUNNEL_KEY_INSTALL_FAILED rc=" + str(key_result.returncode))
                           raise SystemExit(1)
-                      pinned_hosts = "\\n".join(host_entries) + "\\n"
+                      pinned_hosts = "\n".join(host_entries) + "\n"
                       encoded_hosts = base64.b64encode(pinned_hosts.encode()).decode("ascii")
                       pin_script = f"""set -euo pipefail
           sudo -n install -d -o root -g root -m 0700 /etc/jh2-ai-tunnel
