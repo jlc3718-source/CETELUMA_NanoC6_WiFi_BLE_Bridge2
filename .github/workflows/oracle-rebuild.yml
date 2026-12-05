@@ -1,7 +1,8 @@
 name: Oracle free-tier rebuild
 on:
   workflow_dispatch:
-  # Scheduled provisioning paused at user's request.
+  schedule:
+    - cron: '*/10 * * * *'
 concurrency:
   group: oracle-free-tier-rebuild
   cancel-in-progress: false
@@ -41,7 +42,7 @@ jobs:
           from oci.pagination import list_call_get_all_results as all_pages
           from oci.exceptions import ServiceError
 
-          NAMES = ("Jason-Home-2", "Daily-Tasks")
+          NAMES = ("Jason-Home-2",)
           SHAPE = "VM.Standard.A1.Flex"
           REGION = "us-ashburn-1"
           ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
@@ -206,7 +207,7 @@ jobs:
                           raise
                       return
                   if any(x.lifecycle_state != "RUNNING" for x in found.values()):
-                      log("Both instances exist; waiting for RUNNING.")
+                      log("Jason Home 2 exists; waiting for RUNNING.")
                       return
                   for name in NAMES:
                       x = found[name]
@@ -254,7 +255,7 @@ jobs:
                   log("Failure location: " + os.path.basename(frame.filename) + ":" + str(frame.lineno) + " (" + frame.name + ")")
               raise SystemExit(1)
           PY
-      - name: Disable schedule after both servers are provisioned
+      - name: Disable schedule after Jason Home 2 is provisioned
         if: steps.provision.outputs.complete == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
