@@ -1,0 +1,142 @@
+name: Oracle fast December 4 runtime recovery
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-amd-hosted-runtime-recovery
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 175
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: |
+          python -m pip install --quiet 'oci==2.191.0'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone zstd >/dev/null
+      - name: Recover runtime on hosted runner and stage securely
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if not ip: raise RuntimeError("No primary address")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  s=subprocess.run(cmd+["bash -s"],input="set -eu\nsudo -n true\nif test -d /etc/needrestart/conf.d; then\n  printf '%s\\n' '$nrconf{override_rc}{qr(^jh2-runtime-recovery[.]service$)} = 0;' | sudo -n tee /etc/needrestart/conf.d/99-jh2-recovery.conf >/dev/null\n  echo RECOVERY_RESTART_EXCLUSION_INSTALLED\nfi\ntest -s \"$HOME/jh2-restore/transfer-private/jh2-migration-recovery/readonly.conf\"\ntest -s \"$HOME/jh2-restore/transfer-private/jh2-migration-20261204.key\"\ntest -s \"$HOME/jh2-restore/select-runtime.py\"\n",capture_output=True,text=True,timeout=60)
+                  log(s.stdout)
+                  if s.returncode: raise RuntimeError("Remote recovery preflight failed")
+                  # Use the existing restricted backup credentials only inside the ephemeral runner.
+                  os.chmod(tmp,0o700)
+                  stage=os.path.join(tmp,"jh2-restore")
+                  os.mkdir(stage,0o700)
+                  files={"config":"jh2-restore/transfer-private/jh2-migration-recovery/readonly.conf","passphrase":"jh2-restore/transfer-private/jh2-migration-20261204.key","selector.py":"jh2-restore/select-runtime.py"}
+                  for dst,src in files.items():
+                      target=os.path.join(tmp,dst)
+                      with open(target,"wb") as f:
+                          os.fchmod(f.fileno(),0o600)
+                          if subprocess.run(cmd+["cat "+src],stdout=f,stderr=subprocess.DEVNULL,timeout=60).returncode: raise RuntimeError("Private recovery material unavailable")
+                  log("HOSTED_RECOVERY_ACCESS_READY")
+                  env=dict(os.environ,HOME=tmp,GNUPGHOME=os.path.join(tmp,"gnupg"))
+                  os.mkdir(env["GNUPGHOME"],0o700)
+                  archive="jh2-readonly:jh2-filesystem-20261204.tar.zst.gpg"
+                  with open(os.path.join(tmp,"transfer.log"),"wb") as err:
+                      p1=subprocess.Popen(["rclone","--config",os.path.join(tmp,"config"),"--drive-root-folder-id","1xHCrx7YFtfO2HKggN9NMGVVKBMIJ6Ast","cat",archive,"--stats","30s","--stats-one-line","--stats-log-level","NOTICE"],stdout=subprocess.PIPE,stderr=err,env=env)
+                      p2=subprocess.Popen(["gpg","--batch","--pinentry-mode","loopback","--passphrase-file",os.path.join(tmp,"passphrase"),"--decrypt"],stdin=p1.stdout,stdout=subprocess.PIPE,stderr=err,env=env)
+                      p1.stdout.close()
+                      p3=subprocess.Popen(["zstd","-dc"],stdin=p2.stdout,stdout=subprocess.PIPE,stderr=err,env=env)
+                      p2.stdout.close()
+                      p4=subprocess.Popen(["python3",os.path.join(tmp,"selector.py")],stdin=p3.stdout,stdout=subprocess.PIPE,stderr=err,env=env,text=True)
+                      p3.stdout.close()
+                      last=0
+                      while p4.poll() is None:
+                          time.sleep(20)
+                          with open(os.path.join(tmp,"transfer.log"),"r",errors="replace") as f:
+                              lines=f.readlines()
+                          for l in lines[last:]:
+                              import re
+                              if re.search(r'NOTICE:.*[0-9]+%.*[KMG]iB/s',l): log(l.strip()[:180])
+                          last=len(lines)
+                      output=p4.stdout.read()
+                      for l in output.splitlines():
+                          if l.startswith(("RUNTIME_FILES_STAGED","RUNTIME_SELECTION_COMPLETE")): log(l)
+                      codes=[p.wait(timeout=90) for p in (p1,p2,p3,p4)]
+                      log("HOSTED_PIPELINE_EXIT "+str(codes))
+                      if any(codes): raise RuntimeError("Hosted archive verification failed")
+                  runtime=os.path.join(stage,"runtime-stage")
+                  if not os.path.isdir(runtime): raise RuntimeError("No recovered runtime")
+                  log("HOSTED_STAGE_TRANSFER_STARTED")
+                  tar=subprocess.Popen(["tar","-C",runtime,"-cf","-","."],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                  send=subprocess.run(cmd+["umask 077; mkdir -p ~/jh2-restore/runtime-hosted-stage; tar --no-same-owner --no-same-permissions -xf - -C ~/jh2-restore/runtime-hosted-stage"],stdin=tar.stdout,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=1200)
+                  tar.stdout.close()
+                  if send.returncode or tar.wait(): raise RuntimeError("Hosted stage transfer failed")
+                  ready=subprocess.run(cmd+["test -d ~/jh2-restore/runtime-hosted-stage && touch ~/jh2-restore/runtime-hosted-stage.ready"],capture_output=True,timeout=60)
+                  if ready.returncode: raise RuntimeError("Hosted stage marker failed")
+                  log("HOSTED_RUNTIME_STAGE_READY")
+          try:
+              main()
+          except Exception as e:
+              log("HOSTED_RECOVERY_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
