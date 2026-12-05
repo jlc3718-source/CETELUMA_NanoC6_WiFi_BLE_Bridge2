@@ -1,0 +1,224 @@
+name: Bootstrap dedicated JH2 AI AMD model host
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Read-only health check or install the selected AI model"
+        required: true
+        type: choice
+        options:
+          - inspect
+          - install
+        default: inspect
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-amd-bootstrap
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+      JH2_OPERATION: ${{ inputs.operation }}
+    steps:
+      - name: Verify and bootstrap the dedicated AI VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import hashlib, json, os, subprocess, tempfile, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+
+          MODEL = "minicpm-v4.6:1b"
+          EXPECTED_DIGEST_PREFIX = "e95583acac77"
+          REGION = "us-ashburn-1"
+          TARGET = "jason-home-ai-amd"
+          SHAPE = "VM.Standard.E2.1.Micro"
+          EXPECTED_PUBLIC = "158.101.103.99"
+          EXPECTED_PRIVATE = "10.0.0.49"
+          operation = os.environ.get("JH2_OPERATION", "")
+          if operation not in ("inspect", "install"):
+              raise SystemExit("Unsupported operation")
+
+          def log(s):
+              print(s, flush=True)
+
+          conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+          conf["region"] = REGION
+          if not conf.get("fingerprint"):
+              private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+              der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+              conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+              del private_key
+          oci.config.validate_config(conf)
+          compartment = conf["tenancy"]
+          opts = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+          compute = oci.core.ComputeClient(conf, **opts)
+          network = oci.core.VirtualNetworkClient(conf, **opts)
+
+          matches = [x for x in all_pages(compute.list_instances, compartment).data
+                     if x.display_name.lower() == TARGET and x.lifecycle_state == "RUNNING"]
+          if len(matches) != 1:
+              raise RuntimeError("Dedicated AI VM is not uniquely running")
+          vm = matches[0]
+          if vm.shape != SHAPE:
+              raise RuntimeError("Dedicated AI VM shape mismatch")
+          vnics = [network.get_vnic(a.vnic_id).data
+                   for a in all_pages(compute.list_vnic_attachments, compartment, instance_id=vm.id).data
+                   if a.lifecycle_state == "ATTACHED"]
+          primary = next((v for v in vnics if v.is_primary), None)
+          if not primary or primary.public_ip != EXPECTED_PUBLIC or primary.private_ip != EXPECTED_PRIVATE:
+              raise RuntimeError("Dedicated AI VM address mismatch")
+          boot = [v for v in all_pages(compute.list_boot_volume_attachments,
+                                       vm.availability_domain, compartment, instance_id=vm.id).data
+                  if v.lifecycle_state == "ATTACHED"]
+          if len(boot) != 1:
+              raise RuntimeError("Dedicated AI VM original boot attachment is not unique")
+          log("AI_TARGET_VERIFIED name=" + TARGET + " shape=" + SHAPE)
+          log("AI_BOOT_ATTACHMENT_VERIFIED attached=true")
+
+          with tempfile.TemporaryDirectory(prefix="jh2-ai-bootstrap-") as tmp:
+              key = os.path.join(tmp, "ssh_key")
+              with open(key, "w") as f:
+                  f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip() + "\n")
+              os.chmod(key, 0o600)
+              known_hosts = os.path.join(tmp, "known_hosts")
+              host = "ubuntu@" + primary.public_ip
+              ssh = ["ssh", "-i", key, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                     "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
+                     "-o", "UserKnownHostsFile=" + known_hosts, host]
+
+              REMOTE = r"""set -euo pipefail
+          trap 'rc=$?; echo AI_REMOTE_FAILURE rc=$rc line=$LINENO >&2' ERR
+          OP="$1"
+          MODEL="minicpm-v4.6:1b"
+          DIGEST_PREFIX="e95583acac77"
+          SWAP="/var/lib/jh2-ai/swapfile"
+          echo "AI_STAGE operation=$OP"
+          . /etc/os-release
+          echo "AI_OS id=$ID version=$VERSION_ID"
+          echo "AI_HOSTNAME $(hostname -f 2>/dev/null || hostname)"
+          echo "AI_USER $(id -un)"
+          echo "AI_ARCH $(uname -m)"
+          echo "AI_CPU_COUNT $(nproc)"
+          awk '$1=="MemTotal:"{print "AI_RAM_TOTAL_KIB "$2} $1=="MemAvailable:"{print "AI_RAM_AVAILABLE_KIB "$2} $1=="SwapTotal:"{print "AI_SWAP_TOTAL_KIB "$2} $1=="SwapFree:"{print "AI_SWAP_FREE_KIB "$2}' /proc/meminfo
+          df -Pm / | awk 'NR==2{print "AI_ROOT_DISK_AVAIL_MIB "$4}'
+          df -Pi / | awk 'NR==2{print "AI_ROOT_INODES_AVAIL "$4}'
+          if sudo -n true 2>/dev/null; then echo AI_SUDO_AVAILABLE; else echo AI_SUDO_UNAVAILABLE; exit 30; fi
+          if command -v ollama >/dev/null 2>&1; then echo "AI_OLLAMA_BINARY present version=$(ollama --version 2>/dev/null | tr -cd 'A-Za-z0-9 ._-')"; else echo AI_OLLAMA_BINARY absent; fi
+          if systemctl is-active --quiet ollama 2>/dev/null; then echo AI_OLLAMA_SERVICE active; else echo AI_OLLAMA_SERVICE inactive; fi
+          if [ "$OP" = "inspect" ]; then exit 0; fi
+          if [ "$(uname -m)" != "x86_64" ] || [ "$ID" != "ubuntu" ]; then echo AI_PLATFORM_UNSUPPORTED; exit 31; fi
+          AVAIL_MIB=$(df -Pm / | awk 'NR==2{print $4}')
+          if [ "$AVAIL_MIB" -lt 12000 ]; then echo AI_DISK_PREFLIGHT_FAILED; exit 32; fi
+          START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+          sudo -n install -d -o root -g root -m 0755 /var/lib/jh2-ai
+          if ! sudo -n test -e "$SWAP"; then
+            if ! sudo -n fallocate -l 3G "$SWAP"; then
+              sudo -n dd if=/dev/zero of="$SWAP" bs=1M count=3072 status=none
+            fi
+            sudo -n chmod 600 "$SWAP"
+            sudo -n mkswap "$SWAP" >/dev/null
+          else
+            MODE=$(sudo -n stat -c '%a' "$SWAP")
+            SIZE=$(sudo -n stat -c '%s' "$SWAP")
+            if [ "$MODE" != "600" ] || [ "$SIZE" -lt 3221225472 ]; then echo AI_EXISTING_SWAPFILE_UNSAFE; exit 33; fi
+          fi
+          if ! sudo -n swapon --show=NAME --noheadings | grep -Fxq "$SWAP"; then sudo -n swapon "$SWAP"; fi
+          FSTAB_LINE="$SWAP none swap sw 0 0"
+          if ! sudo -n grep -qxF "$FSTAB_LINE" /etc/fstab; then printf '%s\n' "$FSTAB_LINE" | sudo -n tee -a /etc/fstab >/dev/null; fi
+          echo AI_SWAP_ENABLED size_mib=3072 active=yes persistent=yes
+          if ! command -v ollama >/dev/null 2>&1; then
+            INSTALLER=$(mktemp /tmp/jh2-ollama-install.XXXXXX)
+            if ! curl -fsSL --connect-timeout 20 --max-time 180 https://ollama.com/install.sh -o "$INSTALLER"; then echo AI_INSTALLER_DOWNLOAD_FAILED; exit 34; fi
+            if ! sudo -n sh "$INSTALLER" >/tmp/jh2-ollama-install.log 2>&1; then echo AI_OLLAMA_INSTALL_FAILED; exit 35; fi
+            rm -f "$INSTALLER"
+          fi
+          if ! command -v ollama >/dev/null 2>&1; then echo AI_OLLAMA_BINARY_MISSING; exit 36; fi
+          sudo -n install -d -o root -g root -m 0755 /etc/systemd/system/ollama.service.d
+          sudo -n tee /etc/systemd/system/ollama.service.d/10-jh2-ai.conf >/dev/null <<'CONF'
+          [Service]
+          Environment="OLLAMA_HOST=127.0.0.1:11434"
+          Environment="OLLAMA_CONTEXT_LENGTH=4096"
+          Environment="OLLAMA_NUM_PARALLEL=1"
+          Environment="OLLAMA_MAX_LOADED_MODELS=1"
+          Environment="OLLAMA_KEEP_ALIVE=5m"
+          CONF
+          sudo -n systemctl daemon-reload
+          sudo -n systemctl enable ollama >/dev/null
+          sudo -n systemctl restart ollama
+          READY=0
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then READY=1; break; fi
+            sleep 2
+          done
+          if [ "$READY" -ne 1 ]; then echo AI_OLLAMA_API_NOT_READY; exit 37; fi
+          OLLAMA_VERSION=$(curl -fsS --max-time 5 http://127.0.0.1:11434/api/version | python3 -c 'import json,sys;print(json.load(sys.stdin).get("version","unknown"))')
+          echo "AI_OLLAMA_VERSION $OLLAMA_VERSION"
+          LISTENERS=$(ss -ltnH | awk '$4 ~ /:11434$/ {print $4}' | tr '\n' ' ')
+          case "$LISTENERS" in *127.0.0.1:11434*|*'[::1]:11434'*) ;; *) echo AI_LOOPBACK_BIND_FAILED; exit 38;; esac
+          case "$LISTENERS" in *0.0.0.0:11434*|*'[::]:11434'*|*'*:11434'*) echo AI_PUBLIC_BIND_REJECTED; exit 39;; esac
+          echo AI_LOOPBACK_BIND_VERIFIED
+          if ! ollama show "$MODEL" >/dev/null 2>&1; then
+            if ! timeout 1500 ollama pull "$MODEL" >/tmp/jh2-ai-model-pull.log 2>&1; then echo AI_MODEL_PULL_FAILED; exit 40; fi
+          fi
+          MODEL_ROW=$(ollama list | awk -v m="$MODEL" 'NR>1 && $1==m {print $2, $3; exit}')
+          if [ -z "$MODEL_ROW" ]; then echo AI_MODEL_NOT_LISTED; exit 41; fi
+          read -r MODEL_DIGEST MODEL_SIZE <<EOF
+          $MODEL_ROW
+          EOF
+          if [[ "$MODEL_DIGEST" != "$DIGEST_PREFIX"* ]]; then echo "AI_MODEL_DIGEST_MISMATCH expected=$DIGEST_PREFIX actual=$MODEL_DIGEST"; exit 42; fi
+          echo "AI_MODEL_VERIFIED tag=$MODEL digest=$MODEL_DIGEST size=$MODEL_SIZE"
+          sudo -n systemctl restart ollama
+          READY=0
+          for _ in $(seq 1 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null; then READY=1; break; fi
+            sleep 2
+          done
+          if [ "$READY" -ne 1 ]; then echo AI_OLLAMA_RESTART_FAILED; exit 43; fi
+          if ! ollama show "$MODEL" >/dev/null 2>&1; then echo AI_MODEL_NOT_PERSISTED; exit 44; fi
+          if ! sudo -n systemctl is-enabled --quiet ollama; then echo AI_SERVICE_NOT_PERSISTENT; exit 45; fi
+          echo AI_SERVICE_RESTART_PERSISTENCE_VERIFIED
+          python3 -c 'import json;print(json.dumps({"model":"minicpm-v4.6:1b","prompt":"In one short sentence, explain what a 40-by-40 LED curtain is used for.","stream":False,"keep_alive":"5m","options":{"num_ctx":4096,"num_predict":32}}))' |
+            curl -fsS --max-time 900 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434/api/generate |
+            python3 -c 'import json,sys;d=json.load(sys.stdin);r=" ".join(str(d.get("response","")).split());assert r,"empty model response";print("AI_TEXT_TEST_OK chars=%d total_seconds=%.1f eval_tokens=%s output=%s"%(len(r),float(d.get("total_duration",0))/1e9,d.get("eval_count","?"),r[:180]))'
+          PS_LINE=$(ollama ps | awk -v m="$MODEL" 'NR>1 && $1==m {print; exit}')
+          if [ -z "$PS_LINE" ]; then echo AI_MODEL_NOT_LOADED_AFTER_TEST; exit 46; fi
+          echo "AI_MODEL_RUNTIME $PS_LINE"
+          python3 - <<'METRICS'
+          import pathlib
+          v={}
+          for line in pathlib.Path('/proc/meminfo').read_text().splitlines():
+              k,_,x=line.partition(':')
+              if k in ('MemAvailable','SwapTotal','SwapFree'): v[k]=int(x.split()[0])
+          cg=pathlib.Path('/sys/fs/cgroup')/pathlib.Path(__import__('subprocess').check_output(['systemctl','show','-p','ControlGroup','--value','ollama'],text=True).strip().lstrip('/'))
+          def read(name):
+              p=cg/name
+              try:return int(p.read_text().strip())
+              except Exception:return -1
+          swap_used=max(0,v.get('SwapTotal',0)-v.get('SwapFree',0))
+          print('AI_MEMORY_METRICS available_mib=%d swap_used_mib=%d service_current_mib=%d service_peak_mib=%d service_swap_mib=%d'%(
+              v.get('MemAvailable',0)//1024,swap_used//1024,read('memory.current')//(1024*1024),
+              read('memory.peak')//(1024*1024),read('memory.swap.current')//(1024*1024)))
+          METRICS
+          OOM_COUNT=$(sudo -n journalctl -k --since "$START_TIME" --no-pager -o cat 2>/dev/null | grep -Eci 'out of memory|killed process' || true)
+          echo "AI_OOM_EVENTS count=$OOM_COUNT"
+          if [ "$OOM_COUNT" -ne 0 ]; then echo AI_OOM_DURING_TEST; exit 47; fi
+          echo "AI_BOOTSTRAP_COMPLETE model=$MODEL context=4096"
+          """
+              p = subprocess.run(ssh + ["bash", "-s", "--", operation], input=REMOTE,
+                                 text=True, capture_output=True, timeout=2700)
+              for line in p.stdout.splitlines():
+                  if line.startswith("AI_"):
+                      log(line[:600])
+              if p.returncode:
+                  log("AI_REMOTE_STAGE_FAILED exit=" + str(p.returncode))
+                  raise SystemExit(1)
+              log("AI_REMOTE_STAGE_SUCCESS operation=" + operation)
+          PY
