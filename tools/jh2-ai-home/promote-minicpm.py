@@ -7,7 +7,8 @@ def replace(s,a,b,name):
     return s.replace(a,b,1)
 # Work from exact production files, not old complete application snapshots.
 v=(repo/'minicpm-autonomous-review.mjs').read_text()
-save('ai_home_vision_review.mjs',v)\nsave('web/dashboard.js',(repo/'dashboard.js').read_text())
+save('ai_home_vision_review.mjs',v)
+save('web/dashboard.js',(repo/'dashboard.js').read_text())
 n='ai_home_autonomous.mjs';s=read(n)
 s=replace(s,'export function decodeGif40(input,maxFrames=12){','export function decodeGif40(input,maxFrames=12,allowStill=false){',n)
 s=replace(s,'if(!terminated||frames.length<2)','if(!terminated||frames.length<(allowStill?1:2))',n)
