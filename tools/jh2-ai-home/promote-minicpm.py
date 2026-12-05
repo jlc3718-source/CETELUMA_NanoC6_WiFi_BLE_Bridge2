@@ -17,7 +17,7 @@ def regex_replace(s,pattern,value,name):
     return out
 # Install the latest reconciler, preserving reviewed rows and migrating reliable saved evidence.
 v=(repo/'minicpm-autonomous-review.mjs').read_text()
-old_guard="if(url.protocol!=='http:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.port!=='11434')throw Error('MiniCPM endpoint must be local Ollama');"
+old_guard="if(url.protocol!=='http:'||url.origin!==privateEndpoint.origin||!['10.0.0.49','127.0.0.1'].includes(url.hostname)||url.port!=='11434'||url.username||url.password)throw Error('MiniCPM endpoint must be local Ollama');"
 new_guard="if(url.protocol!=='http:'||url.hostname!=='"+u.hostname+"'||url.port!=='"+str(u.port)+"')throw Error('MiniCPM endpoint must use the private JH2 bridge');"
 v=replace(v,old_guard,new_guard,'MiniCPM bridge allowlist')
 save('ai_home_vision_review.mjs',v)
