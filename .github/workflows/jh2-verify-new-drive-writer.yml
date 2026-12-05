@@ -1,0 +1,35 @@
+name: Verify newly authorized Drive extraction writer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      WRITE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+    steps:
+      - name: Test fresh writer only inside the private extraction folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$WRITE_CONFIG" ]]; then
+            echo "FRESH_GOOGLE_AUTHORIZATION_REQUIRED"
+            exit 1
+          fi
+          D=$(mktemp -d)
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$WRITE_CONFIG" > "$D/drive.conf"
+          unset WRITE_CONFIG
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone >/dev/null
+          R=(rclone --config "$D/drive.conf" --drive-root-folder-id 1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1)
+          name=".jh2-writer-test-${GITHUB_RUN_ID}.txt"
+          printf 'JH2 private extraction write verification\n' > "$D/test"
+          "${R[@]}" copyto "$D/test" "jh2-write:$name" --retries 1 --low-level-retries 1
+          "${R[@]}" cat "jh2-write:$name" > "$D/readback"
+          cmp "$D/test" "$D/readback"
+          "${R[@]}" deletefile "jh2-write:$name"
+          echo FRESH_GOOGLE_DRIVE_WRITER_VERIFIED
