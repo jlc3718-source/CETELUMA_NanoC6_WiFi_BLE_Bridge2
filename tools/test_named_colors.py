@@ -33,8 +33,8 @@ assert 'void BleController::setColor(uint32_t c,bool reliable){for(' in ble
 assert 'wled.setColor(i,c)' in ble and 'r8(c),g8(c),b8(c)' in ble
 assert 't.colors[0]=0xE08700' in main and 'runningTheme.colors[0]=0xE08700' in main
 assert 'without changing any BLE/light payload' in mock
-assert 'function semanticColorVisual(e,t=""){const n=t||semanticColorName(e);return SEMANTIC_COLOR_VISUAL[n]' in web
-assert 'function displayColor(e){const t=normHex(e),name=LED_COLOR_NAME[t];' in web
+assert 'function semanticColorVisual(e,t=""){if(window.andersonLightingOwner==="new")return normHex(e);const n=t||semanticColorName(e);return SEMANTIC_COLOR_VISUAL[n]' in web
+assert 'function displayColor(e){if(window.andersonLightingOwner==="new")return normHex(e);const t=normHex(e),name=LED_COLOR_NAME[t];' in web
 assert 'masterFavoriteTile(t,"Use",()=>manual({name:"Favorite "+o,colors:[t]' in web
 assert 'function normalizeLedColor' in web
 
@@ -49,6 +49,7 @@ js=(
     "const savedColors="+json.dumps(['#'+p[1] for p in expected])+";\n"
     "const savedColorLabels="+json.dumps([p[0] for p in expected])+";\n"
     "const expected="+json.dumps(expected)+";\n"
+    "const window={andersonLightingOwner:'old'};\n"
     "const normHex=v=>String(v).toUpperCase();\n"
     "const semanticColorName=v=>savedColorLabels[savedColors.indexOf(normHex(v))]||'Custom Color';\n"
     +colors+"\n"+fn+"\n"+
@@ -56,7 +57,9 @@ js=(
     " const [name,led,visual]=expected[i];\n"
     " assert.equal(semanticColorVisual('#'+led,name),'#'+visual,name+' display');\n"
     " assert.equal(savedColors[i],'#'+led,name+' physical RGB changed');\n"
-    "}\nconsole.log('PASS: sixteen named swatches retain separate calibrated payloads');"
+    "}\nwindow.andersonLightingOwner='new';\n"
+    "for(const [name,led] of expected)assert.equal(semanticColorVisual('#'+led,name),'#'+led,name+' native RGB');\n"
+    "console.log('PASS: sixteen named swatches retain separate calibrated payloads and native RGB bypass');"
 )
 subprocess.run(['node','-e',js],check=True)
 
