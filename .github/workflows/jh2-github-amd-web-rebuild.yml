@@ -22,6 +22,13 @@ jobs:
           sparse-checkout: |
             tools/jh2-ai-home
             .github/workflows
+      - uses: actions/checkout@v4
+        with:
+          ref: codex/jh2-selfhosted-ai-oracle-20261019
+          path: model-adapter
+          sparse-checkout: |
+            JasonHome2Server/local_ai.mjs
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -41,6 +48,7 @@ jobs:
           cp -a JasonHomeServer/dist/. "$P/shared/"
           cd ..
           export P
+          cp model-adapter/JasonHome2Server/local_ai.mjs "$P/local_ai.mjs"
           SOURCE="$GITHUB_WORKSPACE/updates/tools/jh2-ai-home"
           export SOURCE
           cp "$SOURCE/autonomous.mjs" "$P/ai_home_autonomous.mjs"
@@ -114,11 +122,19 @@ jobs:
                   print('REPLAY_COMPONENT_NEEDS_INTERMEDIATE_PATCH',name,str(e)[:180],flush=True)
           for name,msg in failures:print('REBUILD_MISSING_ANCHOR',name,msg,flush=True)
           if failures:print('CANDIDATE_PARTIAL_DO_NOT_DEPLOY',len(failures),flush=True)
-          else:
-              f=p/'night_resolver.mjs';s=f.read_text();a='function nightBounds(cfg,day,lat,lon,tz){'
-              if s.count(a)==1:f.write_text(s.replace(a,'export '+a,1))
-              elif 'export '+a not in s:raise RuntimeError('night resolver anchor missing')
-              print('REPLAY_PRIMARY_PATCH_COMPLETE',flush=True)
+          else:print('REPLAY_PRIMARY_PATCH_COMPLETE',flush=True)
+          f=p/'night_resolver.mjs';s=f.read_text();a='function nightBounds(cfg,day,lat,lon,tz){'
+          if s.count(a)==1:f.write_text(s.replace(a,'export '+a,1))
+          elif 'export '+a not in s:raise RuntimeError('night resolver anchor missing')
+          print('GITHUB_NIGHT_RESOLVER_EXPORT_PASS',flush=True)
+          # Restore source-controlled local adapter, but direct all requests to the separately managed private VM.
+          # Tests use stubbed inference; no live inference or external server access in this job.
+          f=p/'local_ai.mjs';s=f.read_text()
+          s=s.replace("process.env.JH2_LOCAL_AI_URL||'http://jh2-ai-llm:11434'","process.env.JH2_LOCAL_AI_URL||'http://10.0.0.49:11434'")
+          s=s.replace("process.env.JH2_LOCAL_AI_MODEL||'qwen2.5:1.5b-instruct'","process.env.JH2_LOCAL_AI_MODEL||'minicpm-v4.6:1b'")
+          assert "http://10.0.0.49:11434" in s and "minicpm-v4.6:1b" in s
+          f.write_text(s)
+          print('GITHUB_MODEL_ADAPTER_RESTORED',flush=True)
           (p/'REBUILD-STATUS.txt').write_text('\n'.join([f'{name}: {message}' for name,message in failures]) if failures else 'Primary patch replayed; later patches and isolated acceptance still required')
           PY
           for f in "$P"/core/server.js "$P"/server.mjs "$P"/curtain_bridge.mjs "$P"/web/v3_mockup.js "$P"/web/ai-home.js "$P"/ai_home_*.mjs; do node --check "$f"; done
