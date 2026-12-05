@@ -81,7 +81,14 @@ jobs:
                   historical.extend(x for x in instances if x.display_name == "jason-home-server")
                   all_instances.extend(x for x in instances if x.lifecycle_state not in ACTIVE_EXCLUSIONS)
               found = {}
+              amd_temp = None
               for x in all_instances:
+                  if x.display_name == "Jason-Home-2-AMD-Temporary":
+                      if amd_temp is not None or x.shape != "VM.Standard.E2.1.Micro" or x.compartment_id != compartment:
+                          raise RuntimeError("Unexpected AMD recovery instance")
+                      amd_temp = x
+                      log("AMD temporary instance: " + x.lifecycle_state)
+                      continue
                   if x.display_name not in NAMES:
                       raise RuntimeError("Unexpected live instance; refusing to consume its allocation")
                   if x.display_name in found or x.compartment_id != compartment:
@@ -97,6 +104,7 @@ jobs:
                   other_volumes.extend(v for v in all_pages(block.list_volumes, compartment_id=c).data
                                        if v.lifecycle_state not in ACTIVE_EXCLUSIONS)
               used_storage = sum(int(v.size_in_gbs or 0) for v in boot_volumes + other_volumes)
+              log(f"Total active storage: {used_storage} GB.")
               if other_volumes or used_storage > 200:
                   raise RuntimeError("Unexpected block storage; refusing to add resources")
               with tempfile.TemporaryDirectory() as tmp:
@@ -134,7 +142,10 @@ jobs:
                           raise RuntimeError("SSH public key unavailable")
                   if missing:
                       # Do not launch if a prior accepted request may still be creating storage.
-                      if len(boot_volumes) > len(found):
+                      if amd_temp is not None and (len(boot_volumes) != len(found) + 1 or used_storage < 50):
+                          log("AMD boot allocation not yet reconciled; no Ampere launch.")
+                          return
+                      if len(boot_volumes) > len(found) + int(amd_temp is not None):
                           log("Pending or detached boot storage; no new request.")
                           return
                       for limit, need in (("standard-a1-core-regional-count", 1),
@@ -157,6 +168,7 @@ jobs:
                       # Rotate one domain per 10-minute slot; no burst of launch requests.
                       slot = int(datetime.datetime.now(datetime.timezone.utc).timestamp() // 600)
                       ad = domains[slot % len(domains)]
+                      log("Ampere attempt in availability domain " + ad.rsplit("-", 1)[-1] + ".")
                       if subnet.availability_domain and subnet.availability_domain != ad:
                           log("Subnet is not regional; skipping incompatible availability domain.")
                           return
