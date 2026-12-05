@@ -21,7 +21,6 @@ old_guard="if(url.protocol!=='http:'||!['127.0.0.1','localhost'].includes(url.ho
 new_guard="if(url.protocol!=='http:'||url.hostname!=='"+u.hostname+"'||url.port!=='"+str(u.port)+"')throw Error('MiniCPM endpoint must use the private JH2 bridge');"
 v=replace(v,old_guard,new_guard,'MiniCPM bridge allowlist')
 save('ai_home_vision_review.mjs',v)
-save('web/dashboard.js',(repo/'dashboard.js').read_text())
 # Allow saved still images while retaining the existing animation decoder.
 n='ai_home_autonomous.mjs'; s=read(n)
 s=replace(s,'export function decodeGif40(input,maxFrames=12){','export function decodeGif40(input,maxFrames=12,allowStill=false){',n)
@@ -49,14 +48,17 @@ s=replace(s,'scheduleOffGuardTimer.unref?.();',
 s=s.replace('analyzed:num(v.analyzed),total:num(v.total)',
             'analyzed:num(v.scanned??v.analyzed),visionAnalyzed:num(v.visionAnalyzed),total:num(v.total)')
 save(n,s)
-# Keep the secondary AI Home route aligned if it is still present.
-n='web/ai-home.js'; s=read(n)
-a="v.analyzed+' / '+v.total+' analyzed"
-if a in s:
-    s=s.replace(a,"(v.scanned??v.analyzed)+' / '+v.total+' scanned · '+(v.visionAnalyzed??0)+' visually classified · '+(v.model||'MiniCPM')+'")
-s=s.replace('Clear filename/catalog matches are classified automatically; visual recognition runs independently.',
-            'MiniCPM examines animation frames and filenames. Confirmed and rejected labels are preserved.')
-save(n,s)
+# Replace only the active AI Home panel and its AI-only client script.
+save('web/ai-home.js',(repo/'active-ai-home.js').read_text())
+n='web/anderson_home.html'; page=read(n)
+start='<section class="page" data-page="ai-home">'
+end='  <section class="page" data-page="settings">'
+if page.count(start)!=1 or page.count(end)!=1: raise RuntimeError('AI Home page boundaries changed')
+i=page.index(start); j=page.index(end,i)
+if j<=i: raise RuntimeError('Invalid AI Home section boundaries')
+section=(repo/'active-ai-home-section.html').read_text().lstrip().rstrip()
+page=page[:i]+section+'\n  '+page[j:]
+save(n,page)
 for n in ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','local_ai.mjs']:
     if 'gemma4:12b' in read(n): raise RuntimeError('Old model remains selected in '+n)
 print('Staged MiniCPM v7, isolated bridge route, integrated AI Home UI and background library reconciliation.')
