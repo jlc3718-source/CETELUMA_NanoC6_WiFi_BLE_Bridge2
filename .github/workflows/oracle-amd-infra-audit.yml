@@ -1,0 +1,148 @@
+name: Oracle AMD infrastructure and recovery audit
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-amd-infrastructure-audit
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Audit networking SSH DNS storage and runtime
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if not ip: raise RuntimeError("No primary address")
+              import urllib.request, urllib.parse
+              v=next(v for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary)
+              subnet=network.get_subnet(v.subnet_id).data
+              vcn=network.get_vcn(subnet.vcn_id).data
+              log("INSTANCE "+x.display_name+" "+x.lifecycle_state+" "+x.shape)
+              log("PRIMARY_VNIC "+v.lifecycle_state+" private="+v.private_ip+" public="+ip+" subnet="+subnet.display_name+" vcn="+vcn.display_name)
+              log("SUBNET "+subnet.cidr_block+" public_ip_allowed="+str(not subnet.prohibit_public_ip_on_vnic))
+              rt=network.get_route_table(subnet.route_table_id).data
+              for rule in rt.route_rules:
+                  log("ROUTE "+str(rule.destination)+" "+str(rule.network_entity_id).split(".")[1])
+              for g in all_pages(network.list_internet_gateways,compartment,vcn_id=vcn.id).data:
+                  log("INTERNET_GATEWAY "+str(g.display_name)+" "+str(g.lifecycle_state)+" enabled="+str(g.is_enabled))
+              rules=[]
+              def add(r,kind):
+                  if kind=="NSG" and r.direction!="INGRESS": return
+                  if r.protocol=="6":
+                      t=r.tcp_options
+                      pr=t.destination_port_range if t else None
+                      lo,hi=(pr.min,pr.max) if pr else (1,65535)
+                      rules.append((lo,hi,r.source))
+                      if any(lo<=port<=hi for port in (22,80,443)): log("INGRESS "+kind+" tcp "+str(lo)+"-"+str(hi)+" source="+str(r.source))
+                  elif r.protocol=="all":
+                      rules.append((1,65535,r.source))
+                      log("INGRESS "+kind+" all source="+str(r.source))
+              for sid in subnet.security_list_ids:
+                  sl=network.get_security_list(sid).data
+                  log("SECURITY_LIST "+sl.display_name)
+                  for r in sl.ingress_security_rules: add(r,"SUBNET")
+                  for r in sl.egress_security_rules:
+                      if r.protocol in ("all","6"): log("EGRESS "+r.protocol+" destination="+str(r.destination))
+              for nid in v.nsg_ids or []:
+                  ng=network.get_network_security_group(nid).data
+                  log("NSG "+ng.display_name)
+                  for r in all_pages(network.list_network_security_group_security_rules,nid).data: add(r,"NSG")
+              for port in (22,80,443): log("OCI_PORT "+str(port)+" rule="+str(any(lo<=port<=hi for lo,hi,src in rules))+" public_rule="+str(any(lo<=port<=hi and src=="0.0.0.0/0" for lo,hi,src in rules)))
+              for a in all_pages(compute.list_boot_volume_attachments,x.availability_domain,compartment,instance_id=x.id).data:
+                  if a.lifecycle_state=="ATTACHED":
+                      b=block.get_boot_volume(a.boot_volume_id).data
+                      log("BOOT_VOLUME "+b.lifecycle_state+" "+str(b.size_in_gbs)+"GB")
+              for other in all_pages(compute.list_instances,compartment).data:
+                  if other.lifecycle_state not in ACTIVE_EXCLUSIONS: log("ACTIVE_INSTANCE "+other.display_name+" "+other.lifecycle_state+" "+other.shape)
+              token=os.getenv("CLOUDFLARE_API_TOKEN")
+              if token:
+                  try:
+                      def cf(path):
+                          req=urllib.request.Request("https://api.cloudflare.com/client/v4/"+path,headers={"Authorization":"Bearer "+token})
+                          with urllib.request.urlopen(req,timeout=15) as resp: return json.load(resp)
+                      zones=cf("zones?per_page=50").get("result",[])
+                      log("DNS_ZONES_VISIBLE "+str(len(zones)))
+                      for z in zones:
+                          records=cf("zones/"+z["id"]+"/dns_records?per_page=100").get("result",[])
+                          for rec in records:
+                              if rec.get("type") in ("A","AAAA","CNAME") and (rec.get("content") in ("150.136.245.51",ip) or any(k in rec.get("name","").lower() for k in ("jason","jh2","oracle"))):
+                                  log("DNS_RECORD "+rec["type"]+" "+rec["name"]+" "+rec["content"]+" proxied="+str(rec.get("proxied")))
+                  except Exception as e: log("DNS_AUDIT_UNAVAILABLE "+type(e).__name__)
+              else: log("DNS_AUDIT_NO_TOKEN")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  s=subprocess.run(cmd+["bash -s"],input="set -eu\nsudo -n true\necho SSH_ADMIN_OK\necho HOST_ARCH \"$(uname -m)\"\necho HOSTNAME \"$(hostname)\"\necho STORAGE\ndf -h /\necho MEMORY\nfree -m\necho SWAP\nswapon --show\necho SSH_SERVICE\nsystemctl is-active ssh || true\nsudo -n sshd -T | grep -E '^(permitrootlogin|passwordauthentication|pubkeyauthentication|port) ' || true\necho LISTENING_PORTS\nsudo -n ss -ltnH | awk '{print $4}' | sort -u\necho FIREWALL\nif command -v ufw >/dev/null; then sudo -n ufw status numbered; fi\necho IPTABLES\nsudo -n iptables -S INPUT | head -40\necho ROUTES\nip -4 route\necho RECOVERY_SERVICE\nsystemctl show jh2-runtime-recovery.service --property=ActiveState,SubState,Result,ExecMainStatus\necho RECOVERY_FILES\nfor f in \"$HOME/jh2-restore/data-stage.ready\" \"$HOME/jh2-restore/runtime-stage.ready\"; do test ! -e \"$f\" || echo \"READY $(basename \"$f\")\"; done\ntest ! -e \"$HOME/jh2-restore/app-data-inventory.txt\" || grep -E '^APP_DATA_(GROUPS|RUNTIME_FILES)' \"$HOME/jh2-restore/app-data-inventory.txt\" | head -5\nif test -f \"$HOME/jh2-restore/runtime-recovery.log\"; then grep -E 'APP_DATA_INVENTORY_COMPLETE|RUNTIME_SELECTION_COMPLETE|FULL_BACKUP_SELECTIVE_RUNTIME|RUNTIME_FILES_STAGED|Transferred:|ERROR|Failed|failed|RUNTIME_RECOVERY_STARTED' \"$HOME/jh2-restore/runtime-recovery.log\" | tail -12; fi\necho SERVICE_STATE\nfor s in docker nginx caddy apache2; do echo \"$s $(systemctl is-active \"$s\" 2>/dev/null || true)\"; done\n",capture_output=True,text=True,timeout=60)
+                  log(s.stdout)
+                  if s.returncode!=0: raise RuntimeError("SSH audit failed "+str(s.returncode))
+          try:
+              main()
+          except Exception as e:
+              log("INFRA_AUDIT_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
