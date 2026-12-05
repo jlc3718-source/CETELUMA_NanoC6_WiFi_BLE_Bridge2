@@ -1,0 +1,92 @@
+name: Oracle AMD latest archive inventory
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-free-tier-rebuild
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Verify SSH and inspect latest archive manifest
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if not ip: raise RuntimeError("No primary address")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  s=subprocess.run(cmd+["bash -s"],input="set -eu\ntest -s ~/jh2-restore/latest.tar.gz\necho ARCHIVE_PRESENT\nuname -m\ndf -h /\nsudo -n true && echo ADMIN_ACCESS_OK\npython3 - <<'PYREMOTE'\nimport tarfile, collections, os, pathlib\np=os.path.expanduser(\"~/jh2-restore/latest.tar.gz\")\ncounts=collections.Counter()\nsizes=collections.Counter()\ninteresting=[]\nunsafe=0\nwith tarfile.open(p,\"r|gz\") as t:\n for m in t:\n  parts=pathlib.PurePosixPath(m.name).parts\n  if not parts: continue\n  if m.name.startswith(\"/\") or \"..\" in parts: unsafe+=1\n  root=\"/\".join(parts[:min(len(parts),3)])\n  counts[root]+=1\n  sizes[root]+=m.size\n  if len(interesting)<150 and m.isfile() and (pathlib.PurePosixPath(m.name).name.lower() in (\"docker-compose.yml\",\"docker-compose.yaml\",\"compose.yml\",\"compose.yaml\",\"dockerfile\",\"package.json\",\"requirements.txt\",\"manifest.json\",\"version.json\",\"build.json\",\"app.js\",\"server.js\",\"index.php\",\"settings.json\",\"config.json\",\"sha256sums.txt\") or (m.name.endswith((\".db\",\".sqlite\",\".sqlite3\",\".sql\")) and len(interesting)<100)):\n   interesting.append((m.name,m.size))\nprint(\"ARCHIVE_BYTES\",os.stat(p).st_size)\nprint(\"UNSAFE_PATHS\",unsafe)\nfor k,n in counts.most_common(70): print(\"ARCHIVE_GROUP\",k,n,sizes[k])\nfor name,size in interesting: print(\"ARCHIVE_FILE\",name,size)\nprint(\"ARCHIVE_INVENTORY_COMPLETE\")\nPYREMOTE\n",capture_output=True,text=True,timeout=300)
+                  log(s.stdout)
+                  log("Remote inventory exit: "+str(s.returncode))
+                  if s.returncode!=0: raise RuntimeError("Remote inventory failed")
+          try:
+              main()
+          except Exception as e:
+              log("Inventory failed: "+type(e).__name__)
+              for frame in traceback.extract_tb(e.__traceback__): log("Failure location: "+os.path.basename(frame.filename)+":"+str(frame.lineno))
+              raise SystemExit(1)
+          PY
