@@ -66,7 +66,30 @@ jobs:
                   failures.append((name,'missing GitHub base file'));continue
               text=f.read_text()
               try:
-                  new=ns[fn](text)
+                  if fn=='html':
+                      # Recreate the November 30 preview-link prerequisite only on the clean GitHub base.
+                      # The final autonomous patch removes it and adds the real native tab.
+                      if 'id="jh2-ai-home-link"' not in text:
+                          assert text.count('</body>')==1
+                          text=text.replace('</body>','<a id="jh2-ai-home-link" href="./ai-home">AI Home</a></body>',1)
+                      new=ns[fn](text)
+                      assert new.count('data-tab="ai-home"')==1 and new.count('data-page="ai-home"')==1
+                      assert 'id="jh2-ai-home-link"' not in new and 'id="aihToggle"' in new
+                  elif fn=='nav':
+                      # The generated November 9 GitHub UI has the original navigation mappings.
+                      # Extend those exact verified mappings without inventing later source anchors.
+                      edits=[
+                          ('settings:["settings","Settings"]','"ai-home":["spark","AI Home"],settings:["settings","Settings"]'),
+                          ('settings:["Your home, your way","Settings"]','"ai-home":["Autonomous show director","AI Home"],settings:["Your home, your way","Settings"]'),
+                          ('settings:["05 / REFINE","Behind the scenes."]','"ai-home":["06 / AUTONOMOUS","AI Home"],settings:["05 / REFINE","Behind the scenes."]'),
+                          ('settings:"Settings"','"ai-home":"AI Home",settings:"Settings"')]
+                      new=text
+                      for old,replacement in edits:
+                          assert new.count(old)==1, 'Navigation source changed: '+old
+                          new=new.replace(old,replacement,1)
+                      assert new.count('"ai-home":')==4
+                  else:
+                      new=ns[fn](text)
                   f.write_text(new)
                   print('REPLAY_COMPONENT_PASS',name,flush=True)
               except Exception as e:
