@@ -1,503 +1,16 @@
-name: JH2 verified November 9 source replay (isolated)
+name: JH2 verified November 9 staged application acceptance (isolated)
 on:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: jh2-nov09-verified-source-replay
+  group: jh2-amd-web-cutover-preflight
   cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 5a5516ccfaa1e084494728a34e8ea91c073c63dd
-          path: baseline
-      - uses: actions/checkout@v4
-        with:
-          ref: 847a02cef8ab565254fed3a0cc7002f9d4f38646
-          path: updates
-          sparse-checkout: |
-            tools/jh2-ai-home
-            .github/workflows
-      - uses: actions/checkout@v4
-        with:
-          ref: codex/jh2-selfhosted-ai-oracle-20261019
-          path: model-adapter
-          sparse-checkout: |
-            JasonHome2Server/local_ai.mjs
-          sparse-checkout-cone-mode: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - name: Retrieve verified source privately from existing recovery Drive folder
-        shell: bash
-        env:
-          DRIVE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
-        run: |
-          set -euo pipefail
-          umask 077
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends rclone >/dev/null
-          cfg="$(mktemp)"
-          trap 'rm -f "$cfg"' EXIT
-          printf '%s' "$DRIVE_CONFIG" > "$cfg"
-          unset DRIVE_CONFIG
-          rclone --config "$cfg" --drive-root-folder-id 1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1 copyto 'jh2-write:JH2-STABLE-2026-11-09-verified-source.zip' "$RUNNER_TEMP/nov09.zip" --retries 2 --low-level-retries 3 --log-file "$RUNNER_TEMP/drive-read.log" >/dev/null 2>&1
-          echo 'bc2b7d9bb9364e7ca686a354b65afbad97529dbd3e99605d05c6afee40da51b5  '"$RUNNER_TEMP/nov09.zip" | sha256sum -c >/dev/null
-          echo VERIFIED_NOV09_ZIP_MATCH
-      - name: Compile GitHub base, replay source-tracked updates in isolated candidate
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          P="$RUNNER_TEMP/jh2-candidate"
-          mkdir -p "$P/core" "$P/web"
-          cd baseline
-          python3 JasonHome2Server/generate_catalog.py
-          python3 JasonHome2Server/generate_web.py
-          (cd JasonHomeServer && npm ci --ignore-scripts && npm run build)
-          cp -a JasonHome2Server/. "$P/"
-          cp -a JasonHomeServer/dist/. "$P/core/"
-          # Preserve the core runtime relative imports as well as the gateway shared modules.
-          mkdir -p "$P/core/shared"
-          if [ ! -f "$P/core/shared/scheduler.js" ]; then
-            cp -a JasonHomeServer/dist/. "$P/core/shared/"
-          fi
-          test -f "$P/core/shared/scheduler.js"
-          cp -a JasonHomeServer/dist/. "$P/shared/"
-          cd ..
-          export P
-          python3 - <<'PY'
-          import pathlib, zipfile, hashlib, json, os
-          dest=pathlib.Path(os.environ['P'])
-          with zipfile.ZipFile(pathlib.Path(os.environ['RUNNER_TEMP'])/'nov09.zip') as z:
-              records=json.loads(z.read('verification.json'))
-              assert len(records)==42 and len({x['path'] for x in records})==42
-              for row in records:
-                  p=pathlib.PurePosixPath(row['path'])
-                  assert not p.is_absolute() and '..' not in p.parts
-                  data=z.read(str(p))
-                  assert hashlib.sha256(data).hexdigest()==row['expected']
-                  f=dest.joinpath(*p.parts); f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(data)
-          print('VERIFIED_NOV09_SOURCE_42_OF_42')
-          PY
-          cp model-adapter/JasonHome2Server/local_ai.mjs "$P/local_ai.mjs"
-          SOURCE="$GITHUB_WORKSPACE/updates/tools/jh2-ai-home"
-          export SOURCE
-          cp "$SOURCE/autonomous.mjs" "$P/ai_home_autonomous.mjs"
-          cp "$SOURCE/gateway-adapter.mjs" "$P/ai_home_gateway_adapter.mjs"
-          cp "$SOURCE/gateway-authority.mjs" "$P/ai_home_gateway_authority.mjs"
-          cp "$SOURCE/vision-review.mjs" "$P/ai_home_vision_review.mjs"
-          cp "$SOURCE/dashboard.js" "$P/web/ai-home.js"
-          cp "$SOURCE/autonomous.test.mjs" "$P/autonomous.test.mjs"
-          # Apply the original authority patch to the verified snapshot, not the older GitHub bridge.
-          python3 - <<'PY'
-          import os,pathlib,ast
-          p=pathlib.Path(os.environ['P'])
-          src=pathlib.Path(os.environ['SOURCE'])
-          patch=src/'patch-live.py'
-          s=patch.read_text()
-          # November 9 already has sequence retention and the native compiler.
-          # Its tick predates the later master-OFF integration. Adapt only that
-          # missing prerequisite for isolated qualification; never enable live playback.
-          old="    if n!=1:raise RuntimeError('Missing curtain tick scheduler anchor')"
-          new="    if n!=1:\n        s=replace(s,"+repr(" function tick(){\n  tickShowSequence();")+","+repr(" function tick(){\n  if(masterOffActive())return;\n  if(aiAuthority().enabled){aiHomeTick();return;}\n  tickShowSequence();")+")"
-          assert s.count(old)==1
-          s=s.replace(old,new,1)
-          s=s.replace("return {assetPreview,status,masterOffActive,","return {assetPreview,status,lastPlayable,").replace("return {stageAiAsset,setAiHomeAuthority,aiHomePlayback,assetPreview,status,masterOffActive,","return {stageAiAsset,setAiHomeAuthority,aiHomePlayback,masterOffActive,setMasterOffUntil,assetPreview,status,lastPlayable,")
-          old="    s=replace(s,' // Oracle-owned preferred show, independent of the latest manual single effect.',helper+"
-          assert s.count(old)==1
-          # Dedent helper injection relative to the Python function body.
-          guard='    helper+=r"""\n function masterOffActive(){return Number(get(\'masterOffUntil\',0))>now();}\n function setMasterOffUntil(until){if(!Number.isSafeInteger(until)||until<0)throw fail(400,\'Invalid master OFF deadline\');put(\'masterOffUntil\',until);put(\'aiHomeAppliedV2\',null);if(masterOffActive()){cancelAiPending();enqueue(\'power\',{on:false},null,\'master-off\');}return {ok:true,active:masterOffActive()};}\n"""\n'
-          s=s.replace(old,guard+old,1)
-          # AI staging always uses closed-loop changed-pixel compilation; do not weaken the compiler.
-          compiler='await compileAssetAsync(input)'
-          assert s.count(compiler)==1
-          s=s.replace(compiler,'await compileAssetAsync({...input,seamlessAnimation:true,loop:true})',1)
-          patch.write_text(s)
-          # Adapt gateway source anchors to the later snapshot without deleting
-          # the existing authentication, native Eufy imports, or diagnostics.
-          q=src/'recover-gateway.py';g=q.read_text()
-          pairs=[
-            ('change(\'import {createCurtainBridge} from "./curtain_bridge.mjs";\',\'\'\'import {createCurtainBridge} from "./curtain_bridge.mjs";', 'change(\'import {createCurtainBridge,wifiFirstEufyControl,e22GalleryTail,wifiFirstFactoryTest,eufyScheduleFallbackTick} from "./curtain_bridge.mjs";\',\'\'\'import {createCurtainBridge,wifiFirstEufyControl,e22GalleryTail,wifiFirstFactoryTest,eufyScheduleFallbackTick} from "./curtain_bridge.mjs";'),
-            ('import {homedir,totalmem,freemem,loadavg,cpus,uptime} from "node:os";\nimport {statfsSync} from "node:fs";','import {homedir,uptime} from "node:os";'),
-            ("assert s.index('if(!isSession(req))')<s.index(anchor)","assert s.index('if(!isSession(req)&&!ownerPinIsValid(req)&&!ownerPinMaintenance(req))')<s.index(anchor)"),
-            ('config:async()=>{const r=await upstream("/api/calendar");if(!r.calendar)throw fail(503,"Oracle calendar not initialized");return r.calendar;},','config,'),
-            ('const body=await input(req),target=targetNames[meta("target",0)]||"All";','const master=body?.master===true;'),
-            ('body.power===false&&(body.master===true||target==="All")','body.power===false&&master'),
-            ('http.createServer((req,res)=>route(req,res).catch(e=>{','const server=http.createServer((req,res)=>{')
-          ]
-          for a,b in pairs:
-              assert a in g,'Missing pinned gateway adapter anchor'
-              g=g.replace(a,b)
-          q.write_text(g)
-          print('NOV09_ADAPTER_PREREQUISITES_PREPARED')
-          PY
-          # Source baseline is hash-verified November 9; tracked migration adapters are pinned.
-          python3 - <<'PY'
-          import ast, pathlib, os, copy, traceback, subprocess
-          p=pathlib.Path(os.environ['P'])
-          source=pathlib.Path(os.environ['SOURCE'])/'patch-live.py'
-          module=ast.parse(source.read_text())
-          defs=[n for n in module.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef))]
-          ns={'p':p}
-          exec(compile(ast.Module(body=defs,type_ignores=[]),str(source),'exec'),ns)
-          cases=[('core/server.js','core'),('curtain_bridge.mjs','bridge'),('server.mjs','gateway'),('web/anderson_home.html','html'),('web/v3_mockup.js','nav')]
-          failures=[]
-          for name,fn in cases:
-              f=p/name
-              if not f.exists():
-                  failures.append((name,'missing GitHub base file'));continue
-              text=f.read_text()
-              try:
-                  if fn=='bridge':
-                      new=ns['bridge'](text)
-                      assert 'stageAiAsset,setAiHomeAuthority,aiHomePlayback' in new
-                  elif fn=='gateway':
-                      subprocess.run(['python3',str(source.parent/'recover-gateway.py'),str(p),str(source.parent)],check=True)
-                      new=f.read_text()
-                      assert '"/api/ai-home"' in new and '"/api/system-health"' in new
-                  elif fn=='html':
-                      # Recreate the November 30 preview-link prerequisite only on the clean GitHub base.
-                      # The final autonomous patch removes it and adds the real native tab.
-                      if 'id="jh2-ai-home-link"' not in text:
-                          assert text.count('</body>')==1
-                          text=text.replace('</body>','<a id="jh2-ai-home-link" href="./ai-home">AI Home</a></body>',1)
-                      new=ns[fn](text)
-                      assert new.count('data-tab="ai-home"')==1 and new.count('data-page="ai-home"')==1
-                      assert 'id="jh2-ai-home-link"' not in new and 'id="aihToggle"' in new
-                  elif fn=='nav':
-                      # The generated November 9 GitHub UI has the original navigation mappings.
-                      # Extend those exact verified mappings without inventing later source anchors.
-                      edits=[
-                          ('settings:["settings","Settings"]','"ai-home":["spark","AI Home"],settings:["settings","Settings"]'),
-                          ('settings:["Your home, your way","Settings"]','"ai-home":["Autonomous show director","AI Home"],settings:["Your home, your way","Settings"]'),
-                          ('settings:["05 / REFINE","Behind the scenes."]','"ai-home":["06 / AUTONOMOUS","AI Home"],settings:["05 / REFINE","Behind the scenes."]'),
-                          ('settings:"Settings"','"ai-home":"AI Home",settings:"Settings"')]
-                      new=text
-                      for old,replacement in edits:
-                          assert new.count(old)==1, 'Navigation source changed: '+old
-                          new=new.replace(old,replacement,1)
-                      assert new.count('"ai-home":')==4
-                  elif fn=='core':
-                      # The GitHub TypeScript baseline predates the temporary Halloween test.
-                      # Adapt the AI authority patch to the actual scheduler without inventing that test.
-                      assert text.count('const active = resolved[name];')==1
-                      assert text.count('const scene = active ? active.scene : (cal ? cal.scene : offScene());')==1
-                      script=source.read_text()
-                      pairs=[
-                          ("s=replace(s,'const active = resolved[name], testHalloween = !active && cal?.id === TEST_HALLOWEEN_EVENT_ID;','const active = resolved[name], testHalloween = !aiAuthority.enabled && !active && cal?.id === TEST_HALLOWEEN_EVENT_ID;')","assert s.count('const active = resolved[name];')==1"),
-                          ("s=replace(s,'const scene = testHalloween\\n','const scene = aiAuthority.enabled ? aiScene : testHalloween\\n')","s=replace(s,'const scene = active ? active.scene : (cal ? cal.scene : offScene());','const scene = aiAuthority.enabled ? aiScene : (active ? active.scene : (cal ? cal.scene : offScene()));')")]
-                      for old,replacement in pairs:
-                          assert script.count(old)==1
-                          script=script.replace(old,replacement,1)
-                      tree=ast.parse(script)
-                      scope={'p':p}
-                      exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef))],type_ignores=[]),str(source),'exec'),scope)
-                      new=scope['core'](text)
-                      assert 'aiHomeAuthority()' in new and '"/api/ai-home-authority"' in new
-                  else:
-                      new=ns[fn](text)
-                  f.write_text(new)
-                  print('REPLAY_COMPONENT_PASS',name,flush=True)
-              except Exception as e:
-                  failures.append((name,str(e)[:180]))
-                  print('REPLAY_COMPONENT_NEEDS_INTERMEDIATE_PATCH',name,str(e)[:180],flush=True)
-          for name,msg in failures:print('REBUILD_MISSING_ANCHOR',name,msg,flush=True)
-          if failures:print('CANDIDATE_PARTIAL_DO_NOT_DEPLOY',len(failures),flush=True)
-          else:print('REPLAY_PRIMARY_PATCH_COMPLETE',flush=True)
-          f=p/'night_resolver.mjs';s=f.read_text();a='function nightBounds(cfg,day,lat,lon,tz){'
-          if s.count(a)==1:f.write_text(s.replace(a,'export '+a,1))
-          elif 'export '+a not in s:raise RuntimeError('night resolver anchor missing')
-          print('GITHUB_NIGHT_RESOLVER_EXPORT_PASS',flush=True)
-          # Restore source-controlled local adapter, but direct all requests to the separately managed private VM.
-          # Tests use stubbed inference; no live inference or external server access in this job.
-          f=p/'local_ai.mjs';s=f.read_text()
-          s=s.replace("process.env.JH2_LOCAL_AI_URL||'http://jh2-ai-llm:11434'","process.env.JH2_LOCAL_AI_URL||'http://10.0.0.49:11434'")
-          s=s.replace("process.env.JH2_LOCAL_AI_MODEL||'qwen2.5:1.5b-instruct'","process.env.JH2_LOCAL_AI_MODEL||'minicpm-v4.6:1b'")
-          assert "http://10.0.0.49:11434" in s and "minicpm-v4.6:1b" in s
-          f.write_text(s)
-          print('GITHUB_MODEL_ADAPTER_RESTORED',flush=True)
-          (p/'REBUILD-STATUS.txt').write_text('\n'.join([f'{name}: {message}' for name,message in failures]) if failures else 'Primary patch replayed; later patches and isolated acceptance still required')
-          PY
-          if grep -q ': ' "$P/REBUILD-STATUS.txt"; then
-            echo REPLAY_INTERMEDIATE_PATCHES_REQUIRED
-            exit 1
-          fi
-          for f in "$P"/core/server.js "$P"/server.mjs "$P"/curtain_bridge.mjs "$P"/web/v3_mockup.js "$P"/web/ai-home.js "$P"/ai_home_*.mjs; do node --check "$f"; done
-          # Replay the previously qualified schedule phase policy from GitHub.
-          python3 - <<'PY'
-          import os,pathlib,re,textwrap
-          p=pathlib.Path(os.environ['P'])
-          workflow=(pathlib.Path(os.environ['GITHUB_WORKSPACE'])/'updates/.github/workflows/jh2-schedule-phase-repair.yml').read_text()
-          def heredoc(name):
-              pattern=r'cat > "\$R/'+re.escape(name)+r'" <<\'JS\'\n(.*?)\n          JS'
-              matches=re.findall(pattern,workflow,re.S)
-              assert len(matches)==1,'Expected unique schedule source '+name
-              return textwrap.dedent(matches[0])+'\n'
-          helper=heredoc('helper.mjs').replace("from '/app/dist/shared/scheduler.js'","from './shared/scheduler.js'")
-          tail=heredoc('test-tail.mjs')
-          f=p/'core/server.js';s=f.read_text()
-          a='function aiHomeScene(a,now) {'
-          b='function validateAiHomeAuthority(input) {'
-          call='aiScene=aiHomeScene(aiAuthority,now);'
-          assert s.count(a)==1 and s.count(b)==1 and s.count(call)==1
-          start=s.index(a);end=s.index(b,start)
-          s=s[:start]+helper+'\n'+s[end:]
-          s=s.replace(call,'aiScene=aiHomeScene(aiAuthority,now,calendar);',1)
-          f.write_text(s)
-          (p/'core/schedule-phase-recovery.test.mjs').write_text(helper+tail)
-          print('SCHEDULE_PHASE_POLICY_REPLAY_WRITTEN')
-          PY
-          node --check "$P/core/server.js"
-          node "$P/core/schedule-phase-recovery.test.mjs"
-          echo SCHEDULE_PHASE_BOUNDARY_TEST_PASS
-          echo GITHUB_SOURCE_CANDIDATE_COMPILED
-          node --test "$P/autonomous.test.mjs"
-          echo AUTONOMOUS_TEST_SUITE_PASS
-          cat > "$P/curtain-authority-recovery.test.mjs" <<'NODE'
-          import assert from 'node:assert/strict';
-          import {DatabaseSync} from 'node:sqlite';
-          import {createCurtainBridge} from './curtain_bridge.mjs';
-          const db=new DatabaseSync(':memory:');
-          let now=Date.parse('2026-12-05T23:00:00Z');
-          const bridge=createCurtainBridge({db,now:()=>now});
-          const set=(k,v)=>db.prepare('INSERT INTO curtain_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k,JSON.stringify(v));
-          try{
-            const dark=Buffer.alloc(6400);for(let i=3;i<6400;i+=4)dark[i]=255;
-            const red=Buffer.from(dark);red[0]=255;
-            const a=await bridge.stageAiAsset({frames:[dark,red,dark].map(x=>x.toString('base64')),delays:[100,100,100],name:'Isolated test'},()=>true);
-            assert.ok(a.bytes>0&&a.bytes<=102400);
-            await assert.rejects(bridge.stageAiAsset({frames:[dark,red].map(x=>x.toString('base64')),delays:[100,100]},()=>true),/Loop boundary must match exactly/);
-            assert.ok(db.prepare('SELECT bytes FROM curtain_assets WHERE sha=?').get(a.sha256).bytes.length);
-            await assert.rejects(bridge.stageAiAsset({frames:[dark,red,dark].map(x=>x.toString('base64')),delays:[100,100,100]},()=>false),/cancelled/);
-            bridge.setAiHomeAuthority({enabled:true,revision:1,holdUntil:0,plans:[{night:'2026-12-05',start:now-1000,end:now+3600000,assetSha:a.sha256}]});
-            assert.equal(bridge.aiHomePlayback().enabled,true);
-            assert.equal(db.prepare('SELECT count(*) n FROM curtain_commands').get().n,0);
-            assert.throws(()=>bridge.enqueue('effect',{id:1}),/AI Home controls/);
-            now+=1000; // expire the original bridge's 200 ms status cache after fixture update
-            set('lastSeen',now);set('status',{curtain:{connected:true}});
-            bridge.tick();
-            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='ai-home' AND action='asset' AND state='queued'").get().n,1);
-            bridge.setMasterOffUntil(now+3600000);
-            assert.equal(bridge.masterOffActive(),true);
-            bridge.tick();
-            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='ai-home' AND state IN ('queued','downloaded')").get().n,0);
-            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='master-off' AND action='power' AND state='queued'").get().n,1);
-            bridge.setAiHomeAuthority({enabled:false,revision:2,holdUntil:0,plans:[]});
-            assert.equal(bridge.aiHomePlayback().enabled,false);
-            assert.throws(()=>bridge.setAiHomeAuthority({enabled:true,revision:1,holdUntil:0,plans:[]}),/Stale/);
-            console.log('CURTAIN_AUTHORITY_ISOLATED_TEST_PASS');
-          }finally{bridge.close();db.close()}
-          NODE
-          if grep -q '^curtain_bridge.mjs:' "$P/REBUILD-STATUS.txt"; then
-            echo CURTAIN_AUTHORITY_TEST_BLOCKED
-          else
-            node --no-warnings=ExperimentalWarning "$P/curtain-authority-recovery.test.mjs"
-          fi
-          echo REPLAY_STAGED_SOURCE_TESTS_PASS
-          # Do not publish source or runner logs as public GitHub artifacts.
-          # Production cutover requires later acceptance.
-      - name: Restore the original curtain transport runtime dependency and verify module resolution
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          P="$RUNNER_TEMP/jh2-candidate"
-          test -f "$P/curtain_channel.mjs"
-          grep -Fq './curtain_transport/node_modules/ws/wrapper.mjs' "$P/curtain_channel.mjs"
-          mkdir -p "$P/curtain_transport"
-          npm install --prefix "$P/curtain_transport" --ignore-scripts --no-audit --no-fund --save-exact 'ws@8'
-          node --input-type=module - "$P" <<'NODE'
-          import {readFileSync} from 'node:fs';
-          import {pathToFileURL} from 'node:url';
-          import assert from 'node:assert/strict';
-          const p=process.argv[2];
-          const m=JSON.parse(readFileSync(p+'/curtain_transport/node_modules/ws/package.json','utf8'));
-          assert.equal(m.name,'ws');assert.match(m.version,/^8[.]/);
-          const lock=JSON.parse(readFileSync(p+'/curtain_transport/package-lock.json','utf8'));
-          assert.equal(lock.packages['node_modules/ws'].version,m.version);
-          assert.match(lock.packages['node_modules/ws'].integrity,/^sha512-/);
-          const channel=await import(pathToFileURL(p+'/curtain_channel.mjs'));
-          assert.equal(typeof channel.attachCurtainChannel,'function');
-          console.log('CURTAIN_TRANSPORT_DEPENDENCY_PASS',m.version);
-          NODE
-      - name: Save verified candidate privately and verify remote SHA256
-        shell: bash
-        env:
-          DRIVE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
-        run: |
-          set -euo pipefail
-          umask 077
-          P="$RUNNER_TEMP/jh2-candidate"
-          mkdir -p candidate
-          python3 - <<'PY'
-          import pathlib,tarfile,os,hashlib,json
-          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'jh2-candidate'
-          out=pathlib.Path('candidate/jh2-github-candidate.tgz')
-          skip={'node_modules','.git','data','backups','credentials','secrets','.ssh','__pycache__'}
-          count=0
-          with tarfile.open(out,'w:gz') as tar:
-              for p in sorted(root.rglob('*')):
-                  rel=p.relative_to(root)
-                  # Only the specifically required, pinned WebSocket runtime is allowed.
-                  public_ws=rel.parts[:3]==('curtain_transport','node_modules','ws')
-                  if any((x in skip and not (x=='node_modules' and public_ws)) or x.startswith('.env') for x in rel.parts):continue
-                  if p.is_symlink() or not p.is_file():continue
-                  if p.suffix.lower() in {'.sqlite','.db','.pem','.key','.gpg','.aes'}:continue
-                  tar.add(p,arcname=str(rel),recursive=False)
-                  count+=1
-          assert count>42
-          with tarfile.open(out,'r:gz') as tar:
-              assert 'curtain_transport/node_modules/ws/wrapper.mjs' in tar.getnames()
-              assert 'curtain_transport/package-lock.json' in tar.getnames()
-          print('PRIVATE_CANDIDATE_PACKAGE_FILES',count)
-          PY
-          archive=candidate/jh2-github-candidate.tgz
-          digest="$(sha256sum "$archive" | cut -d' ' -f1)"
-          cfg="$(mktemp)"
-          trap 'rm -f "$cfg"' EXIT
-          printf '%s' "$DRIVE_CONFIG" > "$cfg"
-          unset DRIVE_CONFIG
-          name="JH2-nov09-verified-replay-${GITHUB_RUN_ID}.tgz"
-          rc=(rclone --config "$cfg" --drive-root-folder-id 1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1)
-          "${rc[@]}" copyto "$archive" "jh2-write:$name" --immutable --retries 2 --log-file "$RUNNER_TEMP/private-upload.log" >/dev/null 2>&1
-          actual="$("${rc[@]}" cat "jh2-write:$name" 2>/dev/null | sha256sum | cut -d' ' -f1)"
-          test "$digest" = "$actual"
-          printf 'PRIVATE_CANDIDATE_SHA256_PASS %s %s\n' "$name" "$digest"
-      - name: Transfer verified candidate and inspect live compatibility without changing production
-        shell: bash
-        env:
-          OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
-          OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
-        run: |
-          set -euo pipefail
-          python -m pip install --quiet 'oci==2.191.0'
-          python - <<'PY'
-          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
-          from cryptography.hazmat.primitives import serialization
-          import oci
-          from oci.pagination import list_call_get_all_results as all_pages
-          from oci.exceptions import ServiceError
-
-          NAMES = ("Jason-Home-2-AMD-Temporary",)
-          SHAPE = "VM.Standard.E2.1.Micro"
-          REGION = "us-ashburn-1"
-          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
-          def log(msg):
-              print(msg, flush=True)
-          def safe_call(fn, *args, **kwargs):
-              return fn(*args, **kwargs)
-          def main():
-              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
-              conf["region"] = REGION
-              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
-              # Reconstruct the identifier when the original Cloud Shell command left it blank.
-              if not conf.get("fingerprint"):
-                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
-                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
-                  del private_key
-              oci.config.validate_config(conf)
-              compartment = conf["tenancy"]
-              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
-              compute = oci.core.ComputeClient(conf, **options)
-              block = oci.core.BlockstorageClient(conf, **options)
-              network = oci.core.VirtualNetworkClient(conf, **options)
-              identity = oci.identity.IdentityClient(conf, **options)
-              limits = oci.limits.LimitsClient(conf, **options)
-              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
-              if len(matches) != 1:
-                  raise RuntimeError("AMD target unavailable")
-              x=matches[0]
-              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
-              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
-              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
-              with tempfile.TemporaryDirectory() as tmp:
-                  key=os.path.join(tmp,"key")
-                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
-                  os.chmod(key,0o600)
-                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
-                  from pathlib import Path
-                  archive=Path("candidate/jh2-github-candidate.tgz").resolve()
-                  if not archive.is_file():raise RuntimeError("Verified build artifact unavailable")
-                  sha=hashlib.sha256()
-                  with archive.open("rb") as f:
-                      for chunk in iter(lambda:f.read(1024*1024),b""):sha.update(chunk)
-                  digest=sha.hexdigest()
-                  target="jh2-restore/github-web-candidate-nov09-ws-restored"
-                  subprocess.run(cmd+["umask 077; mkdir -p "+target],check=True,timeout=30)
-                  scp=["scp",*cmd[1:-1],str(archive),"ubuntu@"+ip+":"+target+"/candidate.tgz"]
-                  subprocess.run(scp,check=True,timeout=180)
-                  remote=r'''
-          import pathlib,hashlib,subprocess,tarfile,os,fcntl,urllib.request,json,shutil
-          root=pathlib.Path.home()/'jh2-restore'
-          lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          stage=root/'github-web-candidate-nov09-ws-restored'
-          a=stage/'candidate.tgz'
-          with a.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==EXPECTED
-          print('CANDIDATE_TRANSFER_SHA256_PASS',flush=True)
-          dest=stage/'files'
-          dest.mkdir(exist_ok=True)
-          with tarfile.open(a,'r:gz') as t:
-              members=t.getmembers()
-              assert len(members)<50000
-              assert sum(m.size for m in members)<2*1024**3
-              assert all(not pathlib.PurePosixPath(m.name).is_absolute() and '..' not in pathlib.PurePosixPath(m.name).parts and (m.isfile() or m.isdir()) for m in members)
-              assert shutil.disk_usage(stage).free>sum(m.size for m in members)+512*1024**2
-              t.extractall(dest,filter='data')
-          for path in ['server.mjs','curtain_bridge.mjs','core/server.js','core/shared/scheduler.js','web/anderson_home.html','web/ai-home.js']:
-              assert (dest/path).is_file(),path
-          print('CANDIDATE_STAGED_FILES_PASS',flush=True)
-          def d(*args):
-              return subprocess.run(['sudo','-n','docker',*args],check=True,capture_output=True,text=True).stdout.strip()
-          for name in ['jason-home','jason-home-2-web']:
-              print('LIVE_CONTAINER',name,d('inspect','-f','{{.State.Status}} restart={{.RestartCount}} oom={{.State.OOMKilled}} workdir={{.Config.WorkingDir}} image={{.Image}}',name),flush=True)
-              print('LIVE_MOUNT_DESTINATIONS',name,d('inspect','-f','{{range .Mounts}}{{.Destination}} {{end}}',name),flush=True)
-          for p in [8080,8081]:
-              with urllib.request.urlopen('http://127.0.0.1:'+str(p)+'/api/health',timeout=5) as r:assert r.status==200
-          print('UNCHANGED_LIVE_HEALTH_PASS',flush=True)
-          # Inspect the exact live bind mount using host SQLite in read-only mode.
-          # Do not depend on the container node binary or guess database paths.
-          mount=d('inspect','-f','{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}','jason-home-2-web')
-          source=pathlib.Path(mount).resolve()
-          assert source.is_dir() and source!=pathlib.Path('/')
-          probe=r"""
-          import sqlite3,pathlib,sys
-          file=pathlib.Path(sys.argv[1])/'jason-home-2.sqlite'
-          if not file.is_file():raise SystemExit("DB_FILE_MISSING")
-          db=sqlite3.connect(file.as_uri()+'?mode=ro',uri=True,timeout=8)
-          db.execute('PRAGMA query_only=ON')
-          tables=['meta','curtain_factory_gifs','curtain_factory_examples','curtain_internet_art','curtain_internet_tags','curtain_funimada_optimization','curtain_internet_hidden_gallery','curtain_internet_to_import','curtain_internet_sequence_frames','ai_home_vision_v1','ai_home_imported_art','curtain_commands','curtain_assets','curtain_asset_slots']
-          for name in tables:
-              found=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone()
-              if not found:print('LIVE_SCHEMA_MISSING',name,flush=True);continue
-              print('LIVE_SCHEMA',name,','.join(x[1] for x in db.execute('PRAGMA table_info('+name+')')),db.execute('SELECT count(*) FROM '+name).fetchone()[0],flush=True)
-          db.close()
-          print('LIVE_SCHEMA_READ_ONLY_PASS',flush=True)
-          """
-          result=subprocess.run(['sudo','-n','python3','-c',probe,str(source)],capture_output=True,text=True,timeout=45)
-          print(result.stdout,flush=True)
-          if result.returncode:
-              import re
-              print('SCHEMA_PROBE_ERROR_CLASSES',','.join(sorted(set(re.findall(r'\b(?:OperationalError|DatabaseError|PermissionError|FileNotFoundError|DB_FILE_MISSING|SQLITE_[A-Z_]+)\b',result.stderr)))),flush=True)
-              raise RuntimeError('Read-only schema inspection failed')
-          print('WEB_CUTOVER_PREFLIGHT_COMPLETE_NO_DEPLOY',flush=True)
-          '''
-                  result=subprocess.run(cmd+["python3 -"],input="EXPECTED="+repr(digest)+"\n"+remote,capture_output=True,text=True,timeout=180)
-                  log(result.stdout)
-                  if result.returncode:
-                      log("REMOTE_PREFLIGHT_FAILED")
-                      raise RuntimeError("Candidate preflight failed")
-          try:
-              main()
-          except Exception as e:
-              log("WEB_PREFLIGHT_FAILED "+type(e).__name__)
-              raise SystemExit(1)
-          PY
       - name: Boot exact staged application with copied live databases and no external networking
         shell: bash
         env:
@@ -558,6 +71,19 @@ jobs:
           stage=root/'github-web-candidate-nov09-ws-restored'
           candidate=stage/'files'
           assert (candidate/'core/server.js').is_file() and (candidate/'server.mjs').is_file()
+          # Reuse only the exact, already verified private candidate; no recompilation or transfer.
+          import hashlib,tarfile
+          with (stage/'candidate.tgz').open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()=='c08e808e150d59e7dc59ffd2953f99fa096365ec2b326ffac847e62d80ed7b15'
+          with tarfile.open(stage/'candidate.tgz','r:gz') as tar:
+              for m in tar:
+                  if not m.isfile():continue
+                  rel=pathlib.PurePosixPath(m.name)
+                  assert not rel.is_absolute() and '..' not in rel.parts
+                  p=candidate.joinpath(*rel.parts)
+                  assert p.is_file() and not p.is_symlink()
+                  with tar.extractfile(m) as src,p.open('rb') as dst:
+                      assert hashlib.file_digest(src,'sha256').digest()==hashlib.file_digest(dst,'sha256').digest()
+          print('REUSE_EXACT_PRIVATE_CANDIDATE_SHA256_PASS',flush=True)
           test=stage/('acceptance-'+str(time.time_ns()))
           test.mkdir(mode=0o700)
           def d(*args):
@@ -614,15 +140,25 @@ jobs:
             const gate=start('/candidate/server.mjs');await wait(18081,gate);
             console.log('ISOLATED_GATEWAY_STARTUP_PASS');
             const login=await req(18081,'/api/session',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token})});
-            assert.equal(login.status,200);const cookie=login.headers.get('set-cookie')?.split(';')[0];assert.ok(cookie);
+            console.log('ISOLATED_API_LOGIN_HTTP',login.status);
+            assert.equal(login.status,200,'API-token login');const apiCookie=login.headers.get('set-cookie')?.split(';')[0];assert.ok(apiCookie,'API session cookie');
+            const denied=await req(18081,'/api/curtain/library?source=factory');assert.equal(denied.status,401,'anonymous gallery denial');
+            const source=(await import('node:fs')).readFileSync('/candidate/server.mjs','utf8');
+            const pin=source.match(/const ownerPinValue="([0-9]{4,12})";/)?.[1];
+            assert.ok(pin,'restored browser authentication fixture present');
+            const browserLogin=await req(18081,'/api/pin-session',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pin})});
+            console.log('ISOLATED_BROWSER_LOGIN_HTTP',browserLogin.status);
+            assert.equal(browserLogin.status,200,'browser login');
+            const cookie=browserLogin.headers.get('set-cookie')?.split(';')[0];assert.ok(cookie?.startsWith('jh2pin='),'browser session cookie');
             const headers={cookie,'content-type':'application/json'};
-            const html=await req(18081,'/',{headers});assert.equal(html.status,200);const markup=await html.text();assert.ok(markup.includes('aihToggle'));
+            const html=await req(18081,'/',{headers});assert.equal(html.status,200,'dashboard HTTP');const markup=await html.text();assert.ok(markup.includes('aihToggle'),'dashboard native AI toggle');
+            console.log('ISOLATED_BROWSER_AUTH_PASS');
             console.log('ISOLATED_NATIVE_DASHBOARD_PASS');
             for(const path of ['/ai-home.js','/v3_mockup.js'])assert.equal((await req(18081,path,{headers})).status,200,path);
             const res=await req(18081,'/api/ai-home',{method:'POST',headers,body:JSON.stringify({op:'status'})});
             console.log('ISOLATED_AI_HOME_STATUS_HTTP',res.status);
-            assert.equal(res.status,200);
-            const status=await res.json();assert.ok(Array.isArray(status.plans));assert.ok(status.vision);assert.ok(status.curtain);assert.equal(status.authorityReady,true);
+            assert.equal(res.status,200,'AI Home status HTTP');
+            const status=await res.json();assert.ok(Array.isArray(status.plans),'weekly plans');assert.ok(status.vision,'vision status');assert.ok(status.curtain,'curtain status');assert.equal(status.authorityReady,true,'authority ready');
             console.log('ISOLATED_REAL_LIBRARY_STATUS_PASS');
             assert.equal((await req(18081,'/curtain-library.js',{headers})).status,200);
             assert.ok(markup.includes('curtain-library.js'));
@@ -643,7 +179,7 @@ jobs:
             const health=await req(18081,'/api/system-health',{headers});assert.equal(health.status,200);
             const sys=await health.json();assert.ok(sys.oracle.memoryTotalBytes>0);assert.equal(sys.ai.error,undefined);
             console.log('ISOLATED_SYSTEM_HEALTH_PASS');
-          }finally{for(const c of children.reverse())c.kill('SIGTERM')}
+          }catch(e){console.log('ISOLATED_ASSERTION_LOCATION',String(e.stack||'').match(/file:\/\/\/[^\s]+:(\d+):(\d+)/)?.slice(1).join(':')||'unknown');if(e.code==='ERR_ASSERTION')console.log('ISOLATED_ASSERTION_ACTUAL_EXPECTED',typeof e.actual==='number'?e.actual:'non-numeric',typeof e.expected==='number'?e.expected:'non-numeric');throw e}finally{for(const c of children.reverse())c.kill('SIGTERM')}
           """
               cmd=['sudo','-n','docker','run','--rm','-i','--network','none','--memory','320m','--memory-swap','768m','--user','1000:1000','--mount','type=bind,source='+str(candidate)+',target=/candidate,readonly','--mount','type=bind,source='+str(test)+',target=/testdata','--entrypoint','node',image,'--input-type=module','-']
               # Permit the unprivileged container to read the candidate files without changing live files.
