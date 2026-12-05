@@ -1,0 +1,91 @@
+name: Oracle AMD temporary encrypted transfer
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-free-tier-rebuild
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Authorize restricted one-time transfer key
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if not ip: raise RuntimeError("No primary address")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  s=subprocess.run(cmd+["bash -s"],input="set -eu\numask 077\nmkdir -p \"$HOME/jh2-restore\" \"$HOME/.ssh\"\nchmod 700 \"$HOME/.ssh\"\ntouch \"$HOME/.ssh/authorized_keys\"\nchmod 600 \"$HOME/.ssh/authorized_keys\"\nentry='restrict,command=\"umask 077; cat > /home/ubuntu/jh2-restore/drive-auth-response.part\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIICrvZiwPdJnzCPhsgufRrAlSO8iPH2S1U+FP1qcvAhM jh2-one-time-transfer'\ngrep -Fqx \"$entry\" \"$HOME/.ssh/authorized_keys\" || printf '%s\\n' \"$entry\" >> \"$HOME/.ssh/authorized_keys\"\necho ONE_TIME_TRANSFER_KEY_READY\n",capture_output=True,text=True,timeout=30)
+                  log(s.stdout)
+                  if s.returncode!=0: raise RuntimeError("SSH setup failed")
+                  log("AMD_IP "+ip)
+          try:
+              main()
+          except Exception as e:
+              log("Transfer setup failed: "+type(e).__name__)
+              raise SystemExit(1)
+          PY
