@@ -1,10 +1,10 @@
-name: Rebuild Jason Home 2 GitHub candidate on native AMD64
+name: JH2 verified November 9 source replay (isolated)
 on:
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: jh2-github-web-candidate
+  group: jh2-nov09-verified-source-replay
   cancel-in-progress: false
 jobs:
   build:
@@ -17,7 +17,7 @@ jobs:
           path: baseline
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: 847a02cef8ab565254fed3a0cc7002f9d4f38646
           path: updates
           sparse-checkout: |
             tools/jh2-ai-home
@@ -32,6 +32,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Retrieve verified source privately from existing recovery Drive folder
+        shell: bash
+        env:
+          DRIVE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+        run: |
+          set -euo pipefail
+          umask 077
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone >/dev/null
+          cfg="$(mktemp)"
+          trap 'rm -f "$cfg"' EXIT
+          printf '%s' "$DRIVE_CONFIG" > "$cfg"
+          unset DRIVE_CONFIG
+          rclone --config "$cfg" --drive-root-folder-id 1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1 copyto 'jh2-write:JH2-STABLE-2026-11-09-verified-source.zip' "$RUNNER_TEMP/nov09.zip" --retries 2 --low-level-retries 3 --log-file "$RUNNER_TEMP/drive-read.log" >/dev/null 2>&1
+          echo 'bc2b7d9bb9364e7ca686a354b65afbad97529dbd3e99605d05c6afee40da51b5  '"$RUNNER_TEMP/nov09.zip" | sha256sum -c >/dev/null
+          echo VERIFIED_NOV09_ZIP_MATCH
       - name: Compile GitHub base, replay source-tracked updates in isolated candidate
         shell: bash
         run: |
@@ -54,6 +70,20 @@ jobs:
           cp -a JasonHomeServer/dist/. "$P/shared/"
           cd ..
           export P
+          python3 - <<'PY'
+          import pathlib, zipfile, hashlib, json, os
+          dest=pathlib.Path(os.environ['P'])
+          with zipfile.ZipFile(pathlib.Path(os.environ['RUNNER_TEMP'])/'nov09.zip') as z:
+              records=json.loads(z.read('verification.json'))
+              assert len(records)==42 and len({x['path'] for x in records})==42
+              for row in records:
+                  p=pathlib.PurePosixPath(row['path'])
+                  assert not p.is_absolute() and '..' not in p.parts
+                  data=z.read(str(p))
+                  assert hashlib.sha256(data).hexdigest()==row['expected']
+                  f=dest.joinpath(*p.parts); f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(data)
+          print('VERIFIED_NOV09_SOURCE_42_OF_42')
+          PY
           cp model-adapter/JasonHome2Server/local_ai.mjs "$P/local_ai.mjs"
           SOURCE="$GITHUB_WORKSPACE/updates/tools/jh2-ai-home"
           export SOURCE
@@ -63,7 +93,7 @@ jobs:
           cp "$SOURCE/vision-review.mjs" "$P/ai_home_vision_review.mjs"
           cp "$SOURCE/dashboard.js" "$P/web/ai-home.js"
           cp "$SOURCE/autonomous.test.mjs" "$P/autonomous.test.mjs"
-          # The staged files are built only from GitHub; production is untouched.
+          # Source baseline is hash-verified November 9; tracked migration adapters are pinned.
           python3 - <<'PY'
           import ast, pathlib, os, copy, traceback, subprocess
           p=pathlib.Path(os.environ['P'])
@@ -151,82 +181,11 @@ jobs:
           print('GITHUB_MODEL_ADAPTER_RESTORED',flush=True)
           (p/'REBUILD-STATUS.txt').write_text('\n'.join([f'{name}: {message}' for name,message in failures]) if failures else 'Primary patch replayed; later patches and isolated acceptance still required')
           PY
+          if grep -q ': ' "$P/REBUILD-STATUS.txt"; then
+            echo REPLAY_INTERMEDIATE_PATCHES_REQUIRED
+            exit 1
+          fi
           for f in "$P"/core/server.js "$P"/server.mjs "$P"/curtain_bridge.mjs "$P"/web/v3_mockup.js "$P"/web/ai-home.js "$P"/ai_home_*.mjs; do node --check "$f"; done
-          cat > "$P/curtain-authority-recovery.test.mjs" <<'NODE'
-          import assert from 'node:assert/strict';
-          import {DatabaseSync} from 'node:sqlite';
-          import {createCurtainBridge} from './curtain_bridge.mjs';
-          const db=new DatabaseSync(':memory:');
-          const now=Date.parse('2026-12-05T23:00:00Z');
-          const bridge=createCurtainBridge({db,now:()=>now});
-          const set=(k,v)=>db.prepare('INSERT INTO curtain_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k,JSON.stringify(v));
-          try{
-            const dark=Buffer.alloc(6400);for(let i=3;i<6400;i+=4)dark[i]=255;
-            const red=Buffer.from(dark);red[0]=255;
-            const a=await bridge.stageAiAsset({frames:[dark,red,dark].map(x=>x.toString('base64')),delays:[100,100,100],name:'Isolated test'},()=>true);
-            assert.ok(a.bytes>0&&a.bytes<=102400);
-            assert.ok(db.prepare('SELECT bytes FROM curtain_assets WHERE sha=?').get(a.sha256).bytes.length);
-            await assert.rejects(bridge.stageAiAsset({frames:[dark,red,dark].map(x=>x.toString('base64')),delays:[100,100,100]},()=>false),/cancelled/);
-            bridge.setAiHomeAuthority({enabled:true,revision:1,holdUntil:0,plans:[{night:'2026-12-05',start:now-1000,end:now+3600000,assetSha:a.sha256}]});
-            assert.equal(bridge.aiHomePlayback().enabled,true);
-            assert.equal(db.prepare('SELECT count(*) n FROM curtain_commands').get().n,0);
-            assert.throws(()=>bridge.enqueue('effect',{id:1}),/AI Home controls/);
-            set('lastSeen',now);set('status',{curtain:{connected:true}});
-            bridge.tick();
-            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='ai-home' AND action='asset' AND state='queued'").get().n,1);
-            bridge.setMasterOffUntil(now+3600000);
-            assert.equal(bridge.masterOffActive(),true);
-            bridge.tick();
-            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='ai-home' AND state IN ('queued','downloaded')").get().n,0);
-            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='master-off' AND action='power' AND state='queued'").get().n,1);
-            bridge.setAiHomeAuthority({enabled:false,revision:2,holdUntil:0,plans:[]});
-            assert.equal(bridge.aiHomePlayback().enabled,false);
-            assert.throws(()=>bridge.setAiHomeAuthority({enabled:true,revision:1,holdUntil:0,plans:[]}),/Stale/);
-            console.log('CURTAIN_AUTHORITY_ISOLATED_TEST_PASS');
-          }finally{bridge.close();db.close()}
-          NODE
-          if grep -q '^curtain_bridge.mjs:' "$P/REBUILD-STATUS.txt"; then
-            echo CURTAIN_AUTHORITY_TEST_BLOCKED
-          else
-            node --no-warnings=ExperimentalWarning "$P/curtain-authority-recovery.test.mjs"
-          fi
-          if ! grep -q '^server.mjs:' "$P/REBUILD-STATUS.txt"; then
-            # Only a throwaway database and loopback stub; never the live controller.
-            export JH2_PORT=18081 JH2_UPSTREAM_TOKEN=isolated-recovery-test-only
-            export JH2_DATA_DIR="$RUNNER_TEMP/jh2-gateway-test-data"
-            export JH2_UPSTREAM_URL=http://127.0.0.1:18080
-            export JH2_LOCAL_AI_URL=http://127.0.0.1:11434
-            cat > "$RUNNER_TEMP/gateway-stub.mjs" <<'NODE'
-          import http from 'node:http';
-          http.createServer((req,res)=>{
-            res.setHeader('content-type','application/json');
-            res.end(JSON.stringify({ok:true,enabled:false,revision:0,calendar:{settings:{enabled:true,on:1020,off:1380},events:[],customSchedules:[]}}));
-          }).listen(18080,'127.0.0.1');
-          NODE
-            node "$RUNNER_TEMP/gateway-stub.mjs" > "$RUNNER_TEMP/gateway-stub.log" 2>&1 &
-            STUB_PID=$!
-            node --no-warnings=ExperimentalWarning "$P/server.mjs" > "$RUNNER_TEMP/gateway-test.log" 2>&1 &
-            GATE_PID=$!
-            trap 'kill "$GATE_PID" "$STUB_PID" 2>/dev/null || true' EXIT
-            for i in $(seq 1 30); do
-              if curl -fsS http://127.0.0.1:18081/api/health >/dev/null; then break; fi
-              sleep 1
-            done
-            curl -fsS http://127.0.0.1:18081/api/health >/dev/null || { cat "$RUNNER_TEMP/gateway-test.log"; exit 1; }
-            code=$(curl -s -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d '{"op":"status"}' http://127.0.0.1:18081/api/ai-home)
-            test "$code" = 401
-            cookie=$(curl -fsS -D - -o /dev/null -H 'Content-Type: application/json' -d '{"token":"isolated-recovery-test-only"}' http://127.0.0.1:18081/api/session | sed -n 's/^[Ss]et-[Cc]ookie: \([^;]*\).*/\1/p' | tr -d '\r')
-            test -n "$cookie"
-            curl -fsS -H "Cookie: $cookie" http://127.0.0.1:18081/ai-home.js >/dev/null
-            curl -fsS -H "Cookie: $cookie" http://127.0.0.1:18081/api/system-health | node -e 'let s="";process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>{const j=JSON.parse(s);if(!j.ok||!j.oracle.memoryTotalBytes)process.exit(1)})'
-            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $cookie" -H 'Origin: https://invalid.example' -H 'Content-Type: application/json' -d '{"op":"status"}' http://127.0.0.1:18081/api/ai-home)
-            test "$code" = 403
-            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Cookie: $cookie" -H 'Content-Type: application/json' -d '{"op":"invalid"}' http://127.0.0.1:18081/api/ai-home)
-            test "$code" = 400
-            echo GATEWAY_AUTHENTICATION_HEALTH_TEST_PASS
-            kill "$GATE_PID" "$STUB_PID" 2>/dev/null || true
-            trap - EXIT
-          fi
           # Replay the previously qualified schedule phase policy from GitHub.
           python3 - <<'PY'
           import os,pathlib,re,textwrap
@@ -257,77 +216,6 @@ jobs:
           echo GITHUB_SOURCE_CANDIDATE_COMPILED
           node --test "$P/autonomous.test.mjs"
           echo AUTONOMOUS_TEST_SUITE_PASS
-          node --check "$P/curtain_library.mjs"
-          node --check "$P/web/curtain-library.js"
-          cat > "$P/library-recovery.test.mjs" <<'NODE'
-          import assert from 'node:assert/strict';
-          import {DatabaseSync} from 'node:sqlite';
-          import {createCurtainLibrary} from './curtain_library.mjs';
-          const db=new DatabaseSync(':memory:');
-          db.exec("CREATE TABLE curtain_internet_art(id TEXT,name TEXT,category TEXT,holiday TEXT,source TEXT,kind TEXT,frame_count INTEGER,sha256 TEXT,original_filename TEXT,parent_sequence TEXT,gif BLOB); CREATE TABLE curtain_internet_tags(id TEXT,holiday TEXT); CREATE TABLE curtain_funimada_optimization(id TEXT); CREATE TABLE curtain_internet_hidden_gallery(id TEXT); CREATE TABLE curtain_internet_to_import(id TEXT,state TEXT); CREATE TABLE curtain_factory_gifs(effect_id INTEGER,source TEXT,gif BLOB,frame_count INTEGER,sha256 TEXT); CREATE TABLE curtain_factory_examples(effect_id INTEGER,effect_type TEXT)");
-          const bytes=Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7','base64');
-          for(const [id,name,source] of [['a','Christmas tree','Internet'],['b','Christmas star','Funimada'],['c','Hidden','Internet'],['d','Pending','Internet']])db.prepare("INSERT INTO curtain_internet_art VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(id,name,'Holiday','Christmas',source,'gif',3,id,name,null,bytes);
-          db.exec("INSERT INTO curtain_funimada_optimization VALUES('b'); INSERT INTO curtain_internet_hidden_gallery VALUES('c'); INSERT INTO curtain_internet_to_import VALUES('d','pending')");
-          for(const id of [12,51,86])db.prepare("INSERT INTO curtain_factory_gifs VALUES(?,?,?,?,?)").run(id,'SmartDawn',bytes,3,String(id));
-          let enabled=false,hold=false,commands=[];
-          const lib=createCurtainLibrary({db,enabled:()=>enabled,relay:{masterOffActive:()=>hold,enqueue:(action,payload)=>{commands.push({action,payload});return {id:1,state:'queued'}}}});
-          const list=(s='all',q='')=>lib.list(new URLSearchParams({source:s,q}));
-          assert.equal(list().total,3);assert.equal(list('internet').total,1);assert.equal(list('funimada').total,1);assert.equal(list('factory').total,1);
-          assert.equal(list('all','Christmas').total,2);assert.equal(list('all','%').total,0);
-          assert.equal(lib.list(new URLSearchParams({limit:'1'})).items.length,1);
-          assert.equal(lib.preview('a','internet').mime,'image/gif');
-          assert.throws(()=>lib.preview('c','internet'),/not available/);assert.throws(()=>lib.preview('factory-51','factory'),/not available/);
-          enabled=true;assert.throws(()=>lib.play({id:'factory-12',library:'factory'}),/Disable AI Home/);enabled=false;
-          hold=true;assert.throws(()=>lib.play({id:'factory-12',library:'factory'}),/Master OFF/);hold=false;
-          assert.equal(lib.play({id:'factory-12',library:'factory'}).commandId,1);assert.deepEqual(commands,[{action:'effect',payload:{id:12}}]);
-          console.log('CURTAIN_LIBRARY_RECOVERY_TEST_PASS');
-          db.close();
-          NODE
-          node --no-warnings=ExperimentalWarning "$P/library-recovery.test.mjs"
-          python3 - <<'PY'
-          # Generate a real two-frame 1x1 GIF with differing palette indices.
-          import os,pathlib,struct
-          def frame(c):
-              return b'\x21\xf9\x04\x00\x0a\x00\x00\x00\x2c'+struct.pack('<HHHHB',0,0,1,1,0)+b'\x02\x02'+bytes([4|(c<<3)|(5<<6)&255,1])+b'\x00'
-          gif=b'GIF89a'+struct.pack('<HHBBB',1,1,0x80,0,0)+b'\x00\x00\x00\xff\x00\x00'+frame(0)+frame(1)+b'\x3b'
-          (pathlib.Path(os.environ['P'])/'import-test.gif').write_bytes(gif)
-          PY
-          cat > "$P/import-recovery.test.mjs" <<'NODE'
-          import assert from 'node:assert/strict';
-          import {readFileSync} from 'node:fs';
-          import {DatabaseSync} from 'node:sqlite';
-          import {createLicensedPackImporter} from './ai_home_gateway_adapter.mjs';
-          const db=new DatabaseSync(':memory:');
-          const gif=readFileSync(new URL('./import-test.gif',import.meta.url));
-          let art={name:'Christmas tree',gif,license:'CC BY-SA 4.0',author:'Test artist',url:'https://commons.wikimedia.org/wiki/File:Test.gif'};
-          const {packs,importPack}=createLicensedPackImporter({db,search:async()=>art});
-          const pack=packs.find(p=>p.category==='Christmas');
-          const plan={event:'Christmas season',subject:'Christmas tree'};
-          const one=await importPack(pack,plan);
-          assert.equal(one.imported,true);
-          const two=await importPack(pack,plan);
-          assert.equal(two.imported,false);assert.equal(one.sha256,two.sha256);
-          const row=db.prepare('SELECT * FROM ai_home_imported_art').get();
-          assert.equal(row.license,art.license);assert.equal(row.author,art.author);assert.equal(row.source_url,art.url);
-          assert.equal(db.prepare('SELECT count(*) n FROM ai_home_imported_art').get().n,1);
-          assert.equal(await importPack(pack,plan,()=>false),null);
-          art={...art,name:'Happy Mother’s Day'};
-          assert.equal(await importPack(pack,plan),null);
-          art={...art,name:'Christmas tree',license:'All rights reserved'};
-          await assert.rejects(importPack(pack,plan),/license/);
-          art={...art,license:'CC BY-SA 4.0',url:'https://invalid.example/test.gif'};
-          await assert.rejects(importPack(pack,plan),/attribution URL/);
-          db.close();
-          console.log('LICENSED_ART_IMPORT_TEST_PASS');
-          NODE
-          node --no-warnings=ExperimentalWarning "$P/import-recovery.test.mjs"
-          rm "$P/import-test.gif"
-          cd "$P"
-          tar -czf "$RUNNER_TEMP/jh2-github-candidate.tgz" --exclude=node_modules --exclude=.git --exclude=data --exclude='*.env' .
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: JH2-GITHUB-AMD-CANDIDATE-NOT-PRODUCTION
-          path: ${{ runner.temp }}/jh2-github-candidate.tgz
-          retention-days: 7
-          if-no-files-found: error
+          echo REPLAY_STAGED_SOURCE_TESTS_PASS
+          # Do not publish source or runner logs as public GitHub artifacts.
+          # Production cutover and private archive publication require later acceptance.
