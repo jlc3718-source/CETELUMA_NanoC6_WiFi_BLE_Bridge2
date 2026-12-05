@@ -85,7 +85,7 @@ jobs:
             echo AI_DEPLOY_DOCKER_NETWORKS
             sudo -n docker network ls --format '{{.Name}} {{.Driver}}' || true
             if [ "$OP" = "audit" ]; then
-              sudo -n docker exec "$G" node -e 'const fs=require("fs");for(const f of ["/app/local_ai.mjs","/app/server.mjs","/app/ai_home_gateway_authority.mjs","/app/ai_home_vision_review.mjs"]){for(const line of fs.readFileSync(f,"utf8").split("\n"))if(line.includes("127.0.0.1:11434")||line.includes("createLocalAI"))console.log("AI_DEPLOY_AI_ROUTE "+f+" "+line.trim().slice(0,260));}'
+              sudo -n docker exec "$G" node -e 'const fs=require("fs");const specs={"/app/server.mjs":["createGatewayAuthority","const localAI=","scheduleOffGuardTimer"],"/app/ai_home_gateway_authority.mjs":["const fallback=","const primary=","return {tick:"],"/app/ai_home_autonomous.mjs":["decodeGif40("],"/app/local_ai.mjs":["createLocalAI(","JH2_LOCAL_AI_URL"],"/app/ai_home_vision_review.mjs":["nativeGemma(","127.0.0.1"]};for(const [f,terms] of Object.entries(specs)){const lines=fs.readFileSync(f,"utf8").split("\n");for(const term of terms)for(const line of lines){const i=line.indexOf(term);if(i>=0)console.log("AI_DEPLOY_SOURCE "+f+" "+line.slice(Math.max(0,i-80),i+220));}}'
               echo AI_DEPLOY_AUDIT_COMPLETE
               exit 0
             fi
