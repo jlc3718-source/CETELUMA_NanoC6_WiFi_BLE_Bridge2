@@ -47,7 +47,14 @@ int main(){setenv("TZ","EST5EDT,M3.2.0,M11.1.0",1);tzset();AppSettings cfg;Sched
   for(int hour:{0,1,3,12,19,23}){tm target=date(md.first,md.second,hour);assert(s.civilDawnMinutes(target)==dawn);assert(s.civilDuskMinutes(target)==dusk);}
   now+=86400;assert(s.civilDawnMinutes(noon)==dawn);assert(s.civilDuskMinutes(noon)==dusk);
  }
- tm september=date(9,24,19);now=0;assert(s.civilDuskMinutes(september)==19*60+38);
+ tm september=date(9,24,19);now=0;assert(s.civilDuskMinutes(september)==18*60+55);assert(s.civilDawnMinutes(september)==7*60+20);
+ tm december=date(12,5,12);assert(s.civilDuskMinutes(december)==16*60+30);assert(s.civilDawnMinutes(december)==7*60+44);
+ tm summer=date(6,21,12);assert(s.civilDuskMinutes(summer)==20*60+40);assert(s.civilDawnMinutes(summer)==5*60+55);
+ cfg.schedule1StartAtDusk=true;cfg.schedule2EndAtDawn=true;cfg.onMinutes=17*60;cfg.offMinutes=23*60;
+ tm before=date(12,5,16);before.tm_min=29;assert(!s.inRunWindow(before));before.tm_min=30;assert(s.inRunWindow(before));
+ tm morning=date(12,5,7);morning.tm_min=43;assert(s.inSchedule2Window(morning));morning.tm_min=44;assert(!s.inSchedule2Window(morning));
+ cfg.schedule1StartAtDusk=false;cfg.schedule2EndAtDawn=false;cfg.schedule2EndMinutes=6*60;
+ assert(!s.inRunWindow(before));assert(!s.inSchedule2Window(morning));
  puts("PASS: solar previews, prior dates, DST transition dates and year boundaries");}
 ''',('firmware/src/Scheduler.cpp','firmware/src/EventCatalog.cpp'))
         test('http',r'''
