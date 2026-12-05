@@ -84,7 +84,7 @@ jobs:
                   # Use the tenancy-authorized OCI run-command service; append only the existing
                   # recovery public key, never remove the originally created VM's key.
                   agent=oci.compute_instance_agent.ComputeInstanceAgentClient(conf,**options)
-                  plugins=all_pages(agent.list_instance_agent_plugins,compartment,instanceagent_id=a.id).data
+                  plugins=all_pages(oci.compute_instance_agent.PluginClient(conf,**options).list_instance_agent_plugins,compartment,instanceagent_id=a.id).data
                   for p in plugins:
                       log("AGENT_PLUGIN "+p.name+" "+str(p.status))
                   rc=next((p for p in plugins if "run command" in p.name.lower()),None)
