@@ -1,6 +1,15 @@
 name: Deploy JH2 MiniCPM AI Home
 on:
   workflow_dispatch:
+    inputs:
+      operation:
+        description: "Audit private network routing or deploy MiniCPM AI Home"
+        required: true
+        type: choice
+        options:
+          - audit
+          - deploy
+        default: audit
 permissions:
   contents: read
 concurrency:
@@ -14,6 +23,7 @@ jobs:
     env:
       JH2_WEB_HOST: "141.148.12.165"
       JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+      JH2_OPERATION: ${{ inputs.operation }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,6 +65,7 @@ jobs:
           set -euo pipefail
           umask 077
           R="$1"
+          OP="$2"
           G="jason-home-2-web"
           SRC="$R/src"
           B="$R/backup"
@@ -65,7 +76,19 @@ jobs:
           test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
           NETWORK="$(sudo -n docker inspect --format '{{.HostConfig.NetworkMode}}' "$G")"
           echo "AI_DEPLOY_CONTAINER_NETWORK $NETWORK"
-          if [ "$NETWORK" != "host" ]; then echo "AI_DEPLOY_ABORT expected_host_network"; exit 92; fi
+          if [ "$NETWORK" != "host" ]; then
+            PARENT="${NETWORK#container:}"
+            if [ "$NETWORK" = "$PARENT" ]; then echo "AI_DEPLOY_ABORT expected_host_network"; exit 92; fi
+            sudo -n docker inspect --format 'AI_DEPLOY_NET_PARENT name={{.Name}} id={{.Id}} running={{.State.Running}} network={{.HostConfig.NetworkMode}} networks={{json .NetworkSettings.Networks}}' "$PARENT"
+            sudo -n docker exec "$G" sh -c 'echo AI_DEPLOY_NET_ROUTES; ip -4 route; echo AI_DEPLOY_NET_ADDRS; ip -4 addr' || true
+            echo AI_DEPLOY_HOST_ROUTES
+            ip -4 route || true
+            echo AI_DEPLOY_DOCKER_NETWORKS
+            sudo -n docker network ls --format '{{.Name}} {{.Driver}}' || true
+            if [ "$OP" = "audit" ]; then echo AI_DEPLOY_AUDIT_COMPLETE; exit 0; fi
+            echo "AI_DEPLOY_ABORT expected_host_network"
+            exit 92
+          fi
           curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77"),"dedicated MiniCPM tunnel/model not ready";print("AI_DEPLOY_MODEL_TUNNEL_OK minicpm-v4.6:1b")'
           files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/ai-home.js web/dashboard.js)
           for f in "${files[@]}"; do
@@ -196,4 +219,4 @@ jobs:
           trap - EXIT
           printf '%s\n' "MiniCPM v7 is active on the dedicated AI VM; JH2 retains its existing authority state and starts library reconciliation." >> "$GITHUB_STEP_SUMMARY"
           REMOTE
-          ssh "${ssh_opts[@]}" "ubuntu@$HOST" bash -s -- "$R" < "$RUNNER_TEMP/jh2-minicpm-deploy.sh"
+          ssh "${ssh_opts[@]}" "ubuntu@$HOST" bash -s -- "$R" "$JH2_OPERATION" < "$RUNNER_TEMP/jh2-minicpm-deploy.sh"
