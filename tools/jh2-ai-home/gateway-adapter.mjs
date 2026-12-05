@@ -83,9 +83,43 @@ export async function commonsSearch(plan,still){
   }
   return null;
 }
+// The original pack handlers were deployed outside the tracked source. Rebuild
+// the needed holiday import path using the existing bounded Commons importer.
+// Persist original bytes and attribution, without overwriting existing art.
+export function ensureImportLibrary(db){
+  db.exec("CREATE TABLE IF NOT EXISTS ai_home_imported_art (id TEXT PRIMARY KEY,name TEXT NOT NULL,source_url TEXT NOT NULL,license TEXT NOT NULL,author TEXT NOT NULL,gif BLOB NOT NULL,theme TEXT NOT NULL,created_at INTEGER NOT NULL)");
+}
+export function createLicensedPackImporter({db,search=commonsSearch,clock=Date.now}){
+  ensureImportLibrary(db);
+  const packs=[
+    ['Christmas','Christmas tree'],['Halloween','Jack-o-lantern'],['Thanksgiving','Thanksgiving turkey'],
+    ['Breast Cancer Awareness','Pink ribbon'],['Independence Day','American flag'],
+    ['Valentine','Valentine heart'],['St. Patrick','Shamrock'],['Easter','Easter bunny'],
+    ['Mother’s Day','Mother’s Day flowers'],['Father’s Day','Father’s Day'],['New Year','New Year fireworks'],
+    ['Hanukkah','Hanukkah menorah'],['Veterans Day','Veterans Day flag']
+  ].map(([category,subject],i)=>({id:'licensed-holiday-'+i,category,subject}));
+  async function importPack(pack,plan,still=()=>true){
+    if(!packs.some(p=>p.id===pack.id&&p.category===pack.category)||!still())return null;
+    const context={...plan,subject:plan?.subject||pack.subject,event:plan?.event||pack.category};
+    const art=await search(context,still);
+    if(!art||!still()||!holidayCompatible(context,art,true))return null;
+    if(!/^(?:CC0(?: 1\\.0)?|Public domain|CC BY(?:-SA)? [234]\\.0)$/i.test(art.license||''))throw Error('Unapproved artwork license');
+    const u=new URL(art.url);if(u.protocol!=='https:'||u.hostname!=='commons.wikimedia.org'||u.username||u.password||u.port)throw Error('Unapproved attribution URL');
+    const bytes=Buffer.from(art.gif);
+    if(bytes.length>MAX_GIF)throw Error('Artwork too large');
+    const part=decodeGif40(bytes,10);if(new Set(part.frames.map(f=>f.toString('base64'))).size<2)throw Error('Artwork has no motion');
+    if(!still())return null;
+    const sha=createHash('sha256').update(bytes).digest('hex'),id='ai-'+sha.slice(0,24);
+    const existing=db.prepare('SELECT id,gif FROM ai_home_imported_art WHERE id=?').get(id);
+    if(existing&&createHash('sha256').update(existing.gif).digest('hex')!==sha)throw Error('Artwork identifier collision');
+    db.prepare('INSERT OR IGNORE INTO ai_home_imported_art VALUES(?,?,?,?,?,?,?,?)').run(id,plain(art.name,120),u.href,art.license,plain(art.author),bytes,context.event,clock());
+    return {id,sha256:sha,imported:!existing};
+  }
+  return {packs,importPack};
+}
 export function makeAssetPreparer({db,relay,importPack,packs,vision=null}){
   db.exec("CREATE TABLE IF NOT EXISTS ai_home_imported_art (id TEXT PRIMARY KEY,name TEXT NOT NULL,source_url TEXT NOT NULL,license TEXT NOT NULL,author TEXT NOT NULL,gif BLOB NOT NULL,theme TEXT NOT NULL,created_at INTEGER NOT NULL)");
-  const stored=()=>db.prepare('SELECT id,name,theme holiday,license,author,source_url,gif FROM ai_home_imported_art ORDER BY created_at DESC LIMIT 200').all().map(x=>(({gif,...rest})=>({...rest,sha256:createHash('sha256').update(gif).digest('hex'),kind:'gif',frame_count:2,source:'AI imported library',library:'Internet Art'}))(x));
+  const stored=()=>Array.from(db.prepare('SELECT id,name,theme holiday,license,author,source_url,gif FROM ai_home_imported_art ORDER BY created_at DESC LIMIT 200').iterate(),x=>({id:x.id,name:x.name,holiday:x.holiday,license:x.license,author:x.author,source_url:x.source_url,sha256:createHash('sha256').update(x.gif).digest('hex'),kind:'gif',frame_count:2,source:'AI imported library',library:'Internet Art'}));
   return async (plan,still,model)=>{
     let parts=[],names=[],ids=[],sourceHashes=[],libraries=[],origin='Existing curtain library';
     const used=plan.sourceUsage||{},excludedSourceHashes=new Set(plan.excludeSourceHashes||[]);
@@ -152,7 +186,7 @@ export function makeAssetPreparer({db,relay,importPack,packs,vision=null}){
     if(!parts.length&&still()){
       const words=(plan.event+' '+plan.subject).toLowerCase().split(/[^a-z]+/).filter(x=>x.length>3);
       const relevant=packs.filter(p=>words.some(w=>(String(p.category)+' '+String(p.id)).toLowerCase().includes(w))).slice(0,2);
-      for(const pack of relevant){if(!still())break;try{await importPack(pack)}catch{}}
+      for(const pack of relevant){if(!still())break;try{await importPack(pack,plan,still)}catch{}}
       if(relevant.length){find();if(parts.length)origin=[...new Set(libraries)].join(' + ')+' · automatically imported library artwork'}
     }
     if(!parts.length&&still()){
