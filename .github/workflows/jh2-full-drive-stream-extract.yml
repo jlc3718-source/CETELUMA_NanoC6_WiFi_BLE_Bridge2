@@ -1,0 +1,180 @@
+name: Stream full December 4 backup to private Google Drive
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-compact-web-source-recovery
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      WRITE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Decrypt, extract and verify full backup using bounded temporary storage on hosted runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone zstd >/dev/null
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  import pathlib,tarfile,collections,re
+                  os.umask(0o077)
+                  cfg=os.path.join(tmp,"read.conf")
+                  pw=os.path.join(tmp,"passphrase")
+                  wc=os.path.join(tmp,"write.conf")
+                  with open(wc,"w") as out:out.write(os.environ["WRITE_CONFIG"])
+                  del os.environ["WRITE_CONFIG"]
+                  for dst,src in [(cfg,"jh2-restore/transfer-private/jh2-migration-recovery/readonly.conf"),(pw,"jh2-restore/transfer-private/jh2-migration-20261204.key")]:
+                      with open(dst,"wb") as out:
+                          if subprocess.run(cmd+["cat "+src],stdout=out,stderr=subprocess.DEVNULL,timeout=60).returncode:raise RuntimeError("Backup access unavailable")
+                  env=dict(os.environ,HOME=tmp,GNUPGHOME=os.path.join(tmp,"gnupg"))
+                  os.mkdir(env["GNUPGHOME"],0o700)
+                  reader=["rclone","--config",cfg,"--drive-root-folder-id","1xHCrx7YFtfO2HKggN9NMGVVKBMIJ6Ast"]
+                  writer=["rclone","--config",wc,"--drive-root-folder-id","1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1"]
+                  remote="jh2-write:"
+                  def check(args,**kw):
+                      r=subprocess.run(writer+args,env=env,capture_output=True,**kw)
+                      if r.returncode:raise RuntimeError("Drive destination operation failed")
+                      return r.stdout
+                  probe=b"Private backup extraction write verification\n"
+                  check(["rcat",remote+".write-probe-"+os.environ["GITHUB_RUN_ID"],"--size",str(len(probe))],input=probe,timeout=90)
+                  assert check(["cat",remote+".write-probe-"+os.environ["GITHUB_RUN_ID"]],timeout=90)==probe
+                  check(["deletefile",remote+".write-probe-"+os.environ["GITHUB_RUN_ID"]],timeout=90)
+                  log("FULL_EXTRACTION_AUTHORIZATION_PASS")
+                  # Stream archive bytes through decryption and decompression. Use
+                  # bounded batches of small regular files to avoid per-file process
+                  # and request overhead. Large regular files are uploaded directly.
+                  # Linux-only metadata is retained in a manifest, not recreated as
+                  # privileged objects in Drive. Never follow archive symlinks.
+                  work=pathlib.Path(tmp)/"batch";work.mkdir()
+                  manifest=pathlib.Path(tmp)/"manifest.jsonl"
+                  batch_files=0;batch_bytes=0;files=0;total=0;members=0;special=0
+                  directories=set()
+                  def flush_batch():
+                      nonlocal batch_files,batch_bytes
+                      if not batch_files:return
+                      check(["copy",str(work),remote,"--transfers","8","--checkers","12","--checksum","--retries","5","--drive-chunk-size","16M"],timeout=1800)
+                      check(["check",str(work),remote,"--one-way","--checkers","12"],timeout=1800)
+                      import shutil
+                      shutil.rmtree(work);work.mkdir()
+                      batch_files=0;batch_bytes=0
+                      log("EXTRACTION_VERIFIED_FILES "+str(files)+" bytes="+str(total))
+                  err=open(os.path.join(tmp,"pipeline-errors"),"wb")
+                  p1=subprocess.Popen(reader+["cat","jh2-readonly:jh2-filesystem-20261204.tar.zst.gpg","--stats","30s","--stats-one-line","--stats-log-level","NOTICE"],stdout=subprocess.PIPE,stderr=err,env=env)
+                  p2=subprocess.Popen(["gpg","--batch","--pinentry-mode","loopback","--passphrase-file",pw,"--decrypt"],stdin=p1.stdout,stdout=subprocess.PIPE,stderr=err,env=env);p1.stdout.close()
+                  p3=subprocess.Popen(["zstd","-dc"],stdin=p2.stdout,stdout=subprocess.PIPE,stderr=err,env=env);p2.stdout.close()
+                  log("FULL_EXTRACTION_STREAM_STARTED")
+                  import shutil
+                  try:
+                      with open(manifest,"w") as index,tarfile.open(fileobj=p3.stdout,mode="r|") as tf:
+                          for m in tf:
+                              p=pathlib.PurePosixPath(m.name)
+                              if p.is_absolute() or ".." in p.parts:raise RuntimeError("Unsafe archive pathname")
+                              path=p.as_posix()
+                              if path==".":continue
+                              if path.startswith(".jh2-extraction-manifest") or path.startswith(".jh2-extraction-complete"):raise RuntimeError("Reserved archive pathname")
+                              members+=1
+                              meta={"path":path,"type":m.type.decode("ascii","replace"),"size":m.size,"mode":m.mode,"uid":m.uid,"gid":m.gid,"mtime":m.mtime,"link":m.linkname,"pax":m.pax_headers}
+                              if m.isfile():
+                                  if m.size>256*1024*1024:
+                                      flush_batch()
+                                      md5=hashlib.md5(usedforsecurity=False)
+                                      with tf.extractfile(m) as src:
+                                          upload=subprocess.Popen(writer+["rcat",remote+path,"--size",str(m.size),"--drive-chunk-size","16M","--retries","1"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=err,env=env)
+                                          while True:
+                                              b=src.read(4*1024*1024)
+                                              if not b:break
+                                              md5.update(b);upload.stdin.write(b)
+                                          upload.stdin.close()
+                                          if upload.wait(timeout=1800):raise RuntimeError("Large file upload failed")
+                                      info=json.loads(check(["lsjson",remote+path,"--stat","--hash"],timeout=120))
+                                      if info["Size"]!=m.size or info.get("Hashes",{}).get("MD5","").lower()!=md5.hexdigest():raise RuntimeError("Large file hash mismatch")
+                                      meta["md5"]=md5.hexdigest();files+=1;total+=m.size
+                                      log("EXTRACTION_VERIFIED_FILES "+str(files)+" bytes="+str(total))
+                                  else:
+                                      dest=work.joinpath(*p.parts);dest.parent.mkdir(parents=True,exist_ok=True)
+                                      md5=hashlib.md5(usedforsecurity=False)
+                                      with tf.extractfile(m) as src,open(dest,"wb") as out:
+                                          while True:
+                                              b=src.read(1024*1024)
+                                              if not b:break
+                                              md5.update(b);out.write(b)
+                                      meta["md5"]=md5.hexdigest();files+=1;total+=m.size;batch_files+=1;batch_bytes+=m.size
+                                      if batch_files>=2000 or batch_bytes>=512*1024*1024:flush_batch()
+                              elif m.isdir():directories.add(path)
+                              else:special+=1
+                              index.write(json.dumps(meta,ensure_ascii=True,separators=(",",":"))+"\n")
+                      flush_batch()
+                      p3.stdout.close()
+                      codes=[p.wait(timeout=120) for p in (p1,p2,p3)]
+                      log("ARCHIVE_PIPELINE_EXIT "+str(codes))
+                      if any(codes):raise RuntimeError("Archive integrity validation failed")
+                      # Retain the manifest for symlinks, hardlinks, modes,
+                      # ownership, sparse metadata and empty directories.
+                      check(["copyto",str(manifest),remote+".jh2-extraction-manifest.jsonl","--checksum"],timeout=1200)
+                      info=json.loads(check(["lsjson",remote+".jh2-extraction-manifest.jsonl","--stat","--hash"],timeout=120))
+                      assert info["Size"]==manifest.stat().st_size
+                      with open(manifest,"rb") as mf:assert hashlib.file_digest(mf,"md5").hexdigest()==info.get("Hashes",{}).get("MD5","").lower()
+                      report=json.dumps({"archive":"jh2-filesystem-20261204.tar.zst.gpg","members":members,"regular_files":files,"verified_bytes":total,"directories":len(directories),"non_regular_members_in_manifest":special,"all_regular_files_verified":True,"archive_pipeline_verified":True})
+                      check(["rcat",remote+".jh2-extraction-complete.json","--size",str(len(report.encode()))],input=report.encode(),timeout=90)
+                      log("FULL_EXTRACTION_COMPLETE "+report)
+                  finally:
+                      for p in (p1,p2,p3):
+                          if p.poll() is None:p.terminate()
+                      err.close()
+          try:
+              main()
+          except Exception as e:
+              log("FULL_EXTRACTION_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
