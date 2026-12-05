@@ -1,0 +1,85 @@
+name: JH2 dedicated AI private guest repair
+on:
+  workflow_dispatch:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-ai-private-guest-repair.yml]
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Inspect and repair only private AI listener
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          test -n "$SSH_KEY"
+          printf '%s\n' "$SSH_KEY" > "$D/key"
+          unset SSH_KEY
+          WEB=141.148.12.165
+          AI=10.0.0.49
+          ssh-keyscan -T 10 "$WEB" > "$D/known" 2>/dev/null
+          test -s "$D/known"
+          opts=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known" -o ConnectTimeout=10)
+          ssh "${opts[@]}" "ubuntu@$WEB" 'ip -4 route get 10.0.0.49 | grep -F "src 10.0.0.106" >&2; ssh-keyscan -T 8 10.0.0.49 2>/dev/null' >> "$D/known"
+          grep -q '^10\.0\.0\.49 ' "$D/known"
+          proxy="ssh -i $D/key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$D/known -o ConnectTimeout=10 -W %h:%p ubuntu@$WEB"
+          ssh "${opts[@]}" -o "ProxyCommand=$proxy" "ubuntu@$AI" 'bash -se' <<'GUEST'
+          set -euo pipefail
+          ip -4 addr show | grep -F '10.0.0.49/'
+          sudo -n true
+          echo PRIVATE_SSH_AUTH_OK
+          systemctl is-active ollama || true
+          ss -H -lnt 'sport = :11434'
+          sudo -n iptables -S INPUT
+          if command -v ufw >/dev/null; then sudo -n ufw status; fi
+          if command -v nft >/dev/null; then sudo -n nft list tables; fi
+          model_check() {
+            curl -fsS --max-time 10 "$1/api/tags" | python3 -c 'import json,sys; m=next((m for m in json.load(sys.stdin).get("models",[]) if m.get("name")=="minicpm-v4.6:1b"),None); assert m and m.get("digest","").startswith("e95583acac77"),"required model missing or digest mismatch"; print("MODEL_VERIFIED minicpm-v4.6:1b e95583acac77")'
+          }
+          if ! model_check http://10.0.0.49:11434; then
+            model_check http://127.0.0.1:11434
+            systemctl is-active --quiet ollama
+            ss -H -lnt 'sport = :11434' | grep -F '127.0.0.1:11434'
+            sudo -n install -d -m 755 /etc/systemd/system/ollama.service.d
+            target=/etc/systemd/system/ollama.service.d/90-jh2-private-listener.conf
+            if sudo -n test -e "$target"; then echo EXISTING_OVERRIDE_REQUIRES_REVIEW; exit 1; fi
+            printf '[Service]\nEnvironment="OLLAMA_HOST=10.0.0.49:11434"\n' | sudo -n tee "$target" >/dev/null
+            sudo -n systemctl daemon-reload
+            if ! sudo -n systemctl restart ollama || ! (for i in $(seq 1 15); do model_check http://10.0.0.49:11434 && exit 0; sleep 1; done; exit 1); then
+              sudo -n rm "$target"
+              sudo -n systemctl daemon-reload
+              sudo -n systemctl restart ollama
+              exit 1
+            fi
+            echo PRIVATE_LISTENER_FIXED
+          fi
+          ss -H -lnt 'sport = :11434'
+          # Only permit the exact JH2 private source; do not change unrelated rules.
+          if command -v ufw >/dev/null && sudo -n ufw status | grep -q '^Status: active'; then
+            sudo -n ufw allow from 10.0.0.106 to 10.0.0.49 port 11434 proto tcp
+          elif ! sudo -n iptables -C INPUT -s 10.0.0.106/32 -d 10.0.0.49/32 -p tcp --dport 11434 -j ACCEPT 2>/dev/null; then
+            sudo -n iptables -I INPUT 1 -s 10.0.0.106/32 -d 10.0.0.49/32 -p tcp --dport 11434 -j ACCEPT
+            if systemctl is-active --quiet netfilter-persistent && command -v netfilter-persistent >/dev/null; then
+              sudo -n netfilter-persistent save
+            else
+              echo FIREWALL_RULE_RUNTIME_ONLY
+            fi
+          fi
+          echo PRIVATE_GUEST_REPAIR_COMPLETE
+          GUEST
+          ssh "${opts[@]}" "ubuntu@$WEB" 'bash -se' <<'WEBTEST'
+          set -euo pipefail
+          curl -fsS --max-time 10 http://10.0.0.49:11434/api/tags | python3 -c 'import json,sys; m=next((m for m in json.load(sys.stdin).get("models",[]) if m.get("name")=="minicpm-v4.6:1b"),None); assert m and m.get("digest","").startswith("e95583acac77"); print("JH2_HOST_PRIVATE_MODEL_VERIFIED")'
+          sudo -n docker exec jason-home-2-web node -e 'fetch("http://10.0.0.49:11434/api/tags",{signal:AbortSignal.timeout(10000)}).then(async r=>{if(!r.ok)throw Error("HTTP "+r.status);const d=await r.json();if(!d.models?.some(m=>m.name==="minicpm-v4.6:1b"&&m.digest?.startsWith("e95583acac77")))throw Error("model mismatch");console.log("JH2_APP_PRIVATE_MODEL_VERIFIED")}).catch(e=>{console.error(e.message);process.exit(1)})'
+          WEBTEST
