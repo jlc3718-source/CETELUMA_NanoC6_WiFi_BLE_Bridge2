@@ -153,8 +153,8 @@ assert 'd["dusk"]=fmtDisplayTime(scheduler.civilDuskMinutes(l))' in main
 assert 'static String fmtDisplayTime(uint16_t m)' in main and 'pm?"PM":"AM"' in main
 assert 'cfg["on"]=fmtTime(s.onMinutes)' in main and 'cfg["off"]=fmtTime(s.offMinutes)' in main
 assert 'formatClockTime(e)' in web and 'formatClockTime(e.settings.off)' in web and 'formatClockTime(e.settings.schedule2End)' in web
-assert 'Dusk ${n.dusk||"—"} • Dawn ${n.dawn||"—"}' in web
-assert 'Dusk ${e.settings?.dusk||"—"} • Dawn ${e.settings?.dawn||"—"}' in web
+assert 'Auto ON ${n.dusk||"—"} • Auto OFF ${n.dawn||"—"}' in web
+assert 'Auto ON ${e.settings?.dusk||"—"} • Auto OFF ${e.settings?.dawn||"—"}' in web
 assert 'p.every(e=>"#000000"===normHex(e))' in web and 'if(g)return{c:"#000000",a:0,s:1}' in web
 release=t('tools/release.py')
 assert 'response.status===401' in web
