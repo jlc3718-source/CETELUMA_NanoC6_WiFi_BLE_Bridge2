@@ -110,7 +110,6 @@ jobs:
             exit 0
           fi
           curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77"),"dedicated MiniCPM tunnel/model not ready";print("AI_DEPLOY_MODEL_TUNNEL_OK minicpm-v4.6:1b")'
-          curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77"),"dedicated MiniCPM tunnel/model not ready";print("AI_DEPLOY_MODEL_TUNNEL_OK minicpm-v4.6:1b")'
           files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/ai-home.js web/dashboard.js)
           for f in "${files[@]}"; do
             mkdir -p "$B/$(dirname "$f")" "$S/$(dirname "$f")"
@@ -128,6 +127,26 @@ jobs:
           BRIDGE_NAME="jh2-minicpm-private-bridge"
           BRIDGE_CREATED=0
           APP_CHANGED=0
+          SUCCESS=0
+          rollback(){
+            if [ "$SUCCESS" -eq 1 ]; then return; fi
+            set +e
+            if [ "$APP_CHANGED" -eq 1 ]; then
+              echo "AI_DEPLOY_ROLLBACK_APP_BEGIN"
+              for f in "${files[@]}"; do
+                sudo -n docker cp "$B/$f" "$G:/app/$f" >/dev/null 2>&1
+                sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f" >/dev/null 2>&1
+              done
+              sudo -n docker restart "$G" >/dev/null 2>&1
+              echo "AI_DEPLOY_ROLLBACK_APP_COMPLETE"
+            fi
+            if [ "$BRIDGE_CREATED" -eq 1 ]; then
+              sudo -n docker rm -f "$BRIDGE_NAME" >/dev/null 2>&1
+              echo "AI_DEPLOY_ROLLBACK_BRIDGE_REMOVED"
+            fi
+            echo "AI_DEPLOY_ROLLBACK_COMPLETE backup=$R"
+          }
+          trap rollback EXIT
           if [ "$NETWORK" != "host" ]; then
             if sudo -n docker inspect "$BRIDGE_NAME" >/dev/null 2>&1; then
               test "$(sudo -n docker inspect --format '{{.State.Running}}' "$BRIDGE_NAME")" = true
@@ -221,19 +240,6 @@ jobs:
           sed -n '1p' "$B/library-before.jsonl"
           HTTP_BEFORE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
           case "$HTTP_BEFORE" in 200|301|302|303|307|308|401|403) ;; *) echo "AI_DEPLOY_ABORT web_health=$HTTP_BEFORE"; exit 93;; esac
-          SUCCESS=0
-          rollback(){
-            if [ "$SUCCESS" -eq 1 ]; then return; fi
-            set +e
-            echo "AI_DEPLOY_ROLLBACK_BEGIN"
-            for f in "${files[@]}"; do
-              sudo -n docker cp "$B/$f" "$G:/app/$f" >/dev/null 2>&1
-              sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f" >/dev/null 2>&1
-            done
-            sudo -n docker restart "$G" >/dev/null 2>&1
-            echo "AI_DEPLOY_ROLLBACK_COMPLETE backup=$R"
-          }
-          trap rollback EXIT
           APP_CHANGED=1
           for f in "${files[@]}"; do
             sudo -n docker cp "$S/$f" "$G:/app/$f"
