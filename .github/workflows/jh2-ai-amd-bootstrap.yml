@@ -13,6 +13,7 @@ on:
           - prewarm
           - art
           - network
+          - tunnel
         default: inspect
 permissions:
   contents: read
@@ -34,7 +35,7 @@ jobs:
           set -euo pipefail
           python -m pip install --quiet 'oci==2.191.0'
           python - <<'PY'
-          import hashlib, json, os, subprocess, tempfile, time
+          import base64, hashlib, json, os, re, subprocess, tempfile, time
           from cryptography.hazmat.primitives import serialization
           import oci
           from oci.pagination import list_call_get_all_results as all_pages
@@ -49,7 +50,7 @@ jobs:
           EXPECTED_PUBLIC = "158.101.103.99"
           EXPECTED_PRIVATE = "10.0.0.49"
           operation = os.environ.get("JH2_OPERATION", "")
-          if operation not in ("inspect", "install", "plan", "prewarm", "art", "network"):
+          if operation not in ("inspect", "install", "plan", "prewarm", "art", "network", "tunnel"):
               raise SystemExit("Unsupported operation")
 
           def log(s):
@@ -90,7 +91,7 @@ jobs:
           log("AI_BOOT_ATTACHMENT_VERIFIED attached=true")
           web_private = ""
           web_public = ""
-          if operation == "network":
+          if operation in ("network", "tunnel"):
               web_matches = [x for x in all_pages(compute.list_instances, compartment).data
                              if x.display_name == WEB_TARGET and x.lifecycle_state == "RUNNING"]
               if len(web_matches) != 1:
@@ -417,15 +418,34 @@ jobs:
             echo "AI_ART_QUALIFICATION_COMPLETE model=$MODEL"
             exit 0
           fi
-          if [ "$OP" = "network" ]; then
+          if [ "$OP" = "network" ] || [ "$OP" = "tunnel" ]; then
             if [ -z "$WEB_PRIVATE" ]; then echo AI_WEB_PRIVATE_IP_MISSING; exit 78; fi
             if timeout 4 bash -c ":</dev/tcp/${WEB_PRIVATE}/22" >/dev/null 2>&1; then
               echo AI_PRIVATE_WEB_TCP22 reachable
             else
               echo AI_PRIVATE_WEB_TCP22 blocked
+              exit 79
             fi
-            LISTENERS=$(ss -ltnH | awk '$4 ~ /:11434$/ {print $4}' | tr '\\n' ' ')
-            echo "AI_AI_OLLAMA_LISTENERS ${LISTENERS:-none}"
+            if [ "$OP" = "network" ]; then
+              LISTENERS=$(ss -ltnH | awk '$4 ~ /:11434$/ {print $4}' | tr '\\n' ' ')
+              echo "AI_OLLAMA_LISTENERS ${LISTENERS:-none}"
+              exit 0
+            fi
+          fi
+          if [ "$OP" = "tunnel" ]; then
+            if ! command -v ssh-keygen >/dev/null 2>&1; then echo AI_TUNNEL_SSH_KEYGEN_MISSING; exit 80; fi
+            TUNNEL_DIR=/etc/jh2-ai-tunnel
+            TUNNEL_KEY="$TUNNEL_DIR/id_ed25519"
+            if sudo -n test -L "$TUNNEL_DIR" || sudo -n test -L "$TUNNEL_KEY"; then echo AI_TUNNEL_KEY_PATH_UNSAFE; exit 81; fi
+            sudo -n install -d -o root -g root -m 0700 "$TUNNEL_DIR"
+            if ! sudo -n test -f "$TUNNEL_KEY"; then
+              sudo -n ssh-keygen -q -t ed25519 -N "" -C "jh2-ai-web-tunnel" -f "$TUNNEL_KEY" >/dev/null 2>&1
+            fi
+            sudo -n chown root:root "$TUNNEL_KEY"
+            sudo -n chmod 0600 "$TUNNEL_KEY"
+            TUNNEL_PUBLIC=$(sudo -n ssh-keygen -y -f "$TUNNEL_KEY" 2>/dev/null)
+            case "$TUNNEL_PUBLIC" in ssh-ed25519\ *) ;; *) echo AI_TUNNEL_PUBLIC_KEY_INVALID; exit 82;; esac
+            echo "AI_TUNNEL_PUBLIC_KEY $TUNNEL_PUBLIC"
             exit 0
           fi
           if [ "$OP" = "inspect" ]; then exit 0; fi
@@ -590,16 +610,19 @@ jobs:
           echo "AI_BOOTSTRAP_COMPLETE model=$MODEL context=4096"
           """
               remote_args = ["bash", "-s", "--", operation]
-              if operation == "network":
+              if operation in ("network", "tunnel"):
                   remote_args.append(web_private)
               p = subprocess.Popen(ssh + remote_args,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, bufsize=1)
+              tunnel_public_key = ""
               try:
                   p.stdin.write(REMOTE)
                   p.stdin.close()
                   for line in p.stdout:
-                      if line.startswith("AI_"):
+                      if operation == "tunnel" and line.startswith("AI_TUNNEL_PUBLIC_KEY "):
+                          tunnel_public_key = line.split(" ", 1)[1].strip()
+                      elif line.startswith("AI_"):
                           log(line.rstrip()[:600])
                   return_code = p.wait(timeout=2700)
               except subprocess.TimeoutExpired:
@@ -610,7 +633,7 @@ jobs:
               if return_code:
                   log("AI_REMOTE_STAGE_FAILED exit=" + str(return_code))
                   raise SystemExit(1)
-              if operation == "network":
+              if operation in ("network", "tunnel"):
                   web_ssh = ssh[:-1] + ["ubuntu@" + web_public]
                   web_remote = r"""set -euo pipefail
           for port in 11434 11435; do
@@ -630,11 +653,139 @@ jobs:
           """
                   web_result = subprocess.run(web_ssh + ["bash", "-s"], input=web_remote,
                                               capture_output=True, text=True, timeout=45)
-                  for line in web_result.stdout.splitlines():
+                  web_lines = web_result.stdout.splitlines()
+                  for line in web_lines:
                       if line.startswith("AI_"):
                           log(line[:300])
                   if web_result.returncode:
                       log("AI_WEB_STATUS_SSH_FAILED rc=" + str(web_result.returncode))
                       raise SystemExit(1)
+                  if operation == "tunnel":
+                      if "AI_WEB_PORT_11434_FREE" not in web_lines:
+                          log("AI_TUNNEL_PREFLIGHT_PORT_OCCUPIED")
+                          raise SystemExit(1)
+                      if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/]+={0,3} jh2-ai-web-tunnel", tunnel_public_key):
+                          log("AI_TUNNEL_PUBLIC_KEY_VALIDATION_FAILED")
+                          raise SystemExit(1)
+                      host_entries = []
+                      with open(known_hosts, "r", encoding="utf-8") as kh:
+                          for host_line in kh:
+                              fields = host_line.strip().split()
+                              if len(fields) >= 3 and web_public in fields[0].split(","):
+                                  fields[0] = fields[0].replace(web_public, web_private)
+                                  host_entries.append(" ".join(fields[:3]))
+                      if not host_entries:
+                          log("AI_TUNNEL_WEB_HOST_KEY_NOT_PINNED")
+                          raise SystemExit(1)
+                      encoded_pub = base64.b64encode(tunnel_public_key.encode()).decode("ascii")
+                      web_key_script = f"""set -euo pipefail
+          PUB=$(printf '%s' '{encoded_pub}' | base64 -d)
+          OPT='from="10.0.0.49",restrict,port-forwarding,permitlisten="127.0.0.1:11434",permitopen="127.0.0.1:11434",command="/usr/sbin/nologin"'
+          LINE="$OPT $PUB"
+          SSH_DIR=/home/ubuntu/.ssh
+          AUTH="$SSH_DIR/authorized_keys"
+          if [ -L "$SSH_DIR" ] || [ ! -d "$SSH_DIR" ]; then echo AI_WEB_SSH_DIR_UNSAFE; exit 83; fi
+          if [ -L "$AUTH" ] || [ ! -f "$AUTH" ]; then echo AI_WEB_AUTHORIZED_KEYS_UNSAFE; exit 84; fi
+          OWNER=$(sudo -n stat -c '%U:%G' "$AUTH")
+          MODE=$(sudo -n stat -c '%a' "$AUTH")
+          if [ "$OWNER" != "ubuntu:ubuntu" ] || [ "$MODE" != "600" ]; then echo AI_WEB_AUTHORIZED_KEYS_MODE_UNEXPECTED; exit 85; fi
+          if sudo -n grep -Fxq -- "$LINE" "$AUTH"; then
+            echo AI_WEB_TUNNEL_KEY_PRESENT
+          elif sudo -n grep -Fq -- "$PUB" "$AUTH"; then
+            echo AI_WEB_TUNNEL_KEY_CONFLICT
+            exit 86
+          else
+            BACKUP="$AUTH.jh2-ai-tunnel.$(date -u +%Y%m%dT%H%M%SZ).bak"
+            sudo -n cp -p -- "$AUTH" "$BACKUP"
+            printf '%s\\n' "$LINE" | sudo -n tee -a "$AUTH" >/dev/null
+            if ! sudo -n grep -Fxq -- "$LINE" "$AUTH"; then echo AI_WEB_TUNNEL_KEY_APPEND_FAILED; exit 87; fi
+            echo AI_WEB_TUNNEL_KEY_APPENDED
+          fi
+          """
+                      key_result = subprocess.run(web_ssh + ["bash", "-s"], input=web_key_script,
+                                                  capture_output=True, text=True, timeout=45)
+                      for line in key_result.stdout.splitlines():
+                          if line.startswith("AI_"):
+                              log(line[:300])
+                      if key_result.returncode:
+                          log("AI_WEB_TUNNEL_KEY_INSTALL_FAILED rc=" + str(key_result.returncode))
+                          raise SystemExit(1)
+                      pinned_hosts = "\\n".join(host_entries) + "\\n"
+                      encoded_hosts = base64.b64encode(pinned_hosts.encode()).decode("ascii")
+                      pin_script = f"""set -euo pipefail
+          sudo -n install -d -o root -g root -m 0700 /etc/jh2-ai-tunnel
+          printf '%s' '{encoded_hosts}' | base64 -d | sudo -n tee /etc/jh2-ai-tunnel/known_hosts >/dev/null
+          sudo -n chown root:root /etc/jh2-ai-tunnel/known_hosts
+          sudo -n chmod 0600 /etc/jh2-ai-tunnel/known_hosts
+          echo AI_TUNNEL_HOST_KEY_PINNED
+          """
+                      pin_result = subprocess.run(ssh + ["bash", "-s"], input=pin_script,
+                                                  capture_output=True, text=True, timeout=45)
+                      for line in pin_result.stdout.splitlines():
+                          if line.startswith("AI_"):
+                              log(line[:300])
+                      if pin_result.returncode:
+                          log("AI_TUNNEL_HOST_KEY_PIN_FAILED rc=" + str(pin_result.returncode))
+                          raise SystemExit(1)
+                      unit = f"""[Unit]
+          Description=Private SSH tunnel from JH2 web host to dedicated AI Ollama
+          Wants=network-online.target
+          After=network-online.target ollama.service
+          Requires=ollama.service
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/bin/ssh -F /dev/null -N -T -i /etc/jh2-ai-tunnel/id_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/jh2-ai-tunnel/known_hosts -R 127.0.0.1:11434:127.0.0.1:11434 ubuntu@{web_private}
+          Restart=always
+          RestartSec=10
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+
+          [Install]
+          WantedBy=multi-user.target
+          """
+                      unit_b64 = base64.b64encode(unit.encode()).decode("ascii")
+                      start_script = f"""set -euo pipefail
+          printf '%s' '{unit_b64}' | base64 -d | sudo -n tee /etc/systemd/system/jh2-ai-web-tunnel.service >/dev/null
+          sudo -n chown root:root /etc/systemd/system/jh2-ai-web-tunnel.service
+          sudo -n chmod 0644 /etc/systemd/system/jh2-ai-web-tunnel.service
+          sudo -n systemctl daemon-reload
+          sudo -n systemctl enable --now jh2-ai-web-tunnel.service >/dev/null
+          READY=0
+          for _ in $(seq 1 30); do
+            if sudo -n systemctl is-active --quiet jh2-ai-web-tunnel.service; then READY=1; break; fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then echo AI_TUNNEL_SERVICE_FAILED; exit 88; fi
+          echo AI_TUNNEL_SERVICE_ACTIVE
+          """
+                      start_result = subprocess.run(ssh + ["bash", "-s"], input=start_script,
+                                                    capture_output=True, text=True, timeout=60)
+                      for line in start_result.stdout.splitlines():
+                          if line.startswith("AI_"):
+                              log(line[:300])
+                      if start_result.returncode:
+                          log("AI_TUNNEL_START_FAILED rc=" + str(start_result.returncode))
+                          raise SystemExit(1)
+                      verify_script = r"""set -euo pipefail
+          READY=0
+          for _ in $(seq 1 30); do
+            if curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then READY=1; break; fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then echo AI_TUNNEL_WEB_API_UNAVAILABLE; exit 89; fi
+          curl -fsS --max-time 20 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m,"selected MiniCPM model absent through tunnel";assert str(m.get("digest","")).startswith("e95583acac77"),"model digest mismatch through tunnel";print("AI_TUNNEL_MODEL_VERIFIED name=minicpm-v4.6:1b digest="+m["digest"])'
+          curl -fsS --max-time 300 -H 'Content-Type: application/json' --data-binary '{"model":"minicpm-v4.6:1b","prompt":"Reply with only the word READY.","stream":false,"keep_alive":-1,"options":{"num_predict":8,"num_thread":2,"num_ctx":4096,"temperature":0}}' http://127.0.0.1:11434/api/generate | python3 -c 'import json,sys;d=json.load(sys.stdin);r=" ".join(str(d.get("response","")).split());assert r,"empty inference through private tunnel";print("AI_TUNNEL_INFERENCE_OK chars=%d seconds=%.1f"%(len(r),float(d.get("total_duration",0))/1e9))'
+          """
+                      verify_result = subprocess.run(web_ssh + ["bash", "-s"], input=verify_script,
+                                                     capture_output=True, text=True, timeout=360)
+                      for line in verify_result.stdout.splitlines():
+                          if line.startswith("AI_"):
+                              log(line[:300])
+                      if verify_result.returncode:
+                          log("AI_TUNNEL_VERIFICATION_FAILED rc=" + str(verify_result.returncode))
+                          raise SystemExit(1)
               log("AI_REMOTE_STAGE_SUCCESS operation=" + operation)
           PY
