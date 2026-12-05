@@ -222,3 +222,21 @@ assert "static bool favoriteOverride=false;" in main
 assert "nextFavoritePowerBoundary" in main and "restoreFavoriteOverride();" in main
 assert 'p.putString("active",raw)' in main and 'p.getString("active","")' in main
 assert "favoriteOverride:true" in web
+
+
+# Native graphical controls, independent speed handling and complete APK scene catalog.
+assert 'Native RGBIC Effects</summary>' not in web
+assert 'const nativeSpeedRates=[1,3,5,10,20,35,50,75]' in web
+assert 'if(newLighting())runningTheme.nativeRate=0;' in main
+assert 'Math.min(isNew?8:5' in mock
+assert 'if(window.andersonLightingOwner==="new")return t;' in web
+assert 'window.andersonNativeFrame=frame' in web
+assert 'mount("homeEffect");mount("effectSelect")' in web
+assert 'min="1" max="100" value="5"' in web
+assert 'sel._nativePanel.parentElement!==sel.parentElement' in web
+import json
+native_catalog=json.loads(re.search(r'const scenes=(\[\{.*?\}\]);',web,re.S).group(1))
+assert len(native_catalog)==77 and len({s['id'] for s in native_catalog})==77
+assert all(s['mode'] in [*range(1,23),101,102] and 1<=s['speed']<=100 and 1<=len(s['palette'])<=8 for s in native_catalog)
+assert 'const modes=window.andersonNativeEffectNames' in web
+print("PASS: native effect tiles, 77 APK scene templates, independent speed, raw colors and per-pixel preview")
