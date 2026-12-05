@@ -15,7 +15,8 @@ let reviewKey='',reviewTimers=[],reviewBusy=false;
 function drawReview(v){
  const panel=by('aihReview');if(!panel||!v)return;
  const info=by('aihReviewStatus');
- const scanned=Number(v.scanned??v.analyzed??0),total=Number(v.total??0),visual=Number(v.visionAnalyzed??0);\n text(info,scanned+' / '+total+' scanned · '+visual+' visually classified · '+(v.automatic||0)+' auto-labeled · '+(v.confirmed||0)+' confirmed · '+(v.pending||0)+' to review · '+(v.deferred||0)+' deferred · '+(v.model||'MiniCPM')+(v.busy?' · Analyzing animation…':'')+(v.lastError?' · '+v.lastError:''));
+ const scanned=Number(v.scanned??v.analyzed??0),total=Number(v.total??0),visual=Number(v.visionAnalyzed??0);
+ text(info,scanned+' / '+total+' scanned · '+visual+' visually classified · '+(v.automatic||0)+' auto-labeled · '+(v.confirmed||0)+' confirmed · '+(v.pending||0)+' to review · '+(v.deferred||0)+' deferred · '+(v.model||'MiniCPM')+(v.busy?' · Analyzing animation…':'')+(v.lastError?' · '+v.lastError:''));
  const key=JSON.stringify(v.items);if(key===reviewKey)return;reviewKey=key;
  reviewTimers.forEach(clearTimeout);reviewTimers=[];
  const list=by('aihReviewItems');list.replaceChildren();
