@@ -12,6 +12,7 @@ on:
           - plan
           - prewarm
           - art
+          - network
         default: inspect
 permissions:
   contents: read
