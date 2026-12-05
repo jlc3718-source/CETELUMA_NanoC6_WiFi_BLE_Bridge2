@@ -1,6 +1,15 @@
 name: Audit JH2 AI private network path
 on:
   workflow_dispatch:
+    inputs:
+      operation:
+        description: "Audit the path or add the exact JH2 private-IP allowlist"
+        type: choice
+        required: true
+        default: audit
+        options:
+          - audit
+          - allowlist
 permissions:
   contents: read
 concurrency:
@@ -12,6 +21,7 @@ jobs:
     timeout-minutes: 10
     env:
       OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      NETWORK_OPERATION: ${{ inputs.operation }}
     steps:
       - name: Inspect exact VM private path and AI listener
         shell: bash
@@ -34,6 +44,9 @@ jobs:
 
           def main():
               conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              operation = os.environ.get("NETWORK_OPERATION", "audit").strip().lower()
+              if operation not in ("audit", "allowlist"):
+                  raise RuntimeError("unsupported network operation")
               conf["region"] = "us-ashburn-1"
               if not conf.get("fingerprint"):
                   key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
@@ -129,6 +142,45 @@ jobs:
 
               log("AI_INGRESS_11434_FROM_JH2_ALLOWED " + str(web_allowed).lower())
               log("AI_INGRESS_11434_PUBLIC_CIDR_ALLOWED " + str(public_allowed).lower())
+
+              if operation == "allowlist":
+                  if asub.vcn_id != wsub.vcn_id or asub.id != wsub.id:
+                      raise RuntimeError("AI and JH2 must remain in the same VCN and subnet")
+                  if av.nsg_ids:
+                      raise RuntimeError("AI VNIC has NSGs; inspect those rules before changing the subnet list")
+                  if public_allowed:
+                      raise RuntimeError("port 11434 already has a public-CIDR ingress rule; refusing to change rules")
+                  sl_ids = list(asub.security_list_ids or [])
+                  if len(sl_ids) != 1:
+                      raise RuntimeError("expected exactly one AI subnet security list")
+                  sl_response = network.get_security_list(sl_ids[0])
+                  sl = sl_response.data
+                  current_rules = list(sl.ingress_security_rules or [])
+                  if any(port_matches(r) and source_covers(r, EXPECTED[web.display_name])
+                         for r in current_rules):
+                      log("AI_PRIVATE_RULE_ALREADY_PRESENT source=10.0.0.106/32 protocol=TCP destination_port=11434")
+                  else:
+                      etag = sl_response.headers.get("etag") or sl_response.headers.get("ETag")
+                      if not etag:
+                          raise RuntimeError("security list response omitted ETag; refusing an unguarded update")
+                      models = oci.core.models
+                      private_rule = models.IngressSecurityRule(
+                          protocol="6",
+                          source=EXPECTED[web.display_name] + "/32",
+                          source_type="CIDR_BLOCK",
+                          is_stateless=False,
+                          tcp_options=models.TcpOptions(
+                              destination_port_range=models.PortRange(min=11434, max=11434)))
+                      update = models.UpdateSecurityListDetails(
+                          ingress_security_rules=current_rules + [private_rule])
+                      network.update_security_list(sl.id, update, if_match=etag)
+                      log("AI_PRIVATE_RULE_ADDED source=10.0.0.106/32 protocol=TCP destination_port=11434")
+                  verified = network.get_security_list(sl.id).data
+                  if not any(port_matches(r) and source_covers(r, EXPECTED[web.display_name])
+                             for r in (verified.ingress_security_rules or [])):
+                      raise RuntimeError("private JH2 allowlist did not verify after update")
+                  log("AI_PRIVATE_RULE_VERIFIED source=10.0.0.106/32 protocol=TCP destination_port=11434")
+                  return
 
               guest_script = """set -u
           echo AI_GUEST_COMMAND_REACHED
