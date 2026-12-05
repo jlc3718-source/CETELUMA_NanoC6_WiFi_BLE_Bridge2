@@ -18,7 +18,7 @@ export function gemmaInference(task){
 // explicit end-to-end deadline instead. Stream tokens so the server can
 // report progress and aggregate its native response for existing adapters.
 function nativeGemma(url,body){
- if(url.protocol!=='http:'||!['127.0.0.1','localhost'].includes(url.hostname)||url.port!=='11434')throw Error('MiniCPM endpoint must be local Ollama');
+ if(url.protocol!=='http:'||url.hostname!=='172.18.0.1'||url.port!=='11434')throw Error('MiniCPM endpoint must use the private JH2 bridge');
  return new Promise((resolve,reject)=>{
   const payload=JSON.stringify({...body,stream:true});
   const abort=AbortSignal.timeout(5*60*1000);
