@@ -224,6 +224,44 @@ jobs:
           echo GITHUB_SOURCE_CANDIDATE_COMPILED
           node --test "$P/autonomous.test.mjs"
           echo AUTONOMOUS_TEST_SUITE_PASS
+          python3 - <<'PY'
+          # Generate a real two-frame 1x1 GIF with differing palette indices.
+          import os,pathlib,struct
+          def frame(c):
+              return b'\x21\xf9\x04\x00\x0a\x00\x00\x00\x2c'+struct.pack('<HHHHB',0,0,1,1,0)+b'\x02\x02'+bytes([4|(c<<3)|(5<<6)&255,1])+b'\x00'
+          gif=b'GIF89a'+struct.pack('<HHBBB',1,1,0x80,0,0)+b'\x00\x00\x00\xff\x00\x00'+frame(0)+frame(1)+b'\x3b'
+          (pathlib.Path(os.environ['P'])/'import-test.gif').write_bytes(gif)
+          PY
+          cat > "$P/import-recovery.test.mjs" <<'NODE'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {DatabaseSync} from 'node:sqlite';
+          import {createLicensedPackImporter} from './ai_home_gateway_adapter.mjs';
+          const db=new DatabaseSync(':memory:');
+          const gif=readFileSync(new URL('./import-test.gif',import.meta.url));
+          let art={name:'Christmas tree',gif,license:'CC BY-SA 4.0',author:'Test artist',url:'https://commons.wikimedia.org/wiki/File:Test.gif'};
+          const {packs,importPack}=createLicensedPackImporter({db,search:async()=>art});
+          const pack=packs.find(p=>p.category==='Christmas');
+          const plan={event:'Christmas season',subject:'Christmas tree'};
+          const one=await importPack(pack,plan);
+          assert.equal(one.imported,true);
+          const two=await importPack(pack,plan);
+          assert.equal(two.imported,false);assert.equal(one.sha256,two.sha256);
+          const row=db.prepare('SELECT * FROM ai_home_imported_art').get();
+          assert.equal(row.license,art.license);assert.equal(row.author,art.author);assert.equal(row.source_url,art.url);
+          assert.equal(db.prepare('SELECT count(*) n FROM ai_home_imported_art').get().n,1);
+          assert.equal(await importPack(pack,plan,()=>false),null);
+          art={...art,name:'Happy Mother’s Day'};
+          assert.equal(await importPack(pack,plan),null);
+          art={...art,name:'Christmas tree',license:'All rights reserved'};
+          await assert.rejects(importPack(pack,plan),/license/);
+          art={...art,license:'CC BY-SA 4.0',url:'https://invalid.example/test.gif'};
+          await assert.rejects(importPack(pack,plan),/attribution URL/);
+          db.close();
+          console.log('LICENSED_ART_IMPORT_TEST_PASS');
+          NODE
+          node --no-warnings=ExperimentalWarning "$P/import-recovery.test.mjs"
+          rm "$P/import-test.gif"
           cd "$P"
           tar -czf "$RUNNER_TEMP/jh2-github-candidate.tgz" --exclude=node_modules --exclude=.git --exclude=data --exclude='*.env' .
       - uses: actions/upload-artifact@v4
