@@ -1,1 +1,1 @@
-Build and publish Anderson Home v3.1.114 — New Lighting graphical native effect interface, APK scene library, independent native speed and per-LED previews.
+Rebuild v3.1.114 after restoring explicit legacy speed regression contract; signed publication after validation.
