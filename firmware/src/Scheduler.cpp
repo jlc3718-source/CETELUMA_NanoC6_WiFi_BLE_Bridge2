@@ -7,7 +7,8 @@ extern bool eventAllowedInActiveSchedule(size_t i);
 
 static constexpr double ANDERSON_LATITUDE_DEG=42.0529; // ZIP 14738 (Frewsburg, NY) center
 static constexpr double ANDERSON_LONGITUDE_DEG=-79.0576;
-static constexpr double CIVIL_DAWN_ZENITH_DEG=96.0;
+static constexpr double SUNRISE_SUNSET_ZENITH_DEG=90.833;
+static constexpr int SOLAR_LIGHTING_OFFSET_MINUTES=15;
 static constexpr double RAD_PER_DEG=3.14159265358979323846/180.0;
 static constexpr size_t MAX_ACTIVE_TIER_EVENTS=64;
 
@@ -24,6 +25,8 @@ static int localUtcOffsetMinutes(const tm& l){
 }
 static bool localLeapYear(int y){return (y%4==0&&y%100!=0)||y%400==0;}
 static int localDaysInMonth(int y,int m){static const uint8_t days[]={31,28,31,30,31,30,31,31,30,31,30,31};return m==2?days[1]+(localLeapYear(y)?1:0):days[m-1];}
+// Existing dusk/dawn API names are retained for settings compatibility;
+// automatic lighting now uses sunset minus 15 and sunrise plus 15 minutes.
 static uint16_t civilSolarEventMinutes(const tm& l,bool dawn){
   const int year=l.tm_year+1900,yday=l.tm_yday,offset=localUtcOffsetMinutes(l);
   struct SolarCache{int year=-1,yday=-1,offset=99999;uint16_t minutes=0;};
@@ -33,11 +36,11 @@ static uint16_t civilSolarEventMinutes(const tm& l,bool dawn){
   const int n=l.tm_yday+1;const double lngHour=ANDERSON_LONGITUDE_DEG/15.0,approxHour=dawn?6.0:18.0,t=n+((approxHour-lngHour)/24.0),M=0.9856*t-3.289;
   double L=normalizeDegrees(M+1.916*sin(M*RAD_PER_DEG)+0.020*sin(2.0*M*RAD_PER_DEG)+282.634),RA=normalizeDegrees(atan(0.91764*tan(L*RAD_PER_DEG))/RAD_PER_DEG);
   const double lq=floor(L/90.0)*90.0,rq=floor(RA/90.0)*90.0;RA=(RA+(lq-rq))/15.0;
-  const double sd=0.39782*sin(L*RAD_PER_DEG),cd=cos(asin(sd)),ch=(cos(CIVIL_DAWN_ZENITH_DEG*RAD_PER_DEG)-sd*sin(ANDERSON_LATITUDE_DEG*RAD_PER_DEG))/(cd*cos(ANDERSON_LATITUDE_DEG*RAD_PER_DEG));
+  const double sd=0.39782*sin(L*RAD_PER_DEG),cd=cos(asin(sd)),ch=(cos(SUNRISE_SUNSET_ZENITH_DEG*RAD_PER_DEG)-sd*sin(ANDERSON_LATITUDE_DEG*RAD_PER_DEG))/(cd*cos(ANDERSON_LATITUDE_DEG*RAD_PER_DEG));
   uint16_t minutes=dawn?360:18*60;
   if(ch<=1.0&&ch>=-1.0){
     const double hDeg=dawn?360.0-(acos(ch)/RAD_PER_DEG):(acos(ch)/RAD_PER_DEG),H=hDeg/15.0,lh=normalizeHours(H+RA-(0.06571*t)-6.622-lngHour+(offset/60.0));
-    int m=(int)lround(lh*60.0);if(m>=1440)m-=1440;if(m<0)m+=1440;minutes=(uint16_t)m;
+    int m=(int)lround(lh*60.0)+(dawn?SOLAR_LIGHTING_OFFSET_MINUTES:-SOLAR_LIGHTING_OFFSET_MINUTES);if(m>=1440)m-=1440;if(m<0)m+=1440;minutes=(uint16_t)m;
   }
   c.year=year;c.yday=yday;c.offset=offset;c.minutes=minutes;return minutes;
 }
