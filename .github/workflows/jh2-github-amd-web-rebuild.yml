@@ -88,6 +88,23 @@ jobs:
                           assert new.count(old)==1, 'Navigation source changed: '+old
                           new=new.replace(old,replacement,1)
                       assert new.count('"ai-home":')==4
+                  elif fn=='core':
+                      # The GitHub TypeScript baseline predates the temporary Halloween test.
+                      # Adapt the AI authority patch to the actual scheduler without inventing that test.
+                      assert text.count('const active = resolved[name];')==1
+                      assert text.count('const scene = active ? active.scene : (cal ? cal.scene : offScene());')==1
+                      script=source.read_text()
+                      pairs=[
+                          ("s=replace(s,'const active = resolved[name], testHalloween = !active && cal?.id === TEST_HALLOWEEN_EVENT_ID;','const active = resolved[name], testHalloween = !aiAuthority.enabled && !active && cal?.id === TEST_HALLOWEEN_EVENT_ID;')","assert s.count('const active = resolved[name];')==1"),
+                          ("s=replace(s,'const scene = testHalloween\\n','const scene = aiAuthority.enabled ? aiScene : testHalloween\\n')","s=replace(s,'const scene = active ? active.scene : (cal ? cal.scene : offScene());','const scene = aiAuthority.enabled ? aiScene : (active ? active.scene : (cal ? cal.scene : offScene()));')")]
+                      for old,replacement in pairs:
+                          assert script.count(old)==1
+                          script=script.replace(old,replacement,1)
+                      tree=ast.parse(script)
+                      scope={'p':p}
+                      exec(compile(ast.Module(body=[n for n in tree.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef))],type_ignores=[]),str(source),'exec'),scope)
+                      new=scope['core'](text)
+                      assert 'aiHomeAuthority()' in new and '"/api/ai-home-authority"' in new
                   else:
                       new=ns[fn](text)
                   f.write_text(new)
