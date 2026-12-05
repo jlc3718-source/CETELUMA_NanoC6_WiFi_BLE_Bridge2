@@ -156,7 +156,22 @@ jobs:
               for n in ['callLightingAi','aiPreviewGeneration','aiPreviewActiveGeneration','overrideAiPreviewBrightness','stopAiPreviewBrightness','aiState','verifyCloudflareAi','AI_SYSTEM','AI_SCHEMA']:
                   if re.search(r'\b'+n+r'\b',s):raise RuntimeError('Remaining retired reference '+n)
           f.write_text(s)
-          assert 'data-tab="ai"' not in (p/'web/anderson_home.html').read_text()
+          # The historical cleanup was conditional on the old AI page existing.
+          # Remove an orphaned legacy tab independently, but do not remove AI Home.
+          from html.parser import HTMLParser
+          f=p/'web/anderson_home.html';s=f.read_text()
+          s,n=re.subn(r'<button\b(?=[^>]*\bdata-tab\s*=\s*["\x27]ai["\x27])[^>]*>.*?</button\s*>','',s,flags=re.I|re.S)
+          f.write_text(s)
+          class Tabs(HTMLParser):
+              def __init__(self):
+                  super().__init__();self.old=0;self.new=0
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if a.get('data-tab')=='ai' or a.get('data-page')=='ai':self.old+=1
+                  if a.get('id')=='aihToggle':self.new+=1
+          tabs=Tabs();tabs.feed(s)
+          print('LEGACY_ORPHAN_TAB_REMOVED',n,'LEGACY_ELEMENT_COUNT',tabs.old,'AI_HOME_SWITCH_COUNT',tabs.new,flush=True)
+          assert tabs.old==0 and tabs.new==1,'legacy tab/page or AI Home switch validation'
           assert 'aihToggle' in (p/'web/anderson_home.html').read_text()
           assert 'async function callLightingAi(message)' not in (p/'server.mjs').read_text()
           print('LEGACY_EUFY_WEB_RETIREMENT_STAGED',flush=True)
@@ -229,7 +244,8 @@ jobs:
             const headers={cookie,'content-type':'application/json'};
             const html=await req(18081,'/',{headers});assert.equal(html.status,200,'dashboard HTTP');const markup=await html.text();assert.ok(markup.includes('aihToggle'),'dashboard native AI toggle');
             console.log('ISOLATED_BROWSER_AUTH_PASS');
-            assert.ok(!markup.includes('data-tab="ai"'),'legacy Eufy AI tab retired');
+            const visibleTags=markup.replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi,'').replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi,'');
+            assert.ok(!/<[a-z][^>]*\bdata-(?:tab|page)\s*=\s*["']ai["'][^>]*>/i.test(visibleTags),'legacy Eufy AI tab retired');
             console.log('ISOLATED_NATIVE_DASHBOARD_PASS');
             for(const path of ['/ai-home.js','/v3_mockup.js','/curtain.js','/curtain_converter.html','/curtain_ai_animation.html'])assert.equal((await req(18081,path,{headers})).status,200,path);
             console.log('ISOLATED_AI_STATUS_BEGIN');
