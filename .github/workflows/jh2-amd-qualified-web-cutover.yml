@@ -114,15 +114,38 @@ jobs:
                   env=dict(x.split('=',1) for x in i['Config']['Env'] if '=' in x)
                   assert env.get('JH2_ENABLE_AI_RECOVERY_TICK','0')!='1','Separate AI tick must remain disabled for website-only deployment'
               mounts[name]=pathlib.Path(next(x['Source'] for x in i['Mounts'] if x['Destination']=='/data'))/filename
-          def healthy(port,seconds=60):
+          # Health checks must use the actual container network rather than assume a published host port.
+          def healthy(port,seconds=60,required=True):
+              name={8080:'jason-home',8081:'jason-home-2-web'}[port]
               until=time.monotonic()+seconds
               while time.monotonic()<until:
                   try:
-                      with urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/api/health',timeout=4) as r:
-                          if r.status==200:return
-                  except Exception:time.sleep(1)
-              raise RuntimeError('Health timeout '+str(port))
-          for p in (8080,8081):healthy(p,10)
+                      with urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/api/health',timeout=3) as r:
+                          if r.status==200:
+                              say('CUTOVER_HEALTH_HOST_PASS',name,port);return True
+                  except Exception:pass
+                  try:
+                      result=d('exec',name,'node','-e',"fetch('http://127.0.0.1:"+str(port)+"/api/health',{signal:AbortSignal.timeout(4000)}).then(r=>{console.log(r.status);if(r.status!==200)process.exit(1)}).catch(()=>process.exit(2))",timeout=9)
+                      if result.strip()=='200':
+                          say('CUTOVER_HEALTH_CONTAINER_PASS',name,port);return True
+                  except Exception:pass
+                  time.sleep(1)
+              say('CUTOVER_HEALTH_FAILED',name,port)
+              if required:raise RuntimeError('Health timeout '+str(port))
+              return False
+          # Diagnose both old services independently. No health timeout may skip backups.
+          old_health={p:healthy(p,15,required=False) for p in (8080,8081)}
+          for name,_,_ in names:
+              i=json.loads(d('inspect',name))[0]
+              state=i['State'];say('CUTOVER_PREEXISTING_STATE',name,state['Status'],'restartCount',i.get('RestartCount',0),'oom',state.get('OOMKilled',False))
+              say('CUTOVER_PUBLISHED_PORTS',name,','.join(sorted((i.get('NetworkSettings',{}).get('Ports') or {}).keys())))
+              logs=subprocess.run(['sudo','-n','docker','logs','--tail','100',name],capture_output=True,text=True,timeout=10)
+              safe=sorted(set(re.findall(r'\\b(?:ERR_[A-Z_]+|SQLITE_[A-Z_]+|EADDRINUSE|ECONNREFUSED|ENOMEM|EACCES|ETIMEDOUT|ReferenceError|TypeError|SyntaxError)\\b',logs.stdout+' '+logs.stderr)))
+              say('CUTOVER_PREEXISTING_DIAGNOSTICS',name,','.join(safe) or 'none')
+          # A failed old health probe must not prevent restoring a previously accepted repair.
+          # Require both containers to be running and preserve complete apps and checked DBs first.
+          assert all(d('inspect','-f','{{.State.Running}}',name)=='true' for name,_,_ in names)
+          say('CUTOVER_PREEXISTING_HEALTH',json.dumps(old_health))
           rollback=stage/('production-rollback-'+str(time.time_ns()))
           rollback.mkdir(mode=0o700)
           copydb=r"""
@@ -235,9 +258,10 @@ jobs:
                       for name,filename,_ in names:
                           subprocess.run(['sudo','-n','python3','-c',restore,str(rollback/filename),str(mounts[name])],check=True,capture_output=True,timeout=180)
                           say('CUTOVER_ROLLBACK_DATABASE_RESTORED',name)
-                  d('start','jason-home');healthy(8080)
-                  d('start','jason-home-2-web');healthy(8081)
-                  say('CUTOVER_ROLLBACK_HEALTH_PASS')
+                  d('start','jason-home')
+                  d('start','jason-home-2-web')
+                  restored={p:healthy(p,30,required=old_health[p]) for p in (8080,8081)}
+                  say('CUTOVER_ROLLBACK_PREEXISTING_HEALTH_RESTORED',json.dumps(restored))
               raise
 
           '''
