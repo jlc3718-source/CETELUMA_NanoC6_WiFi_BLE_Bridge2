@@ -102,12 +102,12 @@ jobs:
           import assert from 'node:assert/strict';
           import {spawn} from 'node:child_process';
           const token='isolated-cutover-test-only';
-          const env={PATH:process.env.PATH,HOME:'/tmp',NODE_ENV:'production',PORT:'18080',JASON_HOME_API_TOKEN:token,JASON_HOME_DB:'/testdata/jason-home.sqlite',JH2_PORT:'18081',JH2_DATA_DIR:'/testdata',JH2_UPSTREAM_URL:'http://127.0.0.1:18080',JH2_UPSTREAM_TOKEN:token,JH2_LOCAL_AI_URL:'http://127.0.0.1:11434',JH2_ENABLE_AI_RECOVERY_TICK:'0'};
+          const env={PATH:process.env.PATH,HOME:'/tmp',NODE_ENV:'production',PORT:'18080',JASON_HOME_API_TOKEN:token,EUFY_EMAIL:'isolated-test@example.invalid',EUFY_PASSWORD:'isolated-placeholder-not-a-credential',JASON_HOME_DB:'/testdata/jason-home.sqlite',JH2_PORT:'18081',JH2_DATA_DIR:'/testdata',JH2_UPSTREAM_URL:'http://127.0.0.1:18080',JH2_UPSTREAM_TOKEN:token,JH2_LOCAL_AI_URL:'http://127.0.0.1:11434',JH2_ENABLE_AI_RECOVERY_TICK:'0'};
           const children=[];
           const start=path=>{
             const p=spawn(process.execPath,['--no-warnings=ExperimentalWarning',path],{env,stdio:['ignore','ignore','pipe']});
-            p.stderr.on('data',v=>{const classes=String(v).match(/\b(?:SQLITE_[A-Z_]+|ERR_[A-Z_]+|ReferenceError|TypeError|SyntaxError|ENOENT|EACCES|ECONNREFUSED)\b/g)||[];if(classes.length)console.log('ISOLATED_ERROR_CLASSES',classes.join(','))});
-            children.push(p);return p;
+            p.stderr.on('data',v=>{const classes=String(v).match(/\b(?:SQLITE_[A-Z_]+|ERR_[A-Z_]+|ReferenceError|TypeError|SyntaxError|ENOENT|EACCES|ECONNREFUSED)\b/g)||[];if(classes.length)console.log('ISOLATED_ERROR_CLASSES',path,classes.join(','));if(String(v).includes('EUFY_EMAIL and EUFY_PASSWORD are required'))console.log('ISOLATED_CORE_REQUIRED_ENV_MISSING');});
+            p.on('exit',(code,signal)=>console.log('ISOLATED_CHILD_EXIT',path,code,signal));children.push(p);return p;
           };
           const req=(port,path,opt={})=>fetch('http://127.0.0.1:'+port+path,{...opt,signal:AbortSignal.timeout(12000)});
           const wait=async(port,child)=>{for(let i=0;i<40;i++){if(child.exitCode!==null)throw Error('Server exited '+port);try{if((await req(port,'/api/health')).ok)return}catch{}await new Promise(r=>setTimeout(r,500))}throw Error('Health timeout '+port)};
