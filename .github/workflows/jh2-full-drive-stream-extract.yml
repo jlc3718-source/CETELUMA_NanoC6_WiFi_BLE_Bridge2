@@ -23,25 +23,39 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends rclone zstd >/dev/null
           python - <<'PY'
-          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          import datetime, hashlib, json, os, pathlib, re, shutil, subprocess, tarfile, tempfile
           from cryptography.hazmat.primitives import serialization
           import oci
           from oci.pagination import list_call_get_all_results as all_pages
-          from oci.exceptions import ServiceError
-
+          
           NAMES = ("Jason-Home-2-AMD-Temporary",)
           SHAPE = "VM.Standard.E2.1.Micro"
           REGION = "us-ashburn-1"
-          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          SOURCE_FOLDER = "1xHCrx7YFtfO2HKggN9NMGVVKBMIJ6Ast"
+          DEST_FOLDER = "1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1"
+          RESERVED = ("__jh2_archive_conflicts__", "__jh2_stage__", "__jh2_progress__", "__jh2_manifests__", "__jh2_summaries__", "__jh2_probe__")
+          STATE = {"operation":"starting","members":0,"regular_files":0,"uploaded_files":0,"matched_existing":0,"conflict_files":0,"verified_files":0,"verified_bytes":0,"directories":0,"special":0,"conflict_directories":0,"checkpoints":0}
+          
           def log(msg):
               print(msg, flush=True)
-          def safe_call(fn, *args, **kwargs):
-              return fn(*args, **kwargs)
+          
+          def error_category(raw):
+              s = str(raw).lower()
+              if any(x in s for x in ("403", "forbidden", "permission", "insufficient scope")): return "permission"
+              if any(x in s for x in ("404", "not found", "does not exist", "directory not found")): return "not-found"
+              if any(x in s for x in ("429", "rate limit", "quota exceeded", "user rate limit")): return "rate-limit-or-quota"
+              if any(x in s for x in ("no space left", "disk full", "insufficient storage")): return "storage"
+              if any(x in s for x in ("timed out", "timeout", "deadline exceeded")): return "timeout"
+              if any(x in s for x in ("hash mismatch", "checksum", "digest mismatch")): return "checksum-mismatch"
+              if any(x in s for x in ("bad session key", "decryption failed", "no valid openpgp", "unexpected eof", "zstd")): return "archive-stream"
+              if any(x in s for x in ("connection reset", "network", "tls", "connection refused")): return "network"
+              return "unspecified"
+          
           def main():
               conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              write_config = os.environ["WRITE_CONFIG"]
+              ssh_key = os.environ["OCI_REBUILD_SSH_KEY"]
               conf["region"] = REGION
-              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
-              # Reconstruct the identifier when the original Cloud Shell command left it blank.
               if not conf.get("fingerprint"):
                   private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
                   der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
@@ -49,137 +63,438 @@ jobs:
                   del private_key
               oci.config.validate_config(conf)
               compartment = conf["tenancy"]
-              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10,25))
               compute = oci.core.ComputeClient(conf, **options)
-              block = oci.core.BlockstorageClient(conf, **options)
               network = oci.core.VirtualNetworkClient(conf, **options)
-              identity = oci.identity.IdentityClient(conf, **options)
-              limits = oci.limits.LimitsClient(conf, **options)
               matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
               if len(matches) != 1:
-                  raise RuntimeError("AMD target unavailable")
-              x=matches[0]
-              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
-              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
-              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+                  raise RuntimeError("target-instance-unavailable")
+              instance = matches[0]
+              vnics = all_pages(compute.list_vnic_attachments, compartment, instance_id=instance.id).data
+              ip = next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip), None)
+              if ip != "141.148.12.165":
+                  raise RuntimeError("target-address-mismatch")
+          
+              run_id = os.environ["GITHUB_RUN_ID"]
+              attempt = os.environ.get("GITHUB_RUN_ATTEMPT","1")
               with tempfile.TemporaryDirectory() as tmp:
-                  key=os.path.join(tmp,"key")
-                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  key = os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(ssh_key.rstrip()+"\n")
                   os.chmod(key,0o600)
-                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
-                  import pathlib,tarfile,collections,re
+                  ssh = ["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
                   os.umask(0o077)
-                  cfg=os.path.join(tmp,"read.conf")
-                  pw=os.path.join(tmp,"passphrase")
-                  wc=os.path.join(tmp,"write.conf")
-                  with open(wc,"w") as out:out.write(os.environ["WRITE_CONFIG"])
-                  del os.environ["WRITE_CONFIG"]
+                  cfg = os.path.join(tmp,"read.conf")
+                  pw = os.path.join(tmp,"passphrase")
+                  wc = os.path.join(tmp,"write.conf")
+                  with open(wc,"w") as out: out.write(write_config)
                   for dst,src in [(cfg,"jh2-restore/transfer-private/jh2-migration-recovery/readonly.conf"),(pw,"jh2-restore/transfer-private/jh2-migration-20261204.key")]:
                       with open(dst,"wb") as out:
-                          if subprocess.run(cmd+["cat "+src],stdout=out,stderr=subprocess.DEVNULL,timeout=60).returncode:raise RuntimeError("Backup access unavailable")
-                  env=dict(os.environ,HOME=tmp,GNUPGHOME=os.path.join(tmp,"gnupg"))
+                          if subprocess.run(ssh+["cat "+src],stdout=out,stderr=subprocess.DEVNULL,timeout=60).returncode:
+                              raise RuntimeError("backup-access-unavailable")
+                  del conf, write_config, ssh_key
+                  for name in ("WRITE_CONFIG","OCI_REBUILD_CONFIG","OCI_REBUILD_SSH_KEY"):
+                      os.environ.pop(name,None)
+                  env = dict(os.environ,HOME=tmp,GNUPGHOME=os.path.join(tmp,"gnupg"))
                   os.mkdir(env["GNUPGHOME"],0o700)
-                  reader=["rclone","--config",cfg,"--drive-root-folder-id","1xHCrx7YFtfO2HKggN9NMGVVKBMIJ6Ast"]
-                  writer=["rclone","--config",wc,"--drive-root-folder-id","1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1"]
-                  remote="jh2-write:"
+                  reader = ["rclone","--config",cfg,"--drive-root-folder-id",SOURCE_FOLDER]
+                  writer = ["rclone","--config",wc,"--drive-root-folder-id",DEST_FOLDER]
+                  remote = "jh2-write:"
+          
                   def check(args,**kw):
-                      r=subprocess.run(writer+args,env=env,capture_output=True,**kw)
-                      if r.returncode:raise RuntimeError("Drive destination operation failed")
+                      STATE["operation"] = str(args[0]) if args else "command"
+                      r = subprocess.run(writer+args,env=env,capture_output=True,**kw)
+                      if r.returncode:
+                          raise RuntimeError("drive-"+STATE["operation"]+"-"+error_category(r.stderr.decode(errors="replace")))
                       return r.stdout
-                  probe=b"Private backup extraction write verification\n"
-                  check(["rcat",remote+".write-probe-"+os.environ["GITHUB_RUN_ID"],"--size",str(len(probe))],input=probe,timeout=90)
-                  assert check(["cat",remote+".write-probe-"+os.environ["GITHUB_RUN_ID"]],timeout=90)==probe
-                  check(["deletefile",remote+".write-probe-"+os.environ["GITHUB_RUN_ID"]],timeout=90)
-                  log("FULL_EXTRACTION_AUTHORIZATION_PASS")
-                  # Stream archive bytes through decryption and decompression. Use
-                  # bounded batches of small regular files to avoid per-file process
-                  # and request overhead. Large regular files are uploaded directly.
-                  # Linux-only metadata is retained in a manifest, not recreated as
-                  # privileged objects in Drive. Never follow archive symlinks.
-                  work=pathlib.Path(tmp)/"batch";work.mkdir()
-                  manifest=pathlib.Path(tmp)/"manifest.jsonl"
-                  batch_files=0;batch_bytes=0;files=0;total=0;members=0;special=0;verified_files=0;verified_bytes=0
-                  directories=set()
+          
+                  def remote_stat(path):
+                      STATE["operation"] = "stat"
+                      r = subprocess.run(writer+["lsjson",remote+path,"--stat","--hash","--hash-type","MD5"],env=env,capture_output=True,timeout=120)
+                      if r.returncode:
+                          category = error_category(r.stderr.decode(errors="replace"))
+                          if category == "not-found": return None
+                          raise RuntimeError("drive-stat-"+category)
+                      try: return json.loads(r.stdout)
+                      except Exception: raise RuntimeError("drive-stat-invalid-response")
+          
+                  def is_file(obj):
+                      return bool(obj) and not obj.get("IsDir",False)
+          
+                  def matches_hash(obj,size,md5):
+                      if not is_file(obj) or obj.get("ambiguous"): return False
+                      try: remote_size = int(obj.get("Size",-1))
+                      except Exception: return False
+                      remote_md5 = str((obj.get("Hashes") or {}).get("MD5","")).lower()
+                      return remote_size == int(size) and remote_md5 == str(md5).lower()
+          
+                  def inventory():
+                      STATE["operation"] = "destination-inventory"
+                      raw = check(["lsjson",remote,"--recursive","--hash","--hash-type","MD5"],timeout=7200)
+                      items = json.loads(raw)
+                      result = {}
+                      for item in items:
+                          path = str(item.get("Path") or item.get("Name") or "").strip("/")
+                          if not path: continue
+                          if path in result:
+                              item["ambiguous"] = True
+                              result[path]["ambiguous"] = True
+                          result[path] = item
+                      return result
+          
+                  existing = inventory()
+                  log("DESTINATION_INVENTORY_READY objects="+str(len(existing)))
+                  probe_path = "__jh2_probe__/run-"+run_id+"-attempt-"+attempt+"/write-probe.txt"
+                  probe = b"Private backup extraction write verification\n"
+                  check(["rcat",remote+probe_path,"--size",str(len(probe))],input=probe,timeout=90)
+                  if check(["cat",remote+probe_path],timeout=90) != probe:
+                      raise RuntimeError("drive-write-probe-mismatch")
+                  check(["deletefile",remote+probe_path],timeout=90)
+          
+                  batch_dir = pathlib.Path(tmp)/"batch"
+                  batch_dir.mkdir()
+                  manifest = pathlib.Path(tmp)/"manifest.jsonl"
+                  batch_entries = []
+                  batch_targets = set()
+                  batch_bytes = 0
+                  dir_conflicts = set()
+                  index = open(manifest,"w",encoding="utf-8")
+                  archive_err_path = os.path.join(tmp,"pipeline-errors")
+                  err = open(archive_err_path,"wb")
+                  p1 = p2 = p3 = None
+          
+                  def parent_file_conflict(path):
+                      parts = pathlib.PurePosixPath(path).parts
+                      for i in range(1,len(parts)):
+                          parent = "/".join(parts[:i])
+                          if parent in dir_conflicts: return True
+                          obj = existing.get(parent)
+                          if obj and not obj.get("IsDir",False): return True
+                      return False
+          
+                  def conflict_path(path,sha,size,md5):
+                      base = "__jh2_archive_conflicts__/sha256-"+sha+"/"+path
+                      obj = existing.get(base)
+                      if obj and matches_hash(obj,size,md5): return base,True
+                      if obj:
+                          base = base+".run-"+run_id+"-attempt-"+attempt
+                          suffix = 0
+                          while base in existing:
+                              suffix += 1
+                              base = "__jh2_archive_conflicts__/sha256-"+sha+"/"+path+".run-"+run_id+"-attempt-"+attempt+"-"+str(suffix)
+                      return base,False
+          
+                  def select_target(path,size,md5,sha):
+                      blocked = parent_file_conflict(path)
+                      obj = existing.get(path)
+                      if not blocked and matches_hash(obj,size,md5):
+                          return path,"already_present_verified"
+                      if not blocked and obj is None:
+                          return path,"extract_to_original"
+                      target,already = conflict_path(path,sha,size,md5)
+                      if already: return target,"already_present_conflict_copy"
+                      return target,"extract_to_conflict"
+          
+                  def add_file_to_inventory(path,size,md5):
+                      existing[path] = {"Path":path,"Name":pathlib.PurePosixPath(path).name,"Size":int(size),"IsDir":False,"Hashes":{"MD5":md5.lower()}}
+          
+                  def ensure_dirs(path):
+                      parts = pathlib.PurePosixPath(path).parts
+                      for i in range(1,len(parts)):
+                          parent = "/".join(parts[:i])
+                          obj = existing.get(parent)
+                          if obj and not obj.get("IsDir",False):
+                              raise RuntimeError("destination-parent-file-conflict")
+                          if parent in dir_conflicts:
+                              raise RuntimeError("destination-directory-conflict")
+                          if not obj:
+                              check(["mkdir",remote+parent],timeout=120)
+                              existing[parent] = {"Path":parent,"Name":pathlib.PurePosixPath(parent).name,"IsDir":True}
+          
+                  def publish_checkpoint():
+                      STATE["checkpoints"] += 1
+                      progress = json.dumps({"run":run_id,"attempt":attempt,"verified_files":STATE["verified_files"],"uploaded_files":STATE["uploaded_files"],"matched_existing_files":STATE["matched_existing"],"conflict_files":STATE["conflict_files"],"verified_uncompressed_bytes":STATE["verified_bytes"],"archive_members_seen":STATE["members"],"state":"running","utc":datetime.datetime.now(datetime.timezone.utc).isoformat()},separators=(",",":"))
+                      cp = "__jh2_progress__/run-"+run_id+"-attempt-"+attempt+"/checkpoint-"+str(STATE["checkpoints"]).zfill(6)+"-member-"+str(STATE["members"]).zfill(10)+".json"
+                      encoded = progress.encode()
+                      check(["rcat",remote+cp,"--size",str(len(encoded))],input=encoded,timeout=180)
+                      log("EXTRACTION_CHECKPOINT members="+str(STATE["members"])+" verified_files="+str(STATE["verified_files"])+" uploaded="+str(STATE["uploaded_files"])+" matched_existing="+str(STATE["matched_existing"])+" conflicts="+str(STATE["conflict_files"])+" bytes="+str(STATE["verified_bytes"]))
+          
+                  def checkpoint_if_needed(force=False):
+                      if force or STATE["verified_files"]-STATE.get("checkpoint_files",0)>=250 or STATE["verified_bytes"]-STATE.get("checkpoint_bytes",0)>=512*1024*1024:
+                          publish_checkpoint()
+                          STATE["checkpoint_files"] = STATE["verified_files"]
+                          STATE["checkpoint_bytes"] = STATE["verified_bytes"]
+          
                   def flush_batch():
-                      nonlocal batch_files,batch_bytes,verified_files,verified_bytes
-                      if not batch_files:return
-                      # rclone copy compares existing objects by checksum and verifies uploaded MD5.
-                      # Avoid a second recursive listing of the entire destination per batch.
-                      check(["copy",str(work),remote,"--transfers","16","--checkers","24","--checksum","--no-traverse","--retries","8","--low-level-retries","20","--drive-chunk-size","16M","--contimeout","30s","--timeout","5m"],timeout=7200)
-                      verified_files=files;verified_bytes=total
-                      progress=json.dumps({"run":os.environ["GITHUB_RUN_ID"],"verified_files":verified_files,"verified_uncompressed_bytes":verified_bytes,"archive_members_seen":members,"state":"running","utc":datetime.datetime.now(datetime.timezone.utc).isoformat()})
-                      check(["rcat",remote+".jh2-extraction-progress.json","--size",str(len(progress.encode()))],input=progress.encode(),timeout=180)
-                      import shutil
-                      shutil.rmtree(work);work.mkdir()
-                      batch_files=0;batch_bytes=0
-                      log("EXTRACTION_VERIFIED_FILES "+str(files)+" bytes="+str(total))
-                  err=open(os.path.join(tmp,"pipeline-errors"),"wb")
-                  p1=subprocess.Popen(reader+["cat","jh2-readonly:jh2-filesystem-20261204.tar.zst.gpg","--stats","30s","--stats-one-line","--stats-log-level","NOTICE"],stdout=subprocess.PIPE,stderr=err,env=env)
-                  p2=subprocess.Popen(["gpg","--batch","--pinentry-mode","loopback","--passphrase-file",pw,"--decrypt"],stdin=p1.stdout,stdout=subprocess.PIPE,stderr=err,env=env);p1.stdout.close()
-                  p3=subprocess.Popen(["zstd","-dc"],stdin=p2.stdout,stdout=subprocess.PIPE,stderr=err,env=env);p2.stdout.close()
-                  log("FULL_EXTRACTION_STREAM_STARTED")
-                  import shutil
-                  try:
-                      with open(manifest,"w") as index,tarfile.open(fileobj=p3.stdout,mode="r|") as tf:
-                          for m in tf:
-                              p=pathlib.PurePosixPath(m.name)
-                              if p.is_absolute() or ".." in p.parts:raise RuntimeError("Unsafe archive pathname")
-                              path=p.as_posix()
-                              if path==".":continue
-                              if path.startswith(".jh2-extraction-manifest") or path.startswith(".jh2-extraction-complete") or path.startswith(".jh2-extraction-progress"):raise RuntimeError("Reserved archive pathname")
-                              members+=1
-                              meta={"path":path,"type":m.type.decode("ascii","replace"),"size":m.size,"mode":m.mode,"uid":m.uid,"gid":m.gid,"mtime":m.mtime,"link":m.linkname,"pax":m.pax_headers}
-                              if m.isfile():
-                                  if m.size>256*1024*1024:
-                                      flush_batch()
-                                      md5=hashlib.md5(usedforsecurity=False)
-                                      with tf.extractfile(m) as src:
-                                          upload=subprocess.Popen(writer+["rcat",remote+path,"--size",str(m.size),"--drive-chunk-size","16M","--retries","1"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=err,env=env)
-                                          while True:
-                                              b=src.read(4*1024*1024)
-                                              if not b:break
-                                              md5.update(b);upload.stdin.write(b)
-                                          upload.stdin.close()
-                                          if upload.wait(timeout=7200):raise RuntimeError("Large file upload failed")
-                                      info=json.loads(check(["lsjson",remote+path,"--stat","--hash"],timeout=120))
-                                      if info["Size"]!=m.size or info.get("Hashes",{}).get("MD5","").lower()!=md5.hexdigest():raise RuntimeError("Large file hash mismatch")
-                                      meta["md5"]=md5.hexdigest();files+=1;total+=m.size
-                                      log("EXTRACTION_VERIFIED_FILES "+str(files)+" bytes="+str(total))
-                                  else:
-                                      dest=work.joinpath(*p.parts);dest.parent.mkdir(parents=True,exist_ok=True)
-                                      md5=hashlib.md5(usedforsecurity=False)
-                                      with tf.extractfile(m) as src,open(dest,"wb") as out:
-                                          while True:
-                                              b=src.read(1024*1024)
-                                              if not b:break
-                                              md5.update(b);out.write(b)
-                                      meta["md5"]=md5.hexdigest();files+=1;total+=m.size;batch_files+=1;batch_bytes+=m.size
-                                      if batch_files>=250 or batch_bytes>=512*1024*1024:flush_batch()
-                              elif m.isdir():directories.add(path)
-                              else:special+=1
-                              index.write(json.dumps(meta,ensure_ascii=True,separators=(",",":"))+"\n")
+                      nonlocal batch_bytes
+                      entries = list(batch_entries)
+                      if not entries: return
+                      STATE["operation"] = "batch-upload"
+                      check(["copy",str(batch_dir),remote,"--transfers","16","--checkers","24","--checksum","--ignore-existing","--no-traverse","--retries","8","--low-level-retries","20","--drive-chunk-size","16M","--contimeout","30s","--timeout","5m"],timeout=7200)
+                      for entry in entries:
+                          target = entry["target"]
+                          add_file_to_inventory(target,entry["size"],entry["md5"])
+                          STATE["uploaded_files"] += 1
+                          STATE["verified_files"] += 1
+                          STATE["verified_bytes"] += entry["size"]
+                          entry["meta"]["remote_path"] = target
+                          entry["meta"]["status"] = "conflict_copy_extracted" if entry["conflict"] else "extracted"
+                          index.write(json.dumps(entry["meta"],ensure_ascii=True,separators=(",",":"))+"\n")
+                      index.flush()
+                      batch_entries.clear()
+                      batch_targets.clear()
+                      batch_bytes = 0
+                      shutil.rmtree(batch_dir)
+                      batch_dir.mkdir()
+                      checkpoint_if_needed(force=True)
+          
+                  def record_existing(meta,target,status,size,conflict=False):
+                      meta["remote_path"] = target
+                      meta["status"] = status
+                      index.write(json.dumps(meta,ensure_ascii=True,separators=(",",":"))+"\n")
+                      STATE["matched_existing"] += 1
+                      STATE["verified_files"] += 1
+                      STATE["verified_bytes"] += int(size)
+                      if conflict: STATE["conflict_files"] += 1
+                      checkpoint_if_needed()
+          
+                  def finish_large_member(tf,m,path,meta):
                       flush_batch()
-                      while p3.stdout.read(1024*1024):pass
+                      STATE["operation"] = "large-file-stage-upload"
+                      stage = "__jh2_stage__/run-"+run_id+"-attempt-"+attempt+"/"+str(STATE["members"]).zfill(10)+".part"
+                      ensure_dirs(stage)
+                      md5 = hashlib.md5(usedforsecurity=False)
+                      sha = hashlib.sha256()
+                      source = tf.extractfile(m)
+                      if source is None: raise RuntimeError("archive-member-unreadable")
+                      upload = subprocess.Popen(writer+["rcat",remote+stage,"--size",str(m.size),"--drive-chunk-size","16M","--retries","8"],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=err,env=env)
+                      try:
+                          with source:
+                              while True:
+                                  block = source.read(4*1024*1024)
+                                  if not block: break
+                                  md5.update(block); sha.update(block); upload.stdin.write(block)
+                          upload.stdin.close()
+                          if upload.wait(timeout=7200):
+                              raise RuntimeError("large-file-stage-upload-failed")
+                      except Exception:
+                          if upload.poll() is None: upload.terminate()
+                          raise
+                      md5_hex = md5.hexdigest()
+                      sha_hex = sha.hexdigest()
+                      info = remote_stat(stage)
+                      if not matches_hash(info,m.size,md5_hex):
+                          raise RuntimeError("large-file-stage-checksum-mismatch")
+                      meta["md5"] = md5_hex
+                      meta["sha256"] = sha_hex
+                      target,status = select_target(path,m.size,md5_hex,sha_hex)
+                      if status.startswith("already_present"):
+                          try: check(["deletefile",remote+stage],timeout=180)
+                          except Exception: log("STAGE_CLEANUP_WARNING")
+                          record_existing(meta,target,status,m.size,conflict=(status=="already_present_conflict_copy"))
+                          return
+                      # Recheck immediately before promotion. The workflow is serialized, and
+                      # this guard also protects against a file added after the initial inventory.
+                      current = remote_stat(target)
+                      if current and matches_hash(current,m.size,md5_hex):
+                          try: check(["deletefile",remote+stage],timeout=180)
+                          except Exception: log("STAGE_CLEANUP_WARNING")
+                          record_existing(meta,target,"already_present_verified",m.size,conflict=(status=="extract_to_conflict"))
+                          return
+                      if current:
+                          target,status = conflict_path(path,sha_hex,m.size,md5_hex)
+                          status = "extract_to_conflict"
+                          current = remote_stat(target)
+                          if current and matches_hash(current,m.size,md5_hex):
+                              try: check(["deletefile",remote+stage],timeout=180)
+                              except Exception: log("STAGE_CLEANUP_WARNING")
+                              record_existing(meta,target,"already_present_conflict_copy",m.size,conflict=True)
+                              return
+                          if current:
+                              target = target+".run-"+run_id+"-attempt-"+attempt+"-race"
+                      ensure_dirs(target)
+                      check(["moveto",remote+stage,remote+target,"--ignore-existing"],timeout=7200)
+                      STATE["operation"] = "large-file-target-verification"
+                      final_info = remote_stat(target)
+                      if not matches_hash(final_info,m.size,md5_hex):
+                          # A destination created after the pre-move check is never replaced.
+                          fallback,_ = conflict_path(path,sha_hex,m.size,md5_hex)
+                          fallback = fallback+".run-"+run_id+"-attempt-"+attempt+"-race"
+                          suffix = 0
+                          while remote_stat(fallback) is not None:
+                              suffix += 1
+                              fallback = fallback+".next-"+str(suffix)
+                          ensure_dirs(fallback)
+                          check(["moveto",remote+stage,remote+fallback,"--ignore-existing"],timeout=7200)
+                          target = fallback
+                          status = "extract_to_conflict"
+                          final_info = remote_stat(target)
+                          if not matches_hash(final_info,m.size,md5_hex):
+                              raise RuntimeError("large-file-target-checksum-mismatch")
+                      leftover = remote_stat(stage)
+                      if leftover:
+                          try: check(["deletefile",remote+stage],timeout=180)
+                          except Exception: log("STAGE_CLEANUP_WARNING")
+                      add_file_to_inventory(target,m.size,md5_hex)
+                      STATE["uploaded_files"] += 1
+                      STATE["verified_files"] += 1
+                      STATE["verified_bytes"] += int(m.size)
+                      if status=="extract_to_conflict": STATE["conflict_files"] += 1
+                      meta["remote_path"] = target
+                      meta["status"] = "conflict_copy_extracted" if status=="extract_to_conflict" else "extracted"
+                      index.write(json.dumps(meta,ensure_ascii=True,separators=(",",":"))+"\n")
+                      index.flush()
+                      checkpoint_if_needed(force=True)
+          
+                  p1 = p2 = p3 = None
+                  try:
+                      STATE["operation"] = "archive-stream-start"
+                      p1 = subprocess.Popen(reader+["cat","jh2-readonly:jh2-filesystem-20261204.tar.zst.gpg","--stats","30s","--stats-one-line","--stats-log-level","NOTICE"],stdout=subprocess.PIPE,stderr=err,env=env)
+                      p2 = subprocess.Popen(["gpg","--batch","--pinentry-mode","loopback","--passphrase-file",pw,"--decrypt"],stdin=p1.stdout,stdout=subprocess.PIPE,stderr=err,env=env)
+                      p1.stdout.close()
+                      p3 = subprocess.Popen(["zstd","-dc"],stdin=p2.stdout,stdout=subprocess.PIPE,stderr=err,env=env)
+                      p2.stdout.close()
+                      log("FULL_EXTRACTION_STREAM_STARTED")
+                      with tarfile.open(fileobj=p3.stdout,mode="r|") as tf:
+                          for m in tf:
+                              STATE["members"] += 1
+                              p = pathlib.PurePosixPath(m.name)
+                              if p.is_absolute() or ".." in p.parts:
+                                  raise RuntimeError("unsafe-archive-path")
+                              path = p.as_posix()
+                              if path in ("","."): continue
+                              if any(path==root or path.startswith(root+"/") for root in RESERVED):
+                                  raise RuntimeError("reserved-archive-path")
+                              meta = {"path":path,"type":m.type.decode("ascii","replace"),"size":m.size,"mode":m.mode,"uid":m.uid,"gid":m.gid,"mtime":m.mtime,"link":m.linkname,"pax":m.pax_headers}
+                              if m.isdir():
+                                  STATE["directories"] += 1
+                                  obj = existing.get(path)
+                                  if parent_file_conflict(path) or (obj and not obj.get("IsDir",False)):
+                                      dir_conflicts.add(path)
+                                      meta["status"] = "directory_conflict_preserved"
+                                      STATE["conflict_directories"] += 1
+                                  else:
+                                      if not obj:
+                                          ensure_dirs(path+"/.jh2-directory-placeholder")
+                                      meta["status"] = "directory_present_or_created"
+                                  index.write(json.dumps(meta,ensure_ascii=True,separators=(",",":"))+"\n")
+                              elif m.isfile():
+                                  STATE["regular_files"] += 1
+                                  if m.size > 256*1024*1024:
+                                      finish_large_member(tf,m,path,meta)
+                                  else:
+                                      pending = batch_dir/".jh2-pending"/(str(STATE["members"]).zfill(10)+".part")
+                                      pending.parent.mkdir(parents=True,exist_ok=True)
+                                      md5 = hashlib.md5(usedforsecurity=False)
+                                      sha = hashlib.sha256()
+                                      source = tf.extractfile(m)
+                                      if source is None: raise RuntimeError("archive-member-unreadable")
+                                      with source,open(pending,"wb") as out:
+                                          while True:
+                                              block = source.read(1024*1024)
+                                              if not block: break
+                                              md5.update(block); sha.update(block); out.write(block)
+                                      md5_hex = md5.hexdigest()
+                                      sha_hex = sha.hexdigest()
+                                      meta["md5"] = md5_hex
+                                      meta["sha256"] = sha_hex
+                                      target,status = select_target(path,m.size,md5_hex,sha_hex)
+                                      if target in batch_targets:
+                                          flush_batch()
+                                          target,status = select_target(path,m.size,md5_hex,sha_hex)
+                                      if status.startswith("already_present"):
+                                          pending.unlink(missing_ok=True)
+                                          record_existing(meta,target,status,m.size,conflict=(status=="already_present_conflict_copy"))
+                                      else:
+                                          dest = batch_dir.joinpath(*pathlib.PurePosixPath(target).parts)
+                                          dest.parent.mkdir(parents=True,exist_ok=True)
+                                          if dest.exists():
+                                              flush_batch()
+                                              target,status = select_target(path,m.size,md5_hex,sha_hex)
+                                              if status.startswith("already_present"):
+                                                  pending.unlink(missing_ok=True)
+                                                  record_existing(meta,target,status,m.size,conflict=(status=="already_present_conflict_copy"))
+                                                  continue
+                                              dest = batch_dir.joinpath(*pathlib.PurePosixPath(target).parts)
+                                              dest.parent.mkdir(parents=True,exist_ok=True)
+                                          os.replace(pending,dest)
+                                          conflict = status=="extract_to_conflict"
+                                          if conflict: STATE["conflict_files"] += 1
+                                          batch_entries.append({"target":target,"size":int(m.size),"md5":md5_hex,"conflict":conflict,"meta":meta})
+                                          batch_targets.add(target)
+                                          batch_bytes += int(m.size)
+                                          if len(batch_entries)>=100 or batch_bytes>=256*1024*1024:
+                                              flush_batch()
+                              else:
+                                  STATE["special"] += 1
+                                  meta["status"] = "metadata_only_not_recreated_in_drive"
+                                  index.write(json.dumps(meta,ensure_ascii=True,separators=(",",":"))+"\n")
+                      flush_batch()
+                      index.flush()
+                      index.close()
+                      STATE["operation"] = "archive-pipeline-validation"
+                      while p3.stdout.read(1024*1024): pass
                       p3.stdout.close()
-                      codes=[p.wait(timeout=120) for p in (p1,p2,p3)]
+                      codes = [p.wait(timeout=120) for p in (p1,p2,p3)]
                       log("ARCHIVE_PIPELINE_EXIT "+str(codes))
-                      if any(codes):raise RuntimeError("Archive integrity validation failed")
-                      # Retain the manifest for symlinks, hardlinks, modes,
-                      # ownership, sparse metadata and empty directories.
-                      check(["copyto",str(manifest),remote+".jh2-extraction-manifest.jsonl","--checksum"],timeout=1200)
-                      info=json.loads(check(["lsjson",remote+".jh2-extraction-manifest.jsonl","--stat","--hash"],timeout=120))
-                      assert info["Size"]==manifest.stat().st_size
-                      with open(manifest,"rb") as mf:assert hashlib.file_digest(mf,"md5").hexdigest()==info.get("Hashes",{}).get("MD5","").lower()
-                      report=json.dumps({"archive":"jh2-filesystem-20261204.tar.zst.gpg","members":members,"regular_files":files,"verified_bytes":total,"directories":len(directories),"non_regular_members_in_manifest":special,"all_regular_files_verified":True,"archive_pipeline_verified":True})
-                      check(["rcat",remote+".jh2-extraction-complete.json","--size",str(len(report.encode()))],input=report.encode(),timeout=90)
-                      log("FULL_EXTRACTION_COMPLETE "+report)
+                      if any(codes): raise RuntimeError("archive-integrity-validation-failed")
+          
+                      manifest_path = "__jh2_manifests__/run-"+run_id+"-attempt-"+attempt+"/manifest.jsonl"
+                      check(["copyto",str(manifest),remote+manifest_path,"--checksum","--ignore-existing"],timeout=1200)
+                      with open(manifest,"rb") as mf:
+                          manifest_md5 = hashlib.file_digest(mf,"md5").hexdigest()
+                      manifest_info = remote_stat(manifest_path)
+                      if not manifest_info or int(manifest_info.get("Size",-1))!=manifest.stat().st_size or str((manifest_info.get("Hashes") or {}).get("MD5","")).lower()!=manifest_md5:
+                          raise RuntimeError("manifest-checksum-mismatch")
+          
+                      STATE["operation"] = "final-drive-verification"
+                      final_objects = inventory()
+                      verified_files = 0
+                      verified_bytes = 0
+                      failed_files = 0
+                      with open(manifest,"r",encoding="utf-8") as mf:
+                          for line in mf:
+                              record = json.loads(line)
+                              if "md5" not in record or "remote_path" not in record: continue
+                              obj = final_objects.get(record["remote_path"])
+                              if matches_hash(obj,record["size"],record["md5"]):
+                                  verified_files += 1
+                                  verified_bytes += int(record["size"])
+                              else:
+                                  failed_files += 1
+                      if failed_files:
+                          raise RuntimeError("final-file-verification-failed-"+str(failed_files))
+                      if verified_files != STATE["regular_files"]:
+                          raise RuntimeError("final-file-count-mismatch")
+                      report = {"archive":"jh2-filesystem-20261204.tar.zst.gpg","archive_members":STATE["members"],"regular_files":STATE["regular_files"],"verified_files":verified_files,"verified_uncompressed_bytes":verified_bytes,"directories":STATE["directories"],"non_regular_members_manifest_only":STATE["special"],"conflict_files_preserved_under_conflict_paths":STATE["conflict_files"],"conflict_directories":STATE["conflict_directories"],"all_regular_files_verified":True,"archive_pipeline_verified":True,"manifest":manifest_path,"run_id":run_id,"run_attempt":attempt}
+                      summary = json.dumps(report,separators=(",",":"))
+                      summary_path = "__jh2_summaries__/run-"+run_id+"-attempt-"+attempt+".json"
+                      encoded = summary.encode()
+                      check(["rcat",remote+summary_path,"--size",str(len(encoded))],input=encoded,timeout=90)
+                      if not remote_stat(summary_path):
+                          raise RuntimeError("summary-write-verification-failed")
+                      log("FULL_EXTRACTION_COMPLETE "+summary)
+                  except Exception as e:
+                      try:
+                          err.flush()
+                          with open(archive_err_path,"rb") as f: tail=f.read()[-32768:].decode(errors="replace")
+                          category = error_category(str(e)+" "+tail)
+                      except Exception:
+                          category = error_category(str(e))
+                      log("EXTRACTION_DIAGNOSTIC category="+category)
+                      raise
                   finally:
-                      for p in (p1,p2,p3):
-                          if p.poll() is None:p.terminate()
-                      err.close()
+                      for proc in (p1,p2,p3):
+                          if proc is not None and proc.poll() is None:
+                              proc.terminate()
+                      try: err.close()
+                      except Exception: pass
+                      try: index.close()
+                      except Exception: pass
+          
           try:
               main()
           except Exception as e:
-              log("FULL_EXTRACTION_FAILED "+type(e).__name__)
+              category = error_category(str(e))
+              log("FULL_EXTRACTION_FAILED type="+type(e).__name__+" operation="+str(STATE.get("operation","unknown"))+" category="+category+" archive_members_seen="+str(STATE.get("members",0))+" verified_files="+str(STATE.get("verified_files",0))+" uploaded_files="+str(STATE.get("uploaded_files",0))+" matched_existing="+str(STATE.get("matched_existing",0))+" verified_bytes="+str(STATE.get("verified_bytes",0))+" conflicts="+str(STATE.get("conflict_files",0)))
               raise SystemExit(1)
           PY
