@@ -18,7 +18,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: JH2-GITHUB-AMD-CANDIDATE-NOT-PRODUCTION
-          run-id: '47540550053'
+          run-id: '47545194444'
           github-token: ${{ github.token }}
           path: candidate
       - name: Transfer verified candidate and inspect live compatibility without changing production
@@ -78,7 +78,7 @@ jobs:
                   with archive.open("rb") as f:
                       for chunk in iter(lambda:f.read(1024*1024),b""):sha.update(chunk)
                   digest=sha.hexdigest()
-                  target="jh2-restore/github-web-candidate-47540550053"
+                  target="jh2-restore/github-web-candidate-47545194444"
                   subprocess.run(cmd+["umask 077; mkdir -p "+target],check=True,timeout=30)
                   scp=["scp",*cmd[1:-1],str(archive),"ubuntu@"+ip+":"+target+"/candidate.tgz"]
                   subprocess.run(scp,check=True,timeout=180)
@@ -86,7 +86,7 @@ jobs:
           import pathlib,hashlib,subprocess,tarfile,os,fcntl,urllib.request,json,shutil
           root=pathlib.Path.home()/'jh2-restore'
           lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          stage=root/'github-web-candidate-47540550053'
+          stage=root/'github-web-candidate-47545194444'
           a=stage/'candidate.tgz'
           with a.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==EXPECTED
           print('CANDIDATE_TRANSFER_SHA256_PASS',flush=True)
