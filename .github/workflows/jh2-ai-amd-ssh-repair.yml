@@ -90,9 +90,9 @@ jobs:
                   rc=next((p for p in plugins if "run command" in p.name.lower()),None)
                   if not rc or rc.status!="RUNNING":raise RuntimeError("Run Command agent unavailable; use original downloaded key")
                   import shlex
-                  script="set -eu\ngetent passwd ubuntu >/dev/null\ninstall -d -m 700 -o ubuntu -g ubuntu /home/ubuntu/.ssh\nf=/home/ubuntu/.ssh/authorized_keys\ntouch \"$f\"\nchown ubuntu:ubuntu \"$f\"\nchmod 600 \"$f\"\nk="+shlex.quote(pub)+"\ngrep -qxF \"$k\" \"$f\" || printf '%s\\n' \"$k\" >> \"$f\"\necho AI_MANAGED_KEY_APPENDED\n"
+                  script="set -eu\nif test $(id -u) -ne 0; then exec sudo -n /bin/bash \"$0\"; fi\ngetent passwd ubuntu >/dev/null\ninstall -d -m 700 -o ubuntu -g ubuntu /home/ubuntu/.ssh\nf=/home/ubuntu/.ssh/authorized_keys\ntouch \"$f\"\nchown ubuntu:ubuntu \"$f\"\nchmod 600 \"$f\"\nk="+shlex.quote(pub)+"\ngrep -qxF \"$k\" \"$f\" || printf '%s\\n' \"$k\" >> \"$f\"\necho AI_MANAGED_KEY_APPENDED\n"
                   m=oci.compute_instance_agent.models
-                  details=m.CreateInstanceAgentCommandDetails(compartment_id=compartment,display_name="JH2 AI authorized SSH key repair",execution_time_out_in_seconds=60,target=m.InstanceAgentCommandTarget(instance_id=a.id),content=m.InstanceAgentCommandContent(source=m.InstanceAgentCommandSourceViaText(source_type="TEXT",text=script),output=m.InstanceAgentCommandOutputViaText(output_type="TEXT")))
+                  details=m.CreateInstanceAgentCommandDetails(compartment_id=compartment,display_name="JH2 AI authorized SSH key repair",execution_time_out_in_seconds=60,target=m.InstanceAgentCommandTarget(instance_id=a.id),content=m.InstanceAgentCommandContent(source=m.InstanceAgentCommandSourceViaTextDetails(source_type="TEXT",text=script),output=m.InstanceAgentCommandOutputViaTextDetails(output_type="TEXT")))
                   command=agent.create_instance_agent_command(details).data
                   log("AI_KEY_REPAIR_SUBMITTED")
                   for _ in range(20):
