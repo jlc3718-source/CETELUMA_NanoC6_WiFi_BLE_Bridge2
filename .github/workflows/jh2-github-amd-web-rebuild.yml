@@ -113,6 +113,10 @@ jobs:
           # Dedent helper injection relative to the Python function body.
           guard='    helper+=r"""\n function masterOffActive(){return Number(get(\'masterOffUntil\',0))>now();}\n function setMasterOffUntil(until){if(!Number.isSafeInteger(until)||until<0)throw fail(400,\'Invalid master OFF deadline\');put(\'masterOffUntil\',until);put(\'aiHomeAppliedV2\',null);if(masterOffActive()){cancelAiPending();enqueue(\'power\',{on:false},null,\'master-off\');}return {ok:true,active:masterOffActive()};}\n"""\n'
           s=s.replace(old,guard+old,1)
+          # AI staging always uses closed-loop changed-pixel compilation; do not weaken the compiler.
+          compiler='await compileAssetAsync(input)'
+          assert s.count(compiler)==1
+          s=s.replace(compiler,'await compileAssetAsync({...input,seamlessAnimation:true,loop:true})',1)
           patch.write_text(s)
           # Adapt gateway source anchors to the later snapshot without deleting
           # the existing authentication, native Eufy imports, or diagnostics.
@@ -259,7 +263,7 @@ jobs:
           import {DatabaseSync} from 'node:sqlite';
           import {createCurtainBridge} from './curtain_bridge.mjs';
           const db=new DatabaseSync(':memory:');
-          const now=Date.parse('2026-12-05T23:00:00Z');
+          let now=Date.parse('2026-12-05T23:00:00Z');
           const bridge=createCurtainBridge({db,now:()=>now});
           const set=(k,v)=>db.prepare('INSERT INTO curtain_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k,JSON.stringify(v));
           try{
@@ -267,12 +271,14 @@ jobs:
             const red=Buffer.from(dark);red[0]=255;
             const a=await bridge.stageAiAsset({frames:[dark,red,dark].map(x=>x.toString('base64')),delays:[100,100,100],name:'Isolated test'},()=>true);
             assert.ok(a.bytes>0&&a.bytes<=102400);
+            await assert.rejects(bridge.stageAiAsset({frames:[dark,red].map(x=>x.toString('base64')),delays:[100,100]},()=>true),/Loop boundary must match exactly/);
             assert.ok(db.prepare('SELECT bytes FROM curtain_assets WHERE sha=?').get(a.sha256).bytes.length);
             await assert.rejects(bridge.stageAiAsset({frames:[dark,red,dark].map(x=>x.toString('base64')),delays:[100,100,100]},()=>false),/cancelled/);
             bridge.setAiHomeAuthority({enabled:true,revision:1,holdUntil:0,plans:[{night:'2026-12-05',start:now-1000,end:now+3600000,assetSha:a.sha256}]});
             assert.equal(bridge.aiHomePlayback().enabled,true);
             assert.equal(db.prepare('SELECT count(*) n FROM curtain_commands').get().n,0);
             assert.throws(()=>bridge.enqueue('effect',{id:1}),/AI Home controls/);
+            now+=1000; // expire the original bridge's 200 ms status cache after fixture update
             set('lastSeen',now);set('status',{curtain:{connected:true}});
             bridge.tick();
             assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='ai-home' AND action='asset' AND state='queued'").get().n,1);
