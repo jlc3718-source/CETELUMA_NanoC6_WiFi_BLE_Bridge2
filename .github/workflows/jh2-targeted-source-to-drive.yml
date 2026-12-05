@@ -1,0 +1,146 @@
+name: Recover December 4 exact website sources to private Drive
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-targeted-source-to-drive
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    env:
+      WRITE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Select website application files, verify entire decrypted archive and upload only source bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone zstd >/dev/null
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  import pathlib,tarfile,re,shutil,collections
+                  os.umask(0o077)
+                  cfg=os.path.join(tmp,"read.conf")
+                  pw=os.path.join(tmp,"passphrase")
+                  wc=os.path.join(tmp,"write.conf")
+                  with open(wc,"w") as out:out.write(os.environ.pop("WRITE_CONFIG"))
+                  for dst,src in [(cfg,"jh2-restore/transfer-private/jh2-migration-recovery/readonly.conf"),(pw,"jh2-restore/transfer-private/jh2-migration-20261204.key")]:
+                      with open(dst,"wb") as out:
+                          if subprocess.run(cmd+["cat "+src],stdout=out,stderr=subprocess.DEVNULL,timeout=60).returncode:raise RuntimeError("Backup access unavailable")
+                  env=dict(os.environ,HOME=tmp,GNUPGHOME=os.path.join(tmp,"gnupg"))
+                  os.mkdir(env["GNUPGHOME"],0o700)
+                  reader=["rclone","--config",cfg,"--drive-root-folder-id","1xHCrx7YFtfO2HKggN9NMGVVKBMIJ6Ast"]
+                  writer=["rclone","--config",wc,"--drive-root-folder-id","1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1"]
+                  remote="jh2-write:"
+                  def check(args,**kw):
+                      r=subprocess.run(writer+args,env=env,capture_output=True,**kw)
+                      if r.returncode:raise RuntimeError("Drive destination operation failed")
+                      return r.stdout
+                  stage=pathlib.Path(tmp)/"source";stage.mkdir()
+                  count=0;total=0;skipped=0;groups=collections.Counter();candidates=[]
+                  excluded={"node_modules","data","credentials","secrets","__pycache__","gnupg",".git",".ssh","letsencrypt","cache","models","venv","vendor"}
+                  exts={".js",".mjs",".cjs",".ts",".tsx",".jsx",".html",".htm",".css",".scss",".php",".py",".json",".svg",".vue",".svelte",".woff",".woff2",".png",".jpg",".jpeg",".webp",".ico"}
+                  def select(p):
+                      s=p.as_posix();n=p.name.lower()
+                      if any(x in excluded for x in p.parts) or n.startswith(".") or any(x in n for x in ("private","secret","credential","password","token",".env")):return False
+                      root=s.startswith(("opt/jason-home-2/","home/ubuntu/repo/JasonHomeServer/","home/ubuntu/jh2-","var/lib/oracle-home-development/releases/","var/lib/oracle-home-development/recovery-audit/"))
+                      layer=s.startswith(("var/lib/docker/","var/lib/containerd/")) and any(x in s for x in ("/fs/app/","/diff/app/","/fs/usr/src/app/","/diff/usr/src/app/","/fs/var/www/","/diff/var/www/"))
+                      return (root or layer) and p.suffix.lower() in exts
+                  err=open(os.path.join(tmp,"pipeline-errors"),"wb")
+                  p1=subprocess.Popen(reader+["cat","jh2-readonly:jh2-filesystem-20261204.tar.zst.gpg"],stdout=subprocess.PIPE,stderr=err,env=env)
+                  p2=subprocess.Popen(["gpg","--batch","--pinentry-mode","loopback","--passphrase-file",pw,"--decrypt"],stdin=p1.stdout,stdout=subprocess.PIPE,stderr=err,env=env);p1.stdout.close()
+                  p3=subprocess.Popen(["zstd","-dc"],stdin=p2.stdout,stdout=subprocess.PIPE,stderr=err,env=env);p2.stdout.close()
+                  log("TARGETED_SOURCE_STREAM_STARTED")
+                  try:
+                      with tarfile.open(fileobj=p3.stdout,mode="r|") as tf:
+                          for m in tf:
+                              p=pathlib.PurePosixPath(m.name)
+                              if p.is_absolute() or ".." in p.parts or not m.isfile() or not select(p):continue
+                              if m.size>64*1024*1024 or total+m.size>2*1024**3:skipped+=1;continue
+                              dest=stage.joinpath(*p.parts);dest.parent.mkdir(parents=True,exist_ok=True)
+                              with tf.extractfile(m) as src,open(dest,"wb") as out:shutil.copyfileobj(src,out)
+                              count+=1;total+=m.size
+                              groups["/".join(p.parts[:min(len(p.parts),5)])]+=1
+                              if p.name in ("server.mjs","server.js","index.html","ai-home.js","v3_mockup.js"):
+                                  data=dest.read_bytes()
+                                  markers=[x.decode() for x in (b"ai_home_",b"curtain_internet_art",b"curtain_factory_gifs",b"ownerPin",b"ai-home.js",b"firmware-manifest",b"whiteOverride",b"Schedule 1",b"Funimada",b"livePreview") if x in data]
+                                  candidates.append({"path":p.as_posix(),"size":m.size,"mtime":m.mtime,"markers":markers,"sha256":hashlib.sha256(data).hexdigest()})
+                              if count%100==0:log("TARGETED_SOURCE_FILES "+str(count)+" bytes="+str(total))
+                      # Consume remaining decompressed stream to avoid an early pipe close before GPG integrity verification.
+                      while p3.stdout.read(1024*1024):pass
+                      p3.stdout.close()
+                      codes=[p.wait(timeout=180) for p in (p1,p2,p3)]
+                      log("SOURCE_ARCHIVE_PIPELINE_EXIT "+str(codes))
+                      if any(codes):raise RuntimeError("Archive integrity validation failed")
+                      if not count:raise RuntimeError("No matching website source found")
+                      index={"files":count,"bytes":total,"skipped_size_limit":skipped,"groups":dict(groups),"candidates":sorted(candidates,key=lambda x:(len(x["markers"]),x["mtime"],x["size"]),reverse=True)}
+                      (stage/"SOURCE-RECOVERY-INDEX.json").write_text(json.dumps(index,indent=2))
+                      bundle=os.path.join(tmp,"JH2-December4-Website-Source.tar.gz")
+                      with tarfile.open(bundle,"w:gz") as t:t.add(stage,arcname=".")
+                      name="Website-Recovery/JH2-December4-Website-Source.tar.gz"
+                      check(["copyto",bundle,remote+name,"--checksum","--retries","5"],timeout=1800)
+                      info=json.loads(check(["lsjson",remote+name,"--stat","--hash"],timeout=120))
+                      with open(bundle,"rb") as bf:expected=hashlib.file_digest(bf,"md5").hexdigest()
+                      if info["Size"]!=os.path.getsize(bundle) or info.get("Hashes",{}).get("MD5","").lower()!=expected:raise RuntimeError("Recovered source bundle verification failed")
+                      check(["copyto",str(stage/"SOURCE-RECOVERY-INDEX.json"),remote+"Website-Recovery/SOURCE-RECOVERY-INDEX.json","--checksum"],timeout=120)
+                      log("TARGETED_SOURCE_VERIFIED "+json.dumps({"files":count,"bytes":total,"skipped_size_limit":skipped,"bundle_bytes":info["Size"],"bundle_id":info.get("ID")}))
+                      for c in index["candidates"][:30]:log("WEBSITE_SOURCE_CANDIDATE "+json.dumps(c))
+                  finally:
+                      for p in (p1,p2,p3):
+                          if p.poll() is None:p.terminate()
+                      err.close()
+          try:
+              main()
+          except Exception as e:
+              log("TARGETED_SOURCE_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
