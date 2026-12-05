@@ -77,13 +77,13 @@ jobs:
           test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
           NETWORK="$(sudo -n docker inspect --format '{{.HostConfig.NetworkMode}}' "$G")"
           echo "AI_DEPLOY_CONTAINER_NETWORK $NETWORK"
-          AI_URL=""
+          AI_URL="http://10.0.0.49:11434"
           APP_IP=""
           BRIDGE_IP=""
           DOCKER_NET=""
           PARENT=""
           if [ "$NETWORK" = "host" ]; then
-            AI_URL="http://127.0.0.1:11434"
+            AI_URL="http://10.0.0.49:11434"
           elif [[ "$NETWORK" == container:* ]]; then
             PARENT="${NETWORK#container:}"
             if [ "$PARENT" = "$NETWORK" ]; then echo "AI_DEPLOY_ABORT invalid_container_network"; exit 92; fi
@@ -95,7 +95,7 @@ jobs:
             test -n "$APP_IP" && test -n "$BRIDGE_IP" && test -n "$DOCKER_NET"
             test "$APP_IP" != "$BRIDGE_IP"
             ip -j -4 addr show | python3 -c 'import json,sys; expect=sys.argv[1]; d=json.load(sys.stdin); have={a["local"] for i in d for a in i.get("addr_info",[])}; assert expect in have,"Docker gateway is not assigned to this host"' "$BRIDGE_IP"
-            AI_URL="http://$BRIDGE_IP:11434"
+            AI_URL="http://10.0.0.49:11434"
             echo "AI_DEPLOY_PRIVATE_ROUTE network=$DOCKER_NET app=$APP_IP bridge=$BRIDGE_IP"
           else
             echo "AI_DEPLOY_ABORT unsupported_network_mode"
@@ -125,7 +125,7 @@ jobs:
           echo AI_DEPLOY_AUDIT_COMPLETE
             exit 0
           fi
-          curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77"),"dedicated MiniCPM tunnel/model not ready";print("AI_DEPLOY_MODEL_TUNNEL_OK minicpm-v4.6:1b")'
+          curl -fsS --max-time 12 "$AI_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77"),"dedicated MiniCPM tunnel/model not ready";print("AI_DEPLOY_MODEL_TUNNEL_OK minicpm-v4.6:1b")'
           files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/anderson_home.html web/ai-home.js)
           for f in "${files[@]}"; do
             mkdir -p "$B/$(dirname "$f")" "$S/$(dirname "$f")"
@@ -165,39 +165,11 @@ jobs:
             echo "AI_DEPLOY_ROLLBACK_COMPLETE backup=$R"
           }
           trap rollback EXIT
-          if [ "$NETWORK" != "host" ]; then
-            if sudo -n docker inspect "$BRIDGE_NAME" >/dev/null 2>&1; then
-              test "$(sudo -n docker inspect --format '{{.State.Running}}' "$BRIDGE_NAME")" = true
-              test "$(sudo -n docker inspect --format '{{.HostConfig.NetworkMode}}' "$BRIDGE_NAME")" = host
-              sudo -n docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$BRIDGE_NAME" | grep -Fx "JH2_AI_BRIDGE_LISTEN_IP=$BRIDGE_IP"
-              sudo -n docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$BRIDGE_NAME" | grep -Fx "JH2_AI_BRIDGE_ALLOWED_IP=$APP_IP"
-              echo "AI_DEPLOY_PRIVATE_BRIDGE_REUSED"
-            else
-              BRIDGE_CREATED=1
-              sudo -n docker run -d \
-                --name "$BRIDGE_NAME" \
-                --restart unless-stopped \
-                --network host \
-                --read-only \
-                --user "$(id -u):$(id -g)" \
-                --cap-drop ALL \
-                --security-opt no-new-privileges:true \
-                --pids-limit 32 \
-                --memory 96m \
-                --cpus 0.25 \
-                --env "JH2_AI_BRIDGE_LISTEN_IP=$BRIDGE_IP" \
-                --env "JH2_AI_BRIDGE_ALLOWED_IP=$APP_IP" \
-                --mount "type=bind,source=$SRC/ai-bridge.mjs,target=/opt/jh2-ai-bridge.mjs,readonly" \
-                --entrypoint "$NODE" "$IMAGE" /opt/jh2-ai-bridge.mjs >/dev/null
-              echo "AI_DEPLOY_PRIVATE_BRIDGE_STARTED listen=$BRIDGE_IP:11434 allowed_peer=$APP_IP"
-            fi
-          fi
+          echo AI_DEPLOY_DIRECT_PRIVATE_ENDPOINT "$AI_URL"
           BRIDGE_OK=0
           for i in $(seq 1 30); do
             if sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node -e 'fetch(process.env.JH2_AI_BRIDGE_URL+"/api/tags").then(async r=>{if(!r.ok)throw Error("bad status");const d=await r.json();const m=d.models?.find(x=>x.name==="minicpm-v4.6:1b");if(!m||!m.digest?.startsWith("e95583acac77"))throw Error("wrong model");console.log("AI_DEPLOY_APP_ROUTE_OK minicpm-v4.6:1b")}).catch(e=>{console.error("AI_DEPLOY_APP_ROUTE_FAILED",e.message,e.cause?.code||"",e.cause?.message||"");process.exit(1)})'; then BRIDGE_OK=1; break; fi
             if [ "$i" -eq 1 ]; then
-              sudo -n docker inspect --format 'AI_DEPLOY_BRIDGE_STATE running={{.State.Running}} status={{.State.Status}} error={{.State.Error}} pid={{.State.Pid}}' "$BRIDGE_NAME" || true
-              sudo -n docker logs --tail 40 "$BRIDGE_NAME" || true
               sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node -e 'const u=new URL(process.env.JH2_AI_BRIDGE_URL),net=require("net"),s=net.connect({host:u.hostname,port:Number(u.port)});s.on("connect",()=>{console.log("AI_DEPLOY_TCP_CONNECT_OK");s.end()});s.on("error",e=>console.error("AI_DEPLOY_TCP_CONNECT_FAILED",e.code||"",e.message))' || true
             fi
             sleep 2
@@ -261,6 +233,7 @@ jobs:
           sudo -n docker exec -u 0 "$G" node /tmp/jh2-ai-library-snapshot.mjs > "$B/library-before.jsonl"
           chmod 600 "$B/library-before.jsonl"
           sed -n '1p' "$B/library-before.jsonl"
+          python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).readline().split(" ",1)[1]); assert d["enabled"] is False,"AI master must be verified OFF before production deployment"' "$B/library-before.jsonl"
           HTTP_BEFORE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
           case "$HTTP_BEFORE" in 200|301|302|303|307|308|401|403) ;; *) echo "AI_DEPLOY_ABORT web_health=$HTTP_BEFORE"; exit 93;; esac
           APP_CHANGED=1
@@ -281,8 +254,8 @@ jobs:
             test "$(sudo -n docker exec "$G" sha256sum "/app/$f" | awk '{print $1}')" = "$(sha256sum "$S/$f" | awk '{print $1}')"
           done
           sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel,gemmaRequest} from "/app/ai_home_vision_review.mjs";import {createLocalAI} from "/app/local_ai.mjs";const m=createLocalAI({url:process.env.JH2_AI_BRIDGE_URL,model:"minicpm-v4.6:1b",request:gemmaRequest});if(visionModel()!=="minicpm-v4.6:1b"||preferredPlanningModel()!==visionModel()||m.model!==visionModel()||!(await m.status()).ok)process.exit(1);console.log("AI_DEPLOY_RUNTIME_ROUTING_OK minicpm-v4.6:1b")'
-          curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77");print("AI_DEPLOY_LIVE_TUNNEL_OK minicpm-v4.6:1b")'
-          node -e 'const fs=require("fs");const h=fs.readFileSync("/app/web/anderson_home.html","utf8");const j=fs.readFileSync("/app/web/ai-home.js","utf8");for(const s of ["data-page=\"ai-home\"","aiHomeDashboard","Currently playing","Next seven nights","Animation library","System health"])if(!h.includes(s))throw Error("Missing AI Home panel "+s);for(const s of ["ai2Master","ai2Curtain","ai2Exterior","ai2Plans","ai2Review","ai2HealthCards","MiniCPM"])if(!j.includes(s))throw Error("Missing AI Home control "+s);if(h.includes("aihStop")||h.includes("aihToggle")||j.includes("aihStop")||j.includes("aihToggle"))throw Error("Old AI Home controls remain");console.log("AI_DEPLOY_UI_VERIFIED AI-only master weekly playback review health")'
+          curl -fsS --max-time 12 "$AI_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77");print("AI_DEPLOY_LIVE_TUNNEL_OK minicpm-v4.6:1b")'
+          sudo -n docker exec "$G" node -e 'const fs=require("fs");const h=fs.readFileSync("/app/web/anderson_home.html","utf8");const j=fs.readFileSync("/app/web/ai-home.js","utf8");for(const s of ["data-page=\"ai-home\"","aiHomeDashboard","Currently playing","Next seven nights","Animation library","System health"])if(!h.includes(s))throw Error("Missing AI Home panel "+s);for(const s of ["ai2Master","ai2Curtain","ai2Exterior","ai2Plans","ai2Review","ai2HealthCards","MiniCPM"])if(!j.includes(s))throw Error("Missing AI Home control "+s);if(h.includes("aihStop")||h.includes("aihToggle")||j.includes("aihStop")||j.includes("aihToggle"))throw Error("Old AI Home controls remain");console.log("AI_DEPLOY_UI_VERIFIED AI-only master weekly playback review health")'
           sudo -n docker exec -u 0 "$G" node /tmp/jh2-ai-library-snapshot.mjs > "$B/library-after.jsonl"
           chmod 600 "$B/library-after.jsonl"
           python3 - "$B/library-before.jsonl" "$B/library-after.jsonl" <<'PY'
