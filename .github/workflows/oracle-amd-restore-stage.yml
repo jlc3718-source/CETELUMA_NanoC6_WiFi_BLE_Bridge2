@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   # Scheduled provisioning paused at user's request.
 concurrency:
-  group: oracle-free-tier-rebuild
+  group: oracle-amd-application-recovery
   cancel-in-progress: false
 permissions:
   contents: read
