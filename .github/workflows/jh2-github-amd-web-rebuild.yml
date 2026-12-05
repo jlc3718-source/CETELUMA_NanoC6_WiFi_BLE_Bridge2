@@ -93,6 +93,56 @@ jobs:
           cp "$SOURCE/vision-review.mjs" "$P/ai_home_vision_review.mjs"
           cp "$SOURCE/dashboard.js" "$P/web/ai-home.js"
           cp "$SOURCE/autonomous.test.mjs" "$P/autonomous.test.mjs"
+          # Apply the original authority patch to the verified snapshot, not the older GitHub bridge.
+          python3 - <<'PY'
+          import os,pathlib,ast
+          p=pathlib.Path(os.environ['P'])
+          src=pathlib.Path(os.environ['SOURCE'])
+          patch=src/'patch-live.py'
+          s=patch.read_text()
+          # November 9 already has sequence retention and the native compiler.
+          # Its tick predates the later master-OFF integration. Adapt only that
+          # missing prerequisite for isolated qualification; never enable live playback.
+          old="    if n!=1:raise RuntimeError('Missing curtain tick scheduler anchor')"
+          new="""    if n!=1:
+                  s=replace(s,' function tick(){\n  tickShowSequence();',' function tick(){\n  if(masterOffActive())return;\n  if(aiAuthority().enabled){aiHomeTick();return;}\n  tickShowSequence();')"""
+          assert s.count(old)==1
+          s=s.replace(old,new,1)
+          s=s.replace("return {assetPreview,status,masterOffActive,","return {assetPreview,status,lastPlayable,").replace("return {stageAiAsset,setAiHomeAuthority,aiHomePlayback,assetPreview,status,masterOffActive,","return {stageAiAsset,setAiHomeAuthority,aiHomePlayback,masterOffActive,setMasterOffUntil,assetPreview,status,lastPlayable,")
+          old="    s=replace(s,' // Oracle-owned preferred show, independent of the latest manual single effect.',helper+"
+          assert s.count(old)==1
+          guard="""    helper+=r'''
+           function masterOffActive(){return Number(get('masterOffUntil',0))>now();}
+           function setMasterOffUntil(until){
+             if(!Number.isSafeInteger(until)||until<0)throw fail(400,'Invalid master OFF deadline');
+             put('masterOffUntil',until);put('aiHomeAppliedV2',null);
+             if(masterOffActive()){cancelAiPending();enqueue('power',{on:false},null,'master-off');}
+             return {ok:true,active:masterOffActive()};
+           }
+          '''
+          """
+          # Dedent helper injection relative to the Python function body.
+          guard='    helper+=r"""\n function masterOffActive(){return Number(get(\'masterOffUntil\',0))>now();}\n function setMasterOffUntil(until){if(!Number.isSafeInteger(until)||until<0)throw fail(400,\'Invalid master OFF deadline\');put(\'masterOffUntil\',until);put(\'aiHomeAppliedV2\',null);if(masterOffActive()){cancelAiPending();enqueue(\'power\',{on:false},null,\'master-off\');}return {ok:true,active:masterOffActive()};}\n"""\n'
+          s=s.replace(old,guard+old,1)
+          patch.write_text(s)
+          # Adapt gateway source anchors to the later snapshot without deleting
+          # the existing authentication, native Eufy imports, or diagnostics.
+          q=src/'recover-gateway.py';g=q.read_text()
+          pairs=[
+            ('change(\'import {createCurtainBridge} from "./curtain_bridge.mjs";\',\'\'\'import {createCurtainBridge} from "./curtain_bridge.mjs";', 'change(\'import {createCurtainBridge,wifiFirstEufyControl,e22GalleryTail,wifiFirstFactoryTest,eufyScheduleFallbackTick} from "./curtain_bridge.mjs";\',\'\'\'import {createCurtainBridge,wifiFirstEufyControl,e22GalleryTail,wifiFirstFactoryTest,eufyScheduleFallbackTick} from "./curtain_bridge.mjs";'),
+            ('import {homedir,totalmem,freemem,loadavg,cpus,uptime} from "node:os";\nimport {statfsSync} from "node:fs";','import {homedir,uptime} from "node:os";'),
+            ("assert s.index('if(!isSession(req))')<s.index(anchor)","assert s.index('if(!isSession(req)&&!ownerPinIsValid(req)&&!ownerPinMaintenance(req))')<s.index(anchor)"),
+            ('config:async()=>{const r=await upstream("/api/calendar");if(!r.calendar)throw fail(503,"Oracle calendar not initialized");return r.calendar;},','config,'),
+            ('const body=await input(req),target=targetNames[meta("target",0)]||"All";','const master=body?.master===true;'),
+            ('body.power===false&&(body.master===true||target==="All")','body.power===false&&master'),
+            ('http.createServer((req,res)=>route(req,res).catch(e=>{','const server=http.createServer((req,res)=>{')
+          ]
+          for a,b in pairs:
+              assert a in g,'Missing pinned gateway adapter anchor'
+              g=g.replace(a,b)
+          q.write_text(g)
+          print('NOV09_ADAPTER_PREREQUISITES_PREPARED')
+          PY
           # Source baseline is hash-verified November 9; tracked migration adapters are pinned.
           python3 - <<'PY'
           import ast, pathlib, os, copy, traceback, subprocess
@@ -111,8 +161,7 @@ jobs:
               text=f.read_text()
               try:
                   if fn=='bridge':
-                      subprocess.run(['python3',str(source.parent/'recover-curtain-bridge.py'),str(p),str(source)],check=True)
-                      new=f.read_text()
+                      new=ns['bridge'](text)
                       assert 'stageAiAsset,setAiHomeAuthority,aiHomePlayback' in new
                   elif fn=='gateway':
                       subprocess.run(['python3',str(source.parent/'recover-gateway.py'),str(p),str(source.parent)],check=True)
