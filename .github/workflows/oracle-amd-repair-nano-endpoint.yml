@@ -1,0 +1,83 @@
+name: Oracle AMD repair recovered Nano and gateway address
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-amd-recovered-endpoint-repair
+  cancel-in-progress: false
+jobs:
+  patch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Back up and repair only stale endpoint references; verify authentication remains in force
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  result=subprocess.run(cmd+["python3 -"],input="import subprocess,pathlib,datetime,os,fcntl\nos.umask(0o077)\nroot=pathlib.Path.home()/'jh2-restore'\nlock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)\ndef d(*args,**kw):return subprocess.run(['sudo','-n','docker',*args],check=True,**kw)\ndef log(*a):print(*a,flush=True)\nname='jason-home-2-web'\nassert d('inspect','-f','{{.State.Running}}',name,capture_output=True,text=True).stdout.strip()=='true'\nbackup=root/('endpoint-patch-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%f'))\nbackup.mkdir(mode=0o700)\npaths=['server.mjs','curtain_bridge.mjs','nano_remote.html','web/anderson_home.html','web/v3_mockup.js','web/curtain.js','web/nano_sync.js','web/curtain_remote.js']\nchanges=[]\nfor path in paths:\n result=d('exec',name,'cat','/app/'+path,capture_output=True)\n raw=result.stdout\n count=raw.count(b'150.136.245.51')\n if not count:continue\n old=backup/('original-'+path.replace('/','_'));old.write_bytes(raw)\n new=backup/('patched-'+path.replace('/','_'));new.write_bytes(raw.replace(b'150.136.245.51',b'141.148.12.165'))\n if path.endswith(('.mjs','.js')):\n  d('exec','-i',name,'node','--input-type=module','--check',input=new.read_bytes(),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n changes.append((path,old,new))\n log('ENDPOINT_REFERENCES_STAGED',path,count)\nassert any(p=='server.mjs' for p,_,_ in changes)\nassert any(p=='curtain_bridge.mjs' for p,_,_ in changes)\ndef health():\n import urllib.request,time\n for _ in range(20):\n  try:\n   with urllib.request.urlopen('http://127.0.0.1:8081/api/health',timeout=3) as r:\n    if r.status==200:return\n  except Exception:pass\n  time.sleep(2)\n raise RuntimeError('gateway health failed')\ntry:\n for path,old,new in changes:\n  d('cp',str(new),name+':/app/'+path,stdout=subprocess.DEVNULL)\n  d('exec','-u','0',name,'chmod','644','/app/'+path)\n d('restart','-t','15',name,stdout=subprocess.DEVNULL)\n health()\n for path,old,new in changes:\n  assert d('exec',name,'cat','/app/'+path,capture_output=True).stdout==new.read_bytes()\n log('AMD_ENDPOINT_PATCH_VERIFIED',len(changes))\nexcept BaseException:\n for path,old,new in changes:\n  d('cp',str(old),name+':/app/'+path,stdout=subprocess.DEVNULL)\n  d('exec','-u','0',name,'chmod','644','/app/'+path)\n d('restart','-t','15',name,stdout=subprocess.DEVNULL)\n health()\n log('ENDPOINT_PATCH_ROLLED_BACK')\n raise\n",capture_output=True,text=True,timeout=300)
+                  log(result.stdout)
+                  if result.returncode:raise RuntimeError("Endpoint patch failed")
+                  import urllib.request,urllib.error
+                  for path,expected in (("/jason-home-2/",200),("/jason-home-2/api/health",200),("/jason-home-2/api/cloud/config",401),("/jason-home-2/api/curtain-bridge/events",401)):
+                      try:
+                          with urllib.request.urlopen("https://"+ip+path,timeout=20) as r:code=r.status
+                      except urllib.error.HTTPError as e:code=e.code
+                      if code!=expected:raise RuntimeError("Unexpected public route "+path)
+                      log("PUBLIC_ROUTE_CHECK "+path+" "+str(code))
+                  log("GATEWAY_ADDRESS_REPAIR_VERIFIED; physical Nano endpoint still requires verification")
+          try:
+              main()
+          except Exception as e:
+              log("ENDPOINT_REPAIR_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
