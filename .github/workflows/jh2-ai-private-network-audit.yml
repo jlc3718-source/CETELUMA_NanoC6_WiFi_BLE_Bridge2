@@ -1,0 +1,234 @@
+name: Audit JH2 AI private network path
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Audit the path or add the exact JH2 private-IP allowlist"
+        type: choice
+        required: true
+        default: audit
+        options:
+          - audit
+          - allowlist
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-private-network-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      NETWORK_OPERATION: ${{ inputs.operation }}
+    steps:
+      - name: Inspect exact VM private path and AI listener
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import hashlib, ipaddress, json, os, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          EXPECTED = {
+              "jason-home-ai-amd": "10.0.0.49",
+              "Jason-Home-2-AMD-Temporary": "10.0.0.106",
+          }
+          def log(value):
+              print(value, flush=True)
+
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              operation = os.environ.get("NETWORK_OPERATION", "audit").strip().lower()
+              if operation not in ("audit", "allowlist"):
+                  raise RuntimeError("unsupported network operation")
+              conf["region"] = "us-ashburn-1"
+              if not conf.get("fingerprint"):
+                  key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join("%02x" % b for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              instances = all_pages(compute.list_instances, compartment).data
+
+              def get_instance(name):
+                  found = [x for x in instances if x.display_name == name and x.lifecycle_state == "RUNNING"]
+                  if len(found) != 1:
+                      raise RuntimeError("expected exactly one running instance: " + name)
+                  return found[0]
+
+              ai = get_instance("jason-home-ai-amd")
+              web = get_instance("Jason-Home-2-AMD-Temporary")
+
+              def get_primary_vnic(instance, expected_ip):
+                  attached = all_pages(compute.list_vnic_attachments, compartment, instance_id=instance.id).data
+                  vnics = [network.get_vnic(a.vnic_id).data for a in attached if a.lifecycle_state == "ATTACHED"]
+                  primary = [v for v in vnics if v.is_primary]
+                  if len(primary) != 1 or primary[0].private_ip != expected_ip:
+                      raise RuntimeError("private IP identity check failed for " + instance.display_name)
+                  return primary[0]
+
+              av = get_primary_vnic(ai, EXPECTED[ai.display_name])
+              wv = get_primary_vnic(web, EXPECTED[web.display_name])
+              asub = network.get_subnet(av.subnet_id).data
+              wsub = network.get_subnet(wv.subnet_id).data
+              log("AI_PRIVATE_NETWORK same_vcn=" + str(asub.vcn_id == wsub.vcn_id).lower()
+                  + " same_subnet=" + str(asub.id == wsub.id).lower()
+                  + " ai_cidr=" + str(asub.cidr_block)
+                  + " web_cidr=" + str(wsub.cidr_block)
+                  + " ai_nsg_count=" + str(len(av.nsg_ids or []))
+                  + " ai_security_list_count=" + str(len(asub.security_list_ids or [])))
+
+              def port_matches(rule):
+                  proto = str(getattr(rule, "protocol", ""))
+                  if proto not in ("6", "all"):
+                      return False
+                  if proto == "all":
+                      return True
+                  tcp = getattr(rule, "tcp_options", None)
+                  if tcp is None:
+                      return True
+                  pr = getattr(tcp, "destination_port_range", None)
+                  return pr is None or pr.min <= 11434 <= pr.max
+
+              def source_covers(rule, target):
+                  if getattr(rule, "source_type", "CIDR_BLOCK") != "CIDR_BLOCK":
+                      return False
+                  source = getattr(rule, "source", None)
+                  try:
+                      return bool(source) and ipaddress.ip_address(target) in ipaddress.ip_network(source, strict=False)
+                  except ValueError:
+                      return False
+
+              def public_source(rule):
+                  if getattr(rule, "source_type", "CIDR_BLOCK") != "CIDR_BLOCK":
+                      return False
+                  source = getattr(rule, "source", None)
+                  try:
+                      return bool(source) and not ipaddress.ip_network(source, strict=False).is_private
+                  except ValueError:
+                      return False
+
+              web_allowed = False
+              public_allowed = False
+              for nsg_id in (av.nsg_ids or []):
+                  nsg = network.get_network_security_group(nsg_id).data
+                  rules = all_pages(network.list_network_security_group_security_rules, network_security_group_id=nsg_id).data
+                  applicable = [r for r in rules if r.direction == "INGRESS" and port_matches(r)]
+                  web_allowed = web_allowed or any(source_covers(r, EXPECTED[web.display_name]) for r in applicable)
+                  public_allowed = public_allowed or any(public_source(r) for r in applicable)
+                  log("AI_NSG name=" + str(nsg.display_name) + " ingress_11434_from_jh2="
+                      + str(any(source_covers(r, EXPECTED[web.display_name]) for r in applicable)).lower()
+                      + " ingress_11434_from_public_cidr=" + str(any(public_source(r) for r in applicable)).lower())
+
+              for sl_id in (asub.security_list_ids or []):
+                  sl = network.get_security_list(sl_id).data
+                  applicable = [r for r in sl.ingress_security_rules if port_matches(r)]
+                  sl_web = any(source_covers(r, EXPECTED[web.display_name]) for r in applicable)
+                  sl_public = any(public_source(r) for r in applicable)
+                  web_allowed = web_allowed or sl_web
+                  public_allowed = public_allowed or sl_public
+                  log("AI_SECURITY_LIST name=" + str(sl.display_name) + " ingress_11434_from_jh2="
+                      + str(sl_web).lower() + " ingress_11434_from_public_cidr=" + str(sl_public).lower())
+
+              log("AI_INGRESS_11434_FROM_JH2_ALLOWED " + str(web_allowed).lower())
+              log("AI_INGRESS_11434_PUBLIC_CIDR_ALLOWED " + str(public_allowed).lower())
+
+              if operation == "allowlist":
+                  if asub.vcn_id != wsub.vcn_id or asub.id != wsub.id:
+                      raise RuntimeError("AI and JH2 must remain in the same VCN and subnet")
+                  if av.nsg_ids:
+                      raise RuntimeError("AI VNIC has NSGs; inspect those rules before changing the subnet list")
+                  if public_allowed:
+                      raise RuntimeError("port 11434 already has a public-CIDR ingress rule; refusing to change rules")
+                  sl_ids = list(asub.security_list_ids or [])
+                  if len(sl_ids) != 1:
+                      raise RuntimeError("expected exactly one AI subnet security list")
+                  sl_response = network.get_security_list(sl_ids[0])
+                  sl = sl_response.data
+                  current_rules = list(sl.ingress_security_rules or [])
+                  if any(port_matches(r) and source_covers(r, EXPECTED[web.display_name])
+                         for r in current_rules):
+                      log("AI_PRIVATE_RULE_ALREADY_PRESENT source=10.0.0.106/32 protocol=TCP destination_port=11434")
+                  else:
+                      etag = sl_response.headers.get("etag") or sl_response.headers.get("ETag")
+                      if not etag:
+                          raise RuntimeError("security list response omitted ETag; refusing an unguarded update")
+                      models = oci.core.models
+                      private_rule = models.IngressSecurityRule(
+                          protocol="6",
+                          source=EXPECTED[web.display_name] + "/32",
+                          source_type="CIDR_BLOCK",
+                          is_stateless=False,
+                          tcp_options=models.TcpOptions(
+                              destination_port_range=models.PortRange(min=11434, max=11434)))
+                      update = models.UpdateSecurityListDetails(
+                          ingress_security_rules=current_rules + [private_rule])
+                      network.update_security_list(sl.id, update, if_match=etag)
+                      log("AI_PRIVATE_RULE_ADDED source=10.0.0.106/32 protocol=TCP destination_port=11434")
+                  verified = network.get_security_list(sl.id).data
+                  if not any(port_matches(r) and source_covers(r, EXPECTED[web.display_name])
+                             for r in (verified.ingress_security_rules or [])):
+                      raise RuntimeError("private JH2 allowlist did not verify after update")
+                  log("AI_PRIVATE_RULE_VERIFIED source=10.0.0.106/32 protocol=TCP destination_port=11434")
+                  return
+
+              guest_script = """set -u
+          echo AI_GUEST_COMMAND_REACHED
+          uname -m
+          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ollama; then echo AI_OLLAMA_SERVICE_ACTIVE; else echo AI_OLLAMA_SERVICE_NOT_ACTIVE; fi
+          if command -v ss >/dev/null 2>&1; then
+            listeners=$(ss -H -lnt 'sport = :11434' 2>/dev/null | awk '{print $4}' | tr '\\n' ' ')
+            if [ -n "$listeners" ]; then echo "AI_OLLAMA_LISTENING $listeners"; else echo AI_OLLAMA_NOT_LISTENING; fi
+          else echo AI_SS_UNAVAILABLE; fi
+          if command -v curl >/dev/null 2>&1; then
+            curl -fsS --max-time 8 http://127.0.0.1:11434/api/tags 2>/dev/null | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);print("AI_MODEL_MINICPM_PRESENT "+str(bool(m)).lower());print("AI_MODEL_DIGEST_PREFIX "+(m.get("digest","")[:12] if m else "none"))' || echo AI_OLLAMA_LOOPBACK_API_UNAVAILABLE
+          else echo AI_CURL_UNAVAILABLE; fi
+          """
+              agent = oci.compute_instance_agent.ComputeInstanceAgentClient(conf, **options)
+              models = oci.compute_instance_agent.models
+              details = models.CreateInstanceAgentCommandDetails(
+                  compartment_id=compartment,
+                  display_name="JH2 AI private listener read-only audit",
+                  execution_time_out_in_seconds=90,
+                  target=models.InstanceAgentCommandTarget(instance_id=ai.id),
+                  content=models.InstanceAgentCommandContent(
+                      source=models.InstanceAgentCommandSourceViaTextDetails(source_type="TEXT", text=guest_script),
+                      output=models.InstanceAgentCommandOutputViaTextDetails(output_type="TEXT")))
+              command = agent.create_instance_agent_command(details).data
+              log("AI_GUEST_COMMAND_SUBMITTED")
+              for _ in range(18):
+                  time.sleep(5)
+                  try:
+                      execution = agent.get_instance_agent_command_execution(command.id, ai.id).data
+                  except ServiceError as error:
+                      if error.status == 404:
+                          continue
+                      log("AI_GUEST_EXECUTION_READ_FAILED status=" + str(error.status) + " code=" + str(error.code))
+                      break
+                  state = str(execution.lifecycle_state)
+                  log("AI_GUEST_EXECUTION_STATE " + state)
+                  if state in ("SUCCEEDED", "FAILED", "TIMED_OUT", "CANCELED", "CANCELLED"):
+                      content = execution.content
+                      message = str(getattr(content, "message", "") or "")
+                      log("AI_GUEST_EXECUTION_EXIT " + str(getattr(content, "exit_code", "unknown")))
+                      for line in message.splitlines():
+                          if line.startswith(("AI_GUEST_", "AI_OLLAMA_", "AI_MODEL_")):
+                              log(line)
+                      return
+              log("AI_GUEST_COMMAND_NO_COMPLETED_RESULT")
+          try:
+              main()
+          except Exception as error:
+              log("AI_PRIVATE_NETWORK_AUDIT_FAILED " + type(error).__name__)
+              raise SystemExit(1)
+          PY
