@@ -1,1 +1,1 @@
-Build and publish Anderson Home v3.1.110 — verified dual lighting, exclusive BLE ownership, separate palettes and settings.
+Build and publish Anderson Home v3.1.111 — intentional mode switches must not count as failed boots; preserve crash recovery.
