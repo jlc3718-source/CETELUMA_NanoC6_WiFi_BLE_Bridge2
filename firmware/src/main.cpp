@@ -725,7 +725,7 @@ void evaluateSchedule(bool force=false,const char* cause="scheduler"){
     if(n<manualOverrideUntil){if(force)applyRunning(true);return;}
     clearFavoriteOverride();manualOverride=false;manualOverrideUntil=0;
   }
-  if(manualOverride){if(!manualOverrideUntil){manualOverrideUntil=nextPlannedScheduleChange(n);if(force)applyRunning(true);return;}if(n<manualOverrideUntil){if(force)applyRunning(true);return;}manualOverride=false;manualOverrideUntil=0;}tm l{};localtime_r(&n,&l);auto&s=store.get();uint8_t previousBrightness=brightness,previousSpeed=speedLevel;
+  if(manualOverride){if(!manualOverrideUntil){manualOverrideUntil=nextPlannedScheduleChange(n);if(force)applyRunning(true);return;}if(n<manualOverrideUntil){if(force)applyRunning(true);return;}manualOverride=false;manualOverrideUntil=0;}if(newLighting())ble.setNativeEffect(0,0,1,100,5);tm l{};localtime_r(&n,&l);auto&s=store.get();uint8_t previousBrightness=brightness,previousSpeed=speedLevel;
   ble.setTarget(0);brightness=100;speedLevel=1;bool schedule1Active=s.schedulerEnabled&&scheduler.inRunWindow(l);bool schedule2Active=s.schedule2Enabled&&scheduler.inSchedule2Window(l);if(!schedule1Active&&!schedule2Active){const bool changed=power;if(power){power=false;ble.setPower(false);}if(changed||force)recordSceneState(cause);return;}
   tm themeLocal=l;if(schedule2Active&&!schedule1Active){int mins=l.tm_hour*60+l.tm_min;uint16_t schedule1Start=s.schedule1StartAtDusk?scheduler.civilDuskMinutes(l):s.onMinutes;if(mins<schedule1Start){themeLocal.tm_mday-=1;themeLocal.tm_isdst=-1;mktime(&themeLocal);}}
   Theme t;uint8_t cb=100,cs=1;if(resolveCustomSchedule(themeLocal,t,cb,cs)){brightness=cb;speedLevel=cs;}else{scheduledEventSpeedHint=1;t=scheduler.resolve(themeLocal);speedLevel=scheduledEventSpeedHint;}if(schedule2Active&&!schedule1Active)brightness=s.schedule2Brightness;const bool scheduledPower=themeHasVisibleColor(t);
@@ -870,7 +870,7 @@ void setupRoutes(){
     if(!d["brightness"].isNull())brightness=constrain(d["brightness"].as<int>(),1,100);
     if(!d["speed"].isNull())speedLevel=constrain(d["speed"].as<int>(),1,5);
     if(!d["name"].isNull())runningTheme.name=d["name"].as<String>();
-    if(!d["effect"].isNull())runningTheme.effect=effectFromString(d["effect"].as<String>());
+    if(!d["effect"].isNull()){runningTheme.effect=effectFromString(d["effect"].as<String>());if(newLighting())ble.setNativeEffect(0,0,1,100,5);}
     if(d["colors"].is<JsonArray>()){JsonArray a=d["colors"].as<JsonArray>();runningTheme.colorCount=0;for(JsonVariant v:a){if(runningTheme.colorCount>=8)break;String s=v.as<String>();if(s.startsWith("#"))s.remove(0,1);runningTheme.colors[runningTheme.colorCount++]=strtoul(s.c_str(),nullptr,16);}if(runningTheme.colorCount==0){runningTheme.colors[0]=0xE08700;runningTheme.colorCount=1;}}
     // Restore a visible scene when manual ON (or a new effect) starts from the scheduler's dark Off placeholder.
     if(power&&!d["colors"].is<JsonArray>()&&(masterPowerCommand||sceneRequested)&&!themeHasVisibleColor(runningTheme)){
@@ -886,6 +886,17 @@ void setupRoutes(){
     sendJson(stateJson());
   });
 
+  server.on("/api/native-effect",HTTP_POST,[]{
+    if(!requireUser())return;if(!newLighting()){server.send(409,"text/plain","Native RGBIC effects require New Lighting");return;}
+    JsonDocument d;if(!body(d))return;
+    int mode=d["mode"]|0,variant=d["variant"]|0,direction=d["direction"]|1,density=d["density"]|100,rate=d["rate"]|5,br=d["brightness"]|brightness;
+    JsonArray a=d["colors"].as<JsonArray>();
+    if(!((mode>=1&&mode<=22)||mode==101||mode==102)||variant<0||variant>255||direction<1||direction>6||density<0||density>100||rate<1||rate>100||br<1||br>100||a.isNull()||!a.size()||a.size()>8){server.send(400,"text/plain","Invalid native effect settings");return;}
+    Theme t;t.name="Native RGBIC";t.colorCount=0;
+    for(JsonVariant v:a){String cs=v.as<String>();if(cs.startsWith("#"))cs.remove(0,1);if(cs.length()!=6){server.send(400,"text/plain","Invalid color");return;}char* end=nullptr;uint32_t c=strtoul(cs.c_str(),&end,16);if(!end||*end){server.send(400,"text/plain","Invalid color");return;}t.colors[t.colorCount++]=c;}
+    clearFavoriteOverride();tonightOptionOverride=false;manualOverride=true;manualOverrideUntil=timeValid()?nextPlannedScheduleChange(time(nullptr)):0;runningTheme=t;power=true;brightness=br;
+    ble.setNativeEffect(mode,variant,direction,density,rate);applyRunning(true);sendJson(stateJson());
+  });
   server.on("/api/events",HTTP_GET,[]{
     if(!requireUser())return;int year=server.arg("year").toInt(),month=server.arg("month").toInt();if(year<2020)year=2026;if(year>2037){server.send(400,"text/plain","Built-in variable-date calendar is supported through 2037");return;}if(month<1||month>12)month=1;
     JsonDocument d;JsonArray arr=d["events"].to<JsonArray>();auto&s=store.get();int monthly=0;
