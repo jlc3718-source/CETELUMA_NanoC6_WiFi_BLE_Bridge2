@@ -10,6 +10,7 @@ def change(a,b):
  s=s.replace(a,b,1)
 change('import {createCurtainBridge} from "./curtain_bridge.mjs";','''import {createCurtainBridge} from "./curtain_bridge.mjs";
 import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";
+import {createLicensedPackImporter} from "./ai_home_gateway_adapter.mjs";
 import {homedir,totalmem,freemem,loadavg,cpus,uptime} from "node:os";
 import {statfsSync} from "node:fs";''')
 # Reuse existing auth and origin check; do not introduce an anonymous control route.
@@ -34,15 +35,14 @@ change(anchor,'''  if(path==="/ai-home"&&method==="GET"){res.writeHead(302,{loca
 '''+anchor)
 change('"curtain_remote.js"]);','"curtain_remote.js","ai-home.js"]);')
 # Use the original gateway's configuration read without replaying obsolete
-# one-time Halloween seeds. Import packs are withheld until their real
-# repository implementation is recovered; existing and licensed art search
-# remain in the source-tracked asset preparer.
+# one-time Halloween seeds. The replacement pack importer uses the existing
+# source-controlled bounded licensed-art downloader and retains attribution.
 change('async function route(req,res){','''let jh2AiHomeInstance;
 const jh2AiEnabled=()=>meta("aiHomeAuthorityV2",null)?.enabled===true;
 const jh2AiHome=()=>jh2AiHomeInstance??=createGatewayAuthority({
   db,meta,put,config:async()=>{const r=await upstream("/api/calendar");if(!r.calendar)throw fail(503,"Oracle calendar not initialized");return r.calendar;},
   location:nightLocation,relay:curtainRelay,upstream,
-  importPack:async()=>{throw fail(503,"Pack importer not recovered");},packs:[]
+  ...createLicensedPackImporter({db})
 });
 async function route(req,res){''')
 change('  if(method==="POST"&&path==="/api/tonight-options"){','''  if(method==="POST"&&path==="/api/tonight-options"){
