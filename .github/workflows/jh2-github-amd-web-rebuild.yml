@@ -9,7 +9,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -300,4 +300,348 @@ jobs:
           fi
           echo REPLAY_STAGED_SOURCE_TESTS_PASS
           # Do not publish source or runner logs as public GitHub artifacts.
-          # Production cutover and private archive publication require later acceptance.
+          # Production cutover requires later acceptance.
+      - name: Save verified candidate privately and verify remote SHA256
+        shell: bash
+        env:
+          DRIVE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+        run: |
+          set -euo pipefail
+          umask 077
+          P="$RUNNER_TEMP/jh2-candidate"
+          mkdir -p candidate
+          python3 - <<'PY'
+          import pathlib,tarfile,os,hashlib,json
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])/'jh2-candidate'
+          out=pathlib.Path('candidate/jh2-github-candidate.tgz')
+          skip={'node_modules','.git','data','backups','credentials','secrets','.ssh','__pycache__'}
+          count=0
+          with tarfile.open(out,'w:gz') as tar:
+              for p in sorted(root.rglob('*')):
+                  rel=p.relative_to(root)
+                  if any(x in skip or x.startswith('.env') for x in rel.parts):continue
+                  if p.is_symlink() or not p.is_file():continue
+                  if p.suffix.lower() in {'.sqlite','.db','.pem','.key','.gpg','.aes'}:continue
+                  tar.add(p,arcname=str(rel),recursive=False)
+                  count+=1
+          assert count>42
+          print('PRIVATE_CANDIDATE_PACKAGE_FILES',count)
+          PY
+          archive=candidate/jh2-github-candidate.tgz
+          digest="$(sha256sum "$archive" | cut -d' ' -f1)"
+          cfg="$(mktemp)"
+          trap 'rm -f "$cfg"' EXIT
+          printf '%s' "$DRIVE_CONFIG" > "$cfg"
+          unset DRIVE_CONFIG
+          name="JH2-nov09-verified-replay-${GITHUB_RUN_ID}.tgz"
+          rc=(rclone --config "$cfg" --drive-root-folder-id 1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1)
+          "${rc[@]}" copyto "$archive" "jh2-write:$name" --immutable --retries 2 --log-file "$RUNNER_TEMP/private-upload.log" >/dev/null 2>&1
+          actual="$("${rc[@]}" cat "jh2-write:$name" 2>/dev/null | sha256sum | cut -d' ' -f1)"
+          test "$digest" = "$actual"
+          printf 'PRIVATE_CANDIDATE_SHA256_PASS %s %s\n' "$name" "$digest"
+      - name: Transfer verified candidate and inspect live compatibility without changing production
+        shell: bash
+        env:
+          OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+          OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  from pathlib import Path
+                  archive=Path("candidate/jh2-github-candidate.tgz").resolve()
+                  if not archive.is_file():raise RuntimeError("Verified build artifact unavailable")
+                  sha=hashlib.sha256()
+                  with archive.open("rb") as f:
+                      for chunk in iter(lambda:f.read(1024*1024),b""):sha.update(chunk)
+                  digest=sha.hexdigest()
+                  target="jh2-restore/github-web-candidate-nov09-verified-47561581269"
+                  subprocess.run(cmd+["umask 077; mkdir -p "+target],check=True,timeout=30)
+                  scp=["scp",*cmd[1:-1],str(archive),"ubuntu@"+ip+":"+target+"/candidate.tgz"]
+                  subprocess.run(scp,check=True,timeout=180)
+                  remote=r'''
+          import pathlib,hashlib,subprocess,tarfile,os,fcntl,urllib.request,json,shutil
+          root=pathlib.Path.home()/'jh2-restore'
+          lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          stage=root/'github-web-candidate-nov09-verified-47561581269'
+          a=stage/'candidate.tgz'
+          with a.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==EXPECTED
+          print('CANDIDATE_TRANSFER_SHA256_PASS',flush=True)
+          dest=stage/'files'
+          dest.mkdir(exist_ok=True)
+          with tarfile.open(a,'r:gz') as t:
+              members=t.getmembers()
+              assert len(members)<50000
+              assert sum(m.size for m in members)<2*1024**3
+              assert all(not pathlib.PurePosixPath(m.name).is_absolute() and '..' not in pathlib.PurePosixPath(m.name).parts and (m.isfile() or m.isdir()) for m in members)
+              assert shutil.disk_usage(stage).free>sum(m.size for m in members)+512*1024**2
+              t.extractall(dest,filter='data')
+          for path in ['server.mjs','curtain_bridge.mjs','core/server.js','core/shared/scheduler.js','web/anderson_home.html','web/ai-home.js']:
+              assert (dest/path).is_file(),path
+          print('CANDIDATE_STAGED_FILES_PASS',flush=True)
+          def d(*args):
+              return subprocess.run(['sudo','-n','docker',*args],check=True,capture_output=True,text=True).stdout.strip()
+          for name in ['jason-home','jason-home-2-web']:
+              print('LIVE_CONTAINER',name,d('inspect','-f','{{.State.Status}} restart={{.RestartCount}} oom={{.State.OOMKilled}} workdir={{.Config.WorkingDir}} image={{.Image}}',name),flush=True)
+              print('LIVE_MOUNT_DESTINATIONS',name,d('inspect','-f','{{range .Mounts}}{{.Destination}} {{end}}',name),flush=True)
+          for p in [8080,8081]:
+              with urllib.request.urlopen('http://127.0.0.1:'+str(p)+'/api/health',timeout=5) as r:assert r.status==200
+          print('UNCHANGED_LIVE_HEALTH_PASS',flush=True)
+          # Inspect the exact live bind mount using host SQLite in read-only mode.
+          # Do not depend on the container node binary or guess database paths.
+          mount=d('inspect','-f','{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}','jason-home-2-web')
+          source=pathlib.Path(mount).resolve()
+          assert source.is_dir() and source!=pathlib.Path('/')
+          probe=r"""
+          import sqlite3,pathlib,sys
+          file=pathlib.Path(sys.argv[1])/'jason-home-2.sqlite'
+          if not file.is_file():raise SystemExit("DB_FILE_MISSING")
+          db=sqlite3.connect(file.as_uri()+'?mode=ro',uri=True,timeout=8)
+          db.execute('PRAGMA query_only=ON')
+          tables=['meta','curtain_factory_gifs','curtain_factory_examples','curtain_internet_art','curtain_internet_tags','curtain_funimada_optimization','curtain_internet_hidden_gallery','curtain_internet_to_import','curtain_internet_sequence_frames','ai_home_vision_v1','ai_home_imported_art','curtain_commands','curtain_assets','curtain_asset_slots']
+          for name in tables:
+              found=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone()
+              if not found:print('LIVE_SCHEMA_MISSING',name,flush=True);continue
+              print('LIVE_SCHEMA',name,','.join(x[1] for x in db.execute('PRAGMA table_info('+name+')')),db.execute('SELECT count(*) FROM '+name).fetchone()[0],flush=True)
+          db.close()
+          print('LIVE_SCHEMA_READ_ONLY_PASS',flush=True)
+          """
+          result=subprocess.run(['sudo','-n','python3','-c',probe,str(source)],capture_output=True,text=True,timeout=45)
+          print(result.stdout,flush=True)
+          if result.returncode:
+              import re
+              print('SCHEMA_PROBE_ERROR_CLASSES',','.join(sorted(set(re.findall(r'\b(?:OperationalError|DatabaseError|PermissionError|FileNotFoundError|DB_FILE_MISSING|SQLITE_[A-Z_]+)\b',result.stderr)))),flush=True)
+              raise RuntimeError('Read-only schema inspection failed')
+          print('WEB_CUTOVER_PREFLIGHT_COMPLETE_NO_DEPLOY',flush=True)
+          '''
+                  result=subprocess.run(cmd+["python3 -"],input="EXPECTED="+repr(digest)+"\n"+remote,capture_output=True,text=True,timeout=180)
+                  log(result.stdout)
+                  if result.returncode:
+                      log("REMOTE_PREFLIGHT_FAILED")
+                      raise RuntimeError("Candidate preflight failed")
+          try:
+              main()
+          except Exception as e:
+              log("WEB_PREFLIGHT_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
+      - name: Boot exact staged application with copied live databases and no external networking
+        shell: bash
+        env:
+          OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+          OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  remote=r'''
+          import pathlib,subprocess,sqlite3,os,fcntl,shutil,time,json,re
+          root=pathlib.Path.home()/'jh2-restore'
+          lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          stage=root/'github-web-candidate-nov09-verified-47561581269'
+          candidate=stage/'files'
+          assert (candidate/'core/server.js').is_file() and (candidate/'server.mjs').is_file()
+          test=stage/('acceptance-'+str(time.time_ns()))
+          test.mkdir(mode=0o700)
+          def d(*args):
+              return subprocess.run(['sudo','-n','docker',*args],check=True,capture_output=True,text=True).stdout.strip()
+          names=[('jason-home','jason-home.sqlite'),('jason-home-2-web','jason-home-2.sqlite')]
+          copy_script=r"""
+          import sqlite3,pathlib,sys
+          src,dst=map(pathlib.Path,sys.argv[1:])
+          with sqlite3.connect(src.as_uri()+'?mode=ro',uri=True,timeout=15) as a, sqlite3.connect(dst) as b:
+              a.backup(b,pages=128,sleep=.02)
+              b.execute('PRAGMA cache_size=-8192')
+              assert b.execute('PRAGMA quick_check(1)').fetchone()==('ok',)
+          """
+          try:
+              for name,filename in names:
+                  assert d('inspect','-f','{{.State.Running}}',name)=='true'
+                  mount=d('inspect','-f','{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}',name)
+                  source=pathlib.Path(mount)/filename
+                  size=int(subprocess.run(['sudo','-n','stat','-c','%s',str(source)],check=True,capture_output=True,text=True).stdout.strip())
+                  assert size>0 and shutil.disk_usage(test).free>2*size+512*1024**2
+                  subprocess.run(['sudo','-n','python3','-c',copy_script,str(source),str(test/filename)],check=True,timeout=240)
+                  print('ISOLATED_DATABASE_COPY_PASS',name,flush=True)
+              subprocess.run(['sudo','-n','chown','-R','1000:1000',str(test)],check=True)
+              # The original running images provide native AMD Node and dependencies;
+              # application code itself comes exclusively from the verified GitHub build.
+              image=d('inspect','-f','{{.Image}}','jason-home-2-web')
+              script=r"""
+          import assert from 'node:assert/strict';
+          import {spawn} from 'node:child_process';
+          const token='isolated-cutover-test-only';
+          const env={PATH:process.env.PATH,HOME:'/tmp',NODE_ENV:'production',PORT:'18080',JASON_HOME_API_TOKEN:token,EUFY_EMAIL:'isolated-test@example.invalid',EUFY_PASSWORD:'isolated-placeholder-not-a-credential',JASON_HOME_DB:'/testdata/jason-home.sqlite',JH2_PORT:'18081',JH2_DATA_DIR:'/testdata',JH2_UPSTREAM_URL:'http://127.0.0.1:18080',JH2_UPSTREAM_TOKEN:token,JH2_LOCAL_AI_URL:'http://127.0.0.1:11434',JH2_ENABLE_AI_RECOVERY_TICK:'0'};
+          const children=[];
+          const start=path=>{
+            const p=spawn(process.execPath,['--no-warnings=ExperimentalWarning',path],{env,stdio:['ignore','ignore','pipe']});
+            p.stderr.on('data',v=>{const classes=String(v).match(/\b(?:SQLITE_[A-Z_]+|ERR_[A-Z_]+|ReferenceError|TypeError|SyntaxError|ENOENT|EACCES|ECONNREFUSED)\b/g)||[];if(classes.length)console.log('ISOLATED_ERROR_CLASSES',path,classes.join(','));if(String(v).includes('EUFY_EMAIL and EUFY_PASSWORD are required'))console.log('ISOLATED_CORE_REQUIRED_ENV_MISSING');});
+            p.on('exit',(code,signal)=>console.log('ISOLATED_CHILD_EXIT',path,code,signal));children.push(p);return p;
+          };
+          const req=(port,path,opt={})=>fetch('http://127.0.0.1:'+port+path,{...opt,signal:AbortSignal.timeout(12000)});
+          const wait=async(port,child)=>{for(let i=0;i<40;i++){if(child.exitCode!==null)throw Error('Server exited '+port);try{if((await req(port,'/api/health')).ok)return}catch{}await new Promise(r=>setTimeout(r,500))}throw Error('Health timeout '+port)};
+          try{
+            const core=start('/candidate/core/server.js');await wait(18080,core);
+            console.log('ISOLATED_CORE_STARTUP_PASS');
+            const h={Authorization:'Bearer '+token};
+            const cal=await req(18080,'/api/calendar',{headers:h});
+            assert.equal(cal.status,200);
+            console.log('ISOLATED_CORE_CALENDAR_PASS');
+            const gate=start('/candidate/server.mjs');await wait(18081,gate);
+            console.log('ISOLATED_GATEWAY_STARTUP_PASS');
+            const login=await req(18081,'/api/session',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token})});
+            assert.equal(login.status,200);const cookie=login.headers.get('set-cookie')?.split(';')[0];assert.ok(cookie);
+            const headers={cookie,'content-type':'application/json'};
+            const html=await req(18081,'/',{headers});assert.equal(html.status,200);const markup=await html.text();assert.ok(markup.includes('aihToggle'));
+            console.log('ISOLATED_NATIVE_DASHBOARD_PASS');
+            for(const path of ['/ai-home.js','/v3_mockup.js'])assert.equal((await req(18081,path,{headers})).status,200,path);
+            const res=await req(18081,'/api/ai-home',{method:'POST',headers,body:JSON.stringify({op:'status'})});
+            console.log('ISOLATED_AI_HOME_STATUS_HTTP',res.status);
+            assert.equal(res.status,200);
+            const status=await res.json();assert.ok(Array.isArray(status.plans));assert.ok(status.vision);assert.ok(status.curtain);assert.equal(status.authorityReady,true);
+            console.log('ISOLATED_REAL_LIBRARY_STATUS_PASS');
+            assert.equal((await req(18081,'/curtain-library.js',{headers})).status,200);
+            assert.ok(markup.includes('curtain-library.js'));
+            for(const library of ['internet','funimada','factory']){
+              const res=await req(18081,'/api/curtain/library?source='+library+'&limit=3',{headers});
+              assert.equal(res.status,200,library);
+              const data=await res.json();assert.ok(data.total>0,library);assert.ok(data.items.length>0&&data.items.length<=3);
+              assert.ok(data.items.every(a=>a.library===library));
+              const item=data.items[0],params=new URLSearchParams({id:item.id,library:item.library});
+              const preview=await req(18081,'/api/curtain/library/preview?'+params,{headers});
+              assert.equal(preview.status,200,library+' preview');assert.ok(/^image\//.test(preview.headers.get('content-type')));assert.ok((await preview.arrayBuffer()).byteLength>0);
+              console.log('ISOLATED_GALLERY_PASS',library,data.total);
+            }
+            assert.equal((await req(18081,'/api/curtain/library?source=factory&q=E-86',{headers})).status,200);
+            const excluded=await (await req(18081,'/api/curtain/library?source=factory&q=E-86',{headers})).json();assert.equal(excluded.total,0);
+            assert.equal((await req(18081,'/api/curtain/library?source=funimada')).status,401);
+            console.log('ISOLATED_GALLERY_API_ACCEPTANCE_PASS');
+            const health=await req(18081,'/api/system-health',{headers});assert.equal(health.status,200);
+            const sys=await health.json();assert.ok(sys.oracle.memoryTotalBytes>0);assert.equal(sys.ai.error,undefined);
+            console.log('ISOLATED_SYSTEM_HEALTH_PASS');
+          }finally{for(const c of children.reverse())c.kill('SIGTERM')}
+          """
+              cmd=['sudo','-n','docker','run','--rm','-i','--network','none','--memory','320m','--memory-swap','768m','--user','1000:1000','--mount','type=bind,source='+str(candidate)+',target=/candidate,readonly','--mount','type=bind,source='+str(test)+',target=/testdata','--entrypoint','node',image,'--input-type=module','-']
+              # Permit the unprivileged container to read the candidate files without changing live files.
+              subprocess.run(['sudo','-n','chmod','-R','a+rX',str(candidate)],check=True)
+              # Probe the same isolated container configuration before starting either process.
+              probe=subprocess.run(cmd,input="console.log('ISOLATED_NODE_RUNTIME_READY',process.version)",text=True,capture_output=True,timeout=30)
+              print(probe.stdout,flush=True)
+              if probe.returncode:
+                  print('ISOLATED_NODE_PROBE_EXIT',probe.returncode,flush=True)
+              result=subprocess.run(cmd,input=script,text=True,capture_output=True,timeout=180)
+              print(result.stdout,flush=True)
+              if result.returncode:
+                  print('ISOLATED_CONTAINER_EXIT_CODE',result.returncode,flush=True)
+                  # Surface only explicitly recognized runtime errors, not arbitrary live application output.
+                  safe=[v for v in ['permission denied','no such file or directory','failed to create','invalid mount config','executable file not found','memory limit','memoryswap','out of memory','cgroup','cannot allocate memory','exec format error','operation not permitted','read-only file system','OCI runtime','Server exited','Health timeout','AssertionError','Error [ERR_','SQLITE_','EACCES'] if v.lower() in result.stderr.lower()]
+                  print('ISOLATED_STARTUP_DIAGNOSTIC',','.join(safe) or 'unclassified runtime error',flush=True)
+                  print('ISOLATED_ACCEPTANCE_FAILURE',','.join(sorted(set(re.findall(r'\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|ERR_[A-Z_]+|SQLITE_[A-Z_]+)\b',result.stderr)))),flush=True)
+                  raise RuntimeError('Isolated application acceptance failed')
+              print('ISOLATED_REAL_DATABASE_ACCEPTANCE_PASS',flush=True)
+          finally:
+              # Retain only the verification results; disposable database copies are not production.
+              if test.is_dir() and test.parent==stage and test.name.startswith('acceptance-'):
+                  subprocess.run(['sudo','-n','rm','-rf','--',str(test)],check=True)
+          '''
+                  result=subprocess.run(cmd+["python3 -"],input=remote,capture_output=True,text=True,timeout=620)
+                  log(result.stdout)
+                  if result.returncode:
+                      import re
+                      log("ISOLATED_REMOTE_ERROR_CLASSES "+",".join(sorted(set(re.findall(r"\b(?:OperationalError|RuntimeError|AssertionError|PermissionError|CalledProcessError|TimeoutExpired|FileNotFoundError)\b",result.stderr)))))
+                      log("ISOLATED_REMOTE_TRACE_LINES "+",".join(re.findall(r'File "<stdin>", line (\d+)',result.stderr)))
+                      raise RuntimeError("Isolated acceptance failed")
+          try:
+              main()
+          except Exception as e:
+              log("ISOLATED_ACCEPTANCE_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
