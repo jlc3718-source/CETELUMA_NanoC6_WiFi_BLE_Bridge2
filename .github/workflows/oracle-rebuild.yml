@@ -12,7 +12,7 @@ permissions:
 jobs:
   provision:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 70
     env:
       OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
       OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
@@ -36,7 +36,8 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid
+          import datetime, hashlib, json, os, subprocess, tempfile, time, traceback, uuid
+          from email.utils import parsedate_to_datetime
           from cryptography.hazmat.primitives import serialization
           import oci
           from oci.pagination import list_call_get_all_results as all_pages
@@ -48,8 +49,21 @@ jobs:
           ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
           def log(msg):
               print(msg, flush=True)
-          def safe_call(fn, *args, **kwargs):
-              return fn(*args, **kwargs)
+          def throttled(e):
+              detail = (str(getattr(e, 'code', '')) + ' ' + str(getattr(e, 'message', ''))).lower()
+              return e.status == 429 or any(x in detail for x in ('toomanyrequests', 'too many requests', 'too many attempts', 'throttl', 'rate limit', 'ratelimit'))
+          def retry_delay(e, minimum):
+              headers = getattr(e, 'headers', None) or {}
+              value = next((v for k, v in headers.items() if str(k).lower() == 'retry-after'), None)
+              if value is not None:
+                  try:
+                      return max(minimum, float(value))
+                  except (ValueError, TypeError):
+                      try:
+                          return max(minimum, (parsedate_to_datetime(str(value)) - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+                      except (ValueError, TypeError, OverflowError):
+                          pass
+              return minimum
           def main():
               conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
               conf["region"] = REGION
@@ -166,9 +180,10 @@ jobs:
                       if len(subnets) != 1:
                           raise RuntimeError("Expected exactly one existing public subnet")
                       subnet = subnets[0]
-                      # Rotate one domain per 10-minute slot; no burst of launch requests.
-                      slot = int(datetime.datetime.now(datetime.timezone.utc).timestamp() // 600)
-                      ad = domains[slot % len(domains)]
+                      # Rotate availability domains at the one-minute retry cadence.
+                      now = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+                      slot = now // 600
+                      ad = domains[(now // 60) % len(domains)]
                       log("Ampere attempt in availability domain " + ad.rsplit("-", 1)[-1] + ".")
                       if subnet.availability_domain and subnet.availability_domain != ad:
                           log("Subnet is not regional; skipping incompatible availability domain.")
@@ -201,11 +216,17 @@ jobs:
                           result = compute.launch_instance(details, opc_retry_token=token).data
                           log(f"{missing}: launch accepted ({result.lifecycle_state}).")
                       except ServiceError as e:
-                          if e.status in (429, 500, 503):
-                              log(f"{missing}: OCI {e.status} ({e.code}); no further requests this run.")
-                              return
+                          if throttled(e):
+                              delay = retry_delay(e, 600)
+                              log(f"{missing}: OCI rate limit; retry after {delay:.0f} seconds.")
+                              return delay
+                          if e.status in (500, 503):
+                              delay = retry_delay(e, 60)
+                              log(f"{missing}: OCI {e.status} ({e.code}); retry after {delay:.0f} seconds.")
+                              return delay
                           raise
-                      return
+                      # An accepted launch must be reconciled before another launch. End this run.
+                      return None
                   if any(x.lifecycle_state != "RUNNING" for x in found.values()):
                       log("Jason Home 2 exists; waiting for RUNNING.")
                       return
@@ -244,7 +265,30 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as f:
                   f.write("complete=true\n")
           try:
-              main()
+              # GitHub cron cannot run once per minute. Use a bounded serial retry loop
+              # with the existing 10-minute schedule as a watchdog. No concurrent launches.
+              deadline = time.monotonic() + 45 * 60
+              while True:
+                  try:
+                      delay = main()
+                  except ServiceError as e:
+                      if not throttled(e):
+                          raise
+                      delay = retry_delay(e, 600)
+                      log(f"OCI rate limit during reconciliation; retry after {delay:.0f} seconds.")
+                  if delay is None:
+                      break
+                  # Complete the entire cooldown before another OCI request, including
+                  # at a run boundary. Honor longer server-specified Retry-After values.
+                  if delay > 20 * 60:
+                      log("Oracle requires a cooldown longer than this job can safely honor; disable automatic retries for manual review.")
+                      with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                          f.write('long_cooldown=true\n')
+                      break
+                  time.sleep(delay)
+                  if time.monotonic() >= deadline:
+                      log("Retry window complete; next scheduled run may continue.")
+                      break
           except ServiceError as e:
               log(f"OCI request failed: HTTP {e.status} ({e.code}).")
               raise SystemExit(1)
@@ -255,8 +299,8 @@ jobs:
                   log("Failure location: " + os.path.basename(frame.filename) + ":" + str(frame.lineno) + " (" + frame.name + ")")
               raise SystemExit(1)
           PY
-      - name: Disable schedule after Jason Home 2 is provisioned
-        if: steps.provision.outputs.complete == 'true'
+      - name: Disable schedule after Jason Home 2 is provisioned or extended cooldown required
+        if: steps.provision.outputs.complete == 'true' || steps.provision.outputs.long_cooldown == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/oracle-rebuild.yml/disable"
