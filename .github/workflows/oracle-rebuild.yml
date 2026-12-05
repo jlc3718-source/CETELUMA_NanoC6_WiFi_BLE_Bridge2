@@ -93,9 +93,9 @@ jobs:
               boot_volumes, other_volumes = [], []
               for c in compartments:
                   for ad in domains:
-                      boot_volumes.extend(v for v in all_pages(block.list_boot_volumes, ad, c).data
+                      boot_volumes.extend(v for v in all_pages(block.list_boot_volumes, availability_domain=ad, compartment_id=c).data
                                           if v.lifecycle_state not in ACTIVE_EXCLUSIONS)
-                  other_volumes.extend(v for v in all_pages(block.list_volumes, c).data
+                  other_volumes.extend(v for v in all_pages(block.list_volumes, compartment_id=c).data
                                        if v.lifecycle_state not in ACTIVE_EXCLUSIONS)
               used_storage = sum(int(v.size_in_gbs or 0) for v in boot_volumes + other_volumes)
               if other_volumes or used_storage > 200:
