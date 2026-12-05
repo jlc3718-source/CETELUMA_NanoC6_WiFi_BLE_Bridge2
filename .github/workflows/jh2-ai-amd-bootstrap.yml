@@ -14,6 +14,7 @@ on:
           - art
           - network
           - tunnel
+          - audit
         default: inspect
 permissions:
   contents: read
@@ -50,7 +51,7 @@ jobs:
           EXPECTED_PUBLIC = "158.101.103.99"
           EXPECTED_PRIVATE = "10.0.0.49"
           operation = os.environ.get("JH2_OPERATION", "")
-          if operation not in ("inspect", "install", "plan", "prewarm", "art", "network", "tunnel"):
+          if operation not in ("inspect", "install", "plan", "prewarm", "art", "network", "tunnel", "audit"):
               raise SystemExit("Unsupported operation")
 
           def log(s):
@@ -91,7 +92,7 @@ jobs:
           log("AI_BOOT_ATTACHMENT_VERIFIED attached=true")
           web_private = ""
           web_public = ""
-          if operation in ("network", "tunnel"):
+          if operation in ("network", "tunnel", "audit"):
               web_matches = [x for x in all_pages(compute.list_instances, compartment).data
                              if x.display_name == WEB_TARGET and x.lifecycle_state == "RUNNING"]
               if len(web_matches) != 1:
@@ -610,7 +611,7 @@ jobs:
           echo "AI_BOOTSTRAP_COMPLETE model=$MODEL context=4096"
           """
               remote_args = ["bash", "-s", "--", operation]
-              if operation in ("network", "tunnel"):
+              if operation in ("network", "tunnel", "audit"):
                   remote_args.append(web_private)
               p = subprocess.Popen(ssh + remote_args,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -633,9 +634,10 @@ jobs:
               if return_code:
                   log("AI_REMOTE_STAGE_FAILED exit=" + str(return_code))
                   raise SystemExit(1)
-              if operation in ("network", "tunnel"):
+              if operation in ("network", "tunnel", "audit"):
                   web_ssh = ssh[:-1] + ["ubuntu@" + web_public]
                   web_remote = r"""set -euo pipefail
+OP="$1"
           for port in 11434 11435; do
             if ss -ltnH | awk -v p=":$port" '$4 ~ (p "$") {found=1} END {exit !found}'; then
               echo "AI_WEB_PORT_${port}_IN_USE"
@@ -650,8 +652,43 @@ jobs:
           else
             echo AI_WEB_LOOPBACK_11434_API_UNAVAILABLE
           fi
+if [ "$OP" = "audit" ]; then
+  curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);print("AI_WEB_MODEL "+("minicpm-v4.6:1b digest="+m.get("digest","") if m else "selected model absent"))'
+  sudo -n docker inspect --format 'AI_WEB_CONTAINER {{.Name}} running={{.State.Running}} restarts={{.RestartCount}}' jason-home-2-web
+  sudo -n docker exec -u 0 -i jason-home-2-web node --input-type=module <<'NODE'
+  import fs from 'node:fs';
+  import {DatabaseSync} from 'node:sqlite';
+  const html=fs.readFileSync('/app/web/anderson_home.html','utf8');
+  const js=fs.existsSync('/app/web/ai-home.js')?fs.readFileSync('/app/web/ai-home.js','utf8'):'';
+  console.log('AI_WEB_UI '+JSON.stringify({aiTab:html.includes('data-tab="ai-home"'),sevenNightUI:html.includes('Next seven nights'),toggle:js.includes('aihToggle'),currentlyPlaying:js.includes('aihCurrentCurtain'),weeklyPlan:js.includes('aihPlans'),visionReview:js.includes('aihReview'),jsBytes:Buffer.byteLength(js)}));
+  const paths=new Set();
+  for(const pid of fs.readdirSync('/proc').filter(x=>/^\\d+$/.test(x)))try{
+    for(const fd of fs.readdirSync('/proc/'+pid+'/fd'))try{
+      const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);
+      if(p.startsWith('/')&&/\\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p);
+    }catch{}
+  }catch{}
+  let found=false;
+  for(const p of paths){let db;try{
+    db=new DatabaseSync(p,{readOnly:true,timeout:1000});
+    db.exec('PRAGMA busy_timeout=1000; PRAGMA query_only=ON');
+    const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
+    if(!tables.has('meta'))continue;
+    found=true;
+    const meta=k=>{try{return JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
+    const authority=meta('aiHomeAuthorityV2');
+    const vision=tables.has('ai_home_vision_v1')?db.prepare("SELECT review,count(*) n FROM ai_home_vision_v1 GROUP BY review").all():[];
+    const eligible=tables.has('curtain_factory_gifs')?db.prepare('SELECT count(*) n FROM curtain_factory_gifs WHERE frame_count>1 AND effect_id BETWEEN 0 AND 50').get().n:null;
+    const excluded=tables.has('curtain_factory_gifs')?db.prepare('SELECT count(*) n FROM curtain_factory_gifs WHERE effect_id BETWEEN 51 AND 86').get().n:null;
+    const art=tables.has('curtain_internet_art')?db.prepare("SELECT count(*) n FROM curtain_internet_art WHERE kind='gif' AND frame_count>1").get().n:null;
+    console.log('AI_WEB_LIBRARY '+JSON.stringify({authorityEnabled:authority?.enabled??null,revision:authority?.revision??null,planCount:authority?.plans?.length??0,visionCounts:vision,eligibleSmartDawn:eligible,excludedScreenTests:excluded,internetAnimations:art}));
+    break;
+  }catch{}finally{db?.close()}}
+  if(!found)console.log('AI_WEB_LIBRARY database_not_found');
+  NODE
+fi
           """
-                  web_result = subprocess.run(web_ssh + ["bash", "-s"], input=web_remote,
+                  web_result = subprocess.run(web_ssh + ["bash", "-s", "--", operation], input=web_remote,
                                               capture_output=True, text=True, timeout=45)
                   web_lines = web_result.stdout.splitlines()
                   for line in web_lines:
