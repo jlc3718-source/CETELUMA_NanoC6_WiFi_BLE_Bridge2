@@ -11,13 +11,20 @@ def change(a,b):
 change('import {createCurtainBridge} from "./curtain_bridge.mjs";','''import {createCurtainBridge} from "./curtain_bridge.mjs";
 import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";
 import {createLicensedPackImporter} from "./ai_home_gateway_adapter.mjs";
+import {createCurtainLibrary} from "./curtain_library.mjs";
 import {homedir,totalmem,freemem,loadavg,cpus,uptime} from "node:os";
 import {statfsSync} from "node:fs";''')
 # Reuse existing auth and origin check; do not introduce an anonymous control route.
 anchor='  if(!path.startsWith("/api/"))return authenticatedRead(req,res,path);'
 assert s.index('if(!isSession(req))')<s.index(anchor)
 assert s.index('req.headers["sec-fetch-site"]==="cross-site"')<s.index(anchor)
-change(anchor,'''  if(path==="/ai-home"&&method==="GET"){res.writeHead(302,{location:"./#ai-home","cache-control":"no-store"});return res.end();}
+change(anchor,'''  if(path==="/api/curtain/library"&&method==="GET")return send(res,200,jh2Library().list(url.searchParams));
+  if(path==="/api/curtain/library/preview"&&method==="GET"){
+    const a=jh2Library().preview(url.searchParams.get("id"),url.searchParams.get("library"));
+    res.writeHead(200,{"content-type":a.mime,"content-length":a.bytes.length,"cache-control":"private, max-age=300","x-content-type-options":"nosniff"});return res.end(a.bytes);
+  }
+  if(path==="/api/curtain/library/play"&&method==="POST")return send(res,202,jh2Library().play(await input(req)));
+  if(path==="/ai-home"&&method==="GET"){res.writeHead(302,{location:"./#ai-home","cache-control":"no-store"});return res.end();}
   if(path==="/api/ai-home"&&method==="POST"){
     const body=await input(req);
     if(!["status","enable","stop","regenerate","vision-review"].includes(body.op))throw fail(400,"Unknown AI Home operation");
@@ -33,11 +40,12 @@ change(anchor,'''  if(path==="/ai-home"&&method==="GET"){res.writeHead(302,{loca
     return send(res,200,{ok:true,at:Date.now(),oracle:{memoryTotalBytes:totalmem(),memoryAvailableBytes:freemem(),memoryUsedBytes:totalmem()-freemem(),load1m:loadavg()[0],cores:cpus().length,uptimeSeconds:uptime(),diskAvailableBytes:disk.bavail*disk.bsize,processRssBytes:process.memoryUsage().rss},ai,curtainNano:{online:c.online,connected:c.curtain?.connected,firmware:c.firmware,queued:c.queued}});
   }
 '''+anchor)
-change('"curtain_remote.js"]);','"curtain_remote.js","ai-home.js"]);')
+change('"curtain_remote.js"]);','"curtain_remote.js","ai-home.js","curtain-library.js"]);')
 # Use the original gateway's configuration read without replaying obsolete
 # one-time Halloween seeds. The replacement pack importer uses the existing
 # source-controlled bounded licensed-art downloader and retains attribution.
-change('async function route(req,res){','''let jh2AiHomeInstance;
+change('async function route(req,res){','''let jh2AiHomeInstance,jh2LibraryInstance;
+const jh2Library=()=>jh2LibraryInstance??=createCurtainLibrary({db,relay:curtainRelay,enabled:jh2AiEnabled});
 const jh2AiEnabled=()=>meta("aiHomeAuthorityV2",null)?.enabled===true;
 const jh2AiHome=()=>jh2AiHomeInstance??=createGatewayAuthority({
   db,meta,put,config:async()=>{const r=await upstream("/api/calendar");if(!r.calendar)throw fail(503,"Oracle calendar not initialized");return r.calendar;},
@@ -61,6 +69,11 @@ change('http.createServer((req,res)=>route(req,res).catch(e=>{','''if(process.en
 }
 http.createServer((req,res)=>route(req,res).catch(e=>{''')
 f.write_text(s)
+(root/'curtain_library.mjs').write_text((src/'curtain-library.mjs').read_text())
+(root/'web/curtain-library.js').write_text((src/'curtain-library.js').read_text())
+html=root/'web/anderson_home.html';markup=html.read_text()
+assert markup.count('</body>')==1
+html.write_text(markup.replace('</body>','<script src="curtain-library.js"></script>\n</body>',1))
 # Restore the user-selected MiniCPM adapter instead of the earlier Gemma implementation.
 v=(src/'minicpm-vision-review.mjs').read_text()
 v=v.replace("const GEMMA='minicpm-v4.6:1b';","const GEMMA='minicpm-v4.6:1b';\nconst privateEndpoint=new URL(process.env.JH2_LOCAL_AI_URL||'http://10.0.0.49:11434');")
