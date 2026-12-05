@@ -1,0 +1,92 @@
+name: Oracle AMD stage December 4 recovery
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-free-tier-rebuild
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Stage verified data and prepare latest runtime recovery
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if not ip: raise RuntimeError("No primary address")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  s=subprocess.run(cmd+["bash -s"],input="set -eu\numask 077\nBASE=\"$HOME/jh2-restore\"\nmkdir -p \"$BASE/data-stage\"\ntest -s \"$BASE/latest.tar.gz\"\npython3 - <<'PYDATA'\nimport pathlib,tarfile,sqlite3,os,shutil\nbase=pathlib.Path.home()/'jh2-restore'\nstage=base/'data-stage'\nallowed=('opt/jason-home-2/data','home/ubuntu/repo/JasonHomeServer/data')\nn=0\nwith tarfile.open(base/'latest.tar.gz','r|gz') as t:\n for m in t:\n  raw=m.name.lstrip('./')\n  p=pathlib.PurePosixPath(raw)\n  if m.name.startswith('/') or '..' in p.parts:\n   raise RuntimeError('Unsafe archive path')\n  if not any(raw==a or raw.startswith(a+'/') for a in allowed):\n   if m.isdir(): continue\n   raise RuntimeError('Unexpected backup member')\n  if not (m.isdir() or m.isfile()):\n   raise RuntimeError('Unexpected nonregular backup member')\n  dest=stage.joinpath(*p.parts)\n  if m.isdir(): dest.mkdir(parents=True,exist_ok=True); continue\n  dest.parent.mkdir(parents=True,exist_ok=True)\n  with t.extractfile(m) as src, open(dest.with_suffix(dest.suffix+'.tmp'),'wb') as out:\n   shutil.copyfileobj(src,out,1024*1024)\n  os.replace(dest.with_suffix(dest.suffix+'.tmp'),dest)\n  n+=1\nprint('DATA_FILES_STAGED',n,flush=True)\nfor relative in ('opt/jason-home-2/data/jason-home-2.sqlite','home/ubuntu/repo/JasonHomeServer/data/jason-home.sqlite'):\n db=stage/relative\n with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as con:\n  con.execute('PRAGMA cache_size=-8192')\n  con.execute('PRAGMA temp_store=FILE')\n  result=con.execute('PRAGMA quick_check(1)').fetchone()\n  if result!=('ok',): raise RuntimeError('Database quick check failed')\n print('DB_QUICK_CHECK_OK',relative,db.stat().st_size,flush=True)\n(base/'data-stage.ready').write_text('December 4 clean backup validated\\n')\nPYDATA\ncat > \"$BASE/select-runtime.py\" <<'PYRUNTIME'\nimport sys, tarfile, pathlib, shutil, os, re, json\nbase=pathlib.Path.home()/'jh2-restore'\nroot=base/'runtime-stage'\nroot.mkdir(exist_ok=True,mode=0o700)\nlimit=6*1024**3\ntotal=0; count=0; skipped=0\nlinks={}\nskip_dirs={'.git','node_modules','__pycache__','.cache','backups','models','.ollama','data','tmp','cache','logs','venv','.venv'}\nsource_roots=('home/ubuntu/repo/JasonHomeServer/','home/ubuntu/repo/JasonHome2Server/','opt/jason-home-2/')\napp_parts={'app','usr/src/app'}\ndef selected(name):\n for prefix in source_roots:\n  if name.startswith(prefix):\n   rest=name[len(prefix):]\n   return not (set(pathlib.PurePosixPath(rest).parts)&skip_dirs)\n if re.fullmatch(r'var/lib/docker/containers/[^/]+/(config.v2.json|hostconfig.json)',name): return True\n if re.fullmatch(r'var/lib/docker/image/overlay2/layerdb/(?:mounts|sha256)/[^/]+/(?:cache-id|mount-id|init-id|parent|diff)',name): return True\n if re.fullmatch(r'var/lib/docker/image/overlay2/imagedb/content/sha256/[^/]+',name): return True\n if re.fullmatch(r'var/lib/docker/overlay2/[^/]+/(lower|link)',name): return True\n m=re.match(r'var/lib/docker/overlay2/[^/]+/diff/(?:app|usr/src/app)/(.*)',name)\n if m:\n  rest=m.group(1)\n  return not (set(pathlib.PurePosixPath(rest).parts)&skip_dirs)\n if name.startswith(('etc/nginx/sites-available/','etc/nginx/sites-enabled/','etc/nginx/conf.d/')):\n  return bool(re.search(r'jason|jh2|oracle.home|default',name,re.I))\n if name.startswith('etc/systemd/system/'):\n  return bool(re.search(r'jason.home|jh2|oracle.home.development',name,re.I))\n return False\nwith tarfile.open(fileobj=sys.stdin.buffer,mode='r|',ignore_zeros=True) as t:\n for m in t:\n  name=m.name.removeprefix('./').lstrip('/')\n  p=pathlib.PurePosixPath(name)\n  if '..' in p.parts: raise RuntimeError('unsafe backup path')\n  if not selected(name): continue\n  dest=root.joinpath(*p.parts)\n  if m.issym() or m.islnk():\n   links[name]={'target':m.linkname,'hardlink':m.islnk()}\n   continue\n  if not m.isfile(): continue\n  if m.size>256*1024**2: skipped+=1; continue\n  total+=m.size\n  if total>limit: raise RuntimeError('selective recovery exceeded disk guard')\n  dest.parent.mkdir(parents=True,exist_ok=True)\n  with t.extractfile(m) as src,open(dest,'wb') as out:\n   shutil.copyfileobj(src,out,1024*1024)\n  count+=1\n  if count%200==0:\n   print('RUNTIME_FILES_STAGED',count,'bytes',total,flush=True)\n(root/'links.json').write_text(json.dumps(links))\nprint('RUNTIME_SELECTION_COMPLETE',count,'bytes',total,'large_files_skipped',skipped,flush=True)\nPYRUNTIME\nchmod 700 \"$BASE/select-runtime.py\"\necho RUNTIME_EXTRACTOR_READY\n",capture_output=True,text=True,timeout=660)
+                  log(s.stdout)
+                  if s.returncode!=0:
+                      log("Remote data staging failed: exit "+str(s.returncode))
+                      raise RuntimeError("Data staging failed")
+          try:
+              main()
+          except Exception as e:
+              log("Restore staging failed: "+type(e).__name__)
+              raise SystemExit(1)
+          PY
