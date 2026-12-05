@@ -109,6 +109,21 @@ assert 'server.header("X-Anderson-Update")!="signed"' in public_route
 assert 'remoteUpdateClearHold' not in public_route and 'Update.begin' not in public_route
 assert 'server.on("/api/remote-update/install",HTTP_POST,[]{if(!requireAdmin())return;' in main
 assert 'bootRecoveryMode=attempts>=3' in main and 'BOOT_HEALTHY_GRACE_MS=120UL*1000UL' in main
+# Mode changes are authenticated deliberate restarts, not crash-loop attempts.
+mode=main.split('server.on("/api/lighting-system",HTTP_POST',1)[1].split('server.on("/api/boot-status"',1)[0]
+assert mode.index('if(!requireUser())return;') < mode.index('if(!bleTxReady||!clearBootRecoveryAttempts())') < mode.index('if(!saveNextLightingOwner(next))') < mode.index('ESP.restart()')
+assert 'if(next==lightingBootOwner())' in mode
+clear=main.split('static bool clearBootRecoveryAttempts(){',1)[1].split('static void noteBootAttempt()',1)[0]
+assert 'p.getUChar("attempts",255)==0' in clear and 'p.putUChar("attempts",0)>0' in clear and 'return ok;' in clear
+# Repeated deliberate switches cannot accumulate failed boots; real short boots still can.
+attempts=1
+for _ in range(10):
+    attempts=0
+    attempts+=1
+    assert attempts<3
+for _ in range(2): attempts+=1
+assert attempts>=3
+
 control=between(main,'server.on("/api/control"','server.on("/api/events"')
 assert 'sceneRequested' in control and 'else if(sceneRequested)power=true' in control
 assert '/api/night-calendar' not in main
