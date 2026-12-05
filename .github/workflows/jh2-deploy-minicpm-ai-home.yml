@@ -30,7 +30,8 @@ jobs:
           sparse-checkout: |
             tools/jh2-ai-home/promote-minicpm.py
             tools/jh2-ai-home/minicpm-autonomous-review.mjs
-            tools/jh2-ai-home/dashboard.js
+            tools/jh2-ai-home/active-ai-home.js
+            tools/jh2-ai-home/active-ai-home-section.html
             tools/jh2-ai-home/ai-bridge.mjs
           sparse-checkout-cone-mode: false
       - name: Prepare restricted deployment connection
@@ -59,7 +60,7 @@ jobs:
           R="$(ssh "${ssh_opts[@]}" "ubuntu@$HOST" 'set -euo pipefail; sudo -n install -d -o ubuntu -g ubuntu -m 0700 /var/backups/jh2-ai-home; mktemp -d /var/backups/jh2-ai-home/release.XXXXXXXX')"
           case "$R" in /var/backups/jh2-ai-home/release.*) ;; *) echo "AI_DEPLOY_RELEASE_PATH_INVALID"; exit 1;; esac
           ssh "${ssh_opts[@]}" "ubuntu@$HOST" "mkdir -m 700 -- '$R/src'"
-          scp "${scp_opts[@]}" "$GITHUB_WORKSPACE/tools/jh2-ai-home/promote-minicpm.py" "$GITHUB_WORKSPACE/tools/jh2-ai-home/minicpm-autonomous-review.mjs" "$GITHUB_WORKSPACE/tools/jh2-ai-home/dashboard.js" "$GITHUB_WORKSPACE/tools/jh2-ai-home/ai-bridge.mjs" "ubuntu@$HOST:$R/src/"
+          scp "${scp_opts[@]}" "$GITHUB_WORKSPACE/tools/jh2-ai-home/promote-minicpm.py" "$GITHUB_WORKSPACE/tools/jh2-ai-home/minicpm-autonomous-review.mjs" "$GITHUB_WORKSPACE/tools/jh2-ai-home/active-ai-home.js" "$GITHUB_WORKSPACE/tools/jh2-ai-home/active-ai-home-section.html" "$GITHUB_WORKSPACE/tools/jh2-ai-home/ai-bridge.mjs" "ubuntu@$HOST:$R/src/"
           printf 'JH2_RELEASE_DIR=%s\n' "$R" >> "$GITHUB_ENV"
           cat > "$RUNNER_TEMP/jh2-minicpm-deploy.sh" <<'REMOTE'
           set -euo pipefail
@@ -112,7 +113,7 @@ jobs:
             exit 0
           fi
           curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77"),"dedicated MiniCPM tunnel/model not ready";print("AI_DEPLOY_MODEL_TUNNEL_OK minicpm-v4.6:1b")'
-          files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/ai-home.js web/dashboard.js)
+          files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/anderson_home.html web/ai-home.js)
           for f in "${files[@]}"; do
             mkdir -p "$B/$(dirname "$f")" "$S/$(dirname "$f")"
             sudo -n docker cp "$G:/app/$f" "$B/$f"
@@ -124,7 +125,9 @@ jobs:
           IMAGE="$(sudo -n docker inspect --format '{{.Image}}' "$G")"
           NODE="$(sudo -n docker exec "$G" sh -c 'command -v node')"
           for f in "${files[@]}"; do
-            sudo -n docker run --rm --network host --read-only --user 0:0 --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" --check "/stage/$f"
+            case "$f" in
+              *.mjs|*.js) sudo -n docker run --rm --network host --read-only --user 0:0 --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" --check "/stage/$f" ;;
+            esac
           done
           BRIDGE_NAME="jh2-minicpm-private-bridge"
           BRIDGE_CREATED=0
@@ -261,7 +264,7 @@ jobs:
           done
           sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel,gemmaRequest} from "/app/ai_home_vision_review.mjs";import {createLocalAI} from "/app/local_ai.mjs";const m=createLocalAI({url:process.env.JH2_AI_BRIDGE_URL,model:"minicpm-v4.6:1b",request:gemmaRequest});if(visionModel()!=="minicpm-v4.6:1b"||preferredPlanningModel()!==visionModel()||m.model!==visionModel()||!(await m.status()).ok)process.exit(1);console.log("AI_DEPLOY_RUNTIME_ROUTING_OK minicpm-v4.6:1b")'
           curl -fsS --max-time 12 http://127.0.0.1:11434/api/tags | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77");print("AI_DEPLOY_LIVE_TUNNEL_OK minicpm-v4.6:1b")'
-          node -e 'const fs=require("fs");const h=fs.readFileSync("/app/web/anderson_home.html","utf8");const j=fs.readFileSync("/app/web/dashboard.js","utf8");if(!h.includes("data-tab=\"ai-home\"")||!h.includes("Next seven nights")||!j.includes("aihToggle")||!j.includes("aihCurrentCurtain")||!j.includes("MiniCPM online"))process.exit(1);console.log("AI_DEPLOY_UI_VERIFIED tab=ai-home seven_nights=7 current_playback=ready")'
+          node -e 'const fs=require("fs");const h=fs.readFileSync("/app/web/anderson_home.html","utf8");const j=fs.readFileSync("/app/web/ai-home.js","utf8");for(const s of ["data-page=\"ai-home\"","aiHomeDashboard","Currently playing","Next seven nights","Animation library","System health"])if(!h.includes(s))throw Error("Missing AI Home panel "+s);for(const s of ["ai2Master","ai2Curtain","ai2Exterior","ai2Plans","ai2Review","ai2HealthCards","minicpm"])if(!j.includes(s))throw Error("Missing AI Home control "+s);if(h.includes("aihStop")||h.includes("aihToggle")||j.includes("aihStop")||j.includes("aihToggle"))throw Error("Old AI Home controls remain");console.log("AI_DEPLOY_UI_VERIFIED AI-only master weekly playback review health")'
           sudo -n docker exec -u 0 "$G" node /tmp/jh2-ai-library-snapshot.mjs > "$B/library-after.jsonl"
           chmod 600 "$B/library-after.jsonl"
           python3 - "$B/library-before.jsonl" "$B/library-after.jsonl" <<'PY'
