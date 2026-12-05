@@ -11,6 +11,7 @@ on:
           - install
           - plan
           - prewarm
+          - art
         default: inspect
 permissions:
   contents: read
@@ -45,7 +46,7 @@ jobs:
           EXPECTED_PUBLIC = "158.101.103.99"
           EXPECTED_PRIVATE = "10.0.0.49"
           operation = os.environ.get("JH2_OPERATION", "")
-          if operation not in ("inspect", "install", "plan", "prewarm"):
+          if operation not in ("inspect", "install", "plan", "prewarm", "art"):
               raise SystemExit("Unsupported operation")
 
           def log(s):
@@ -299,6 +300,96 @@ jobs:
             echo "AI_PREWARM_OOM_EVENTS count=$OOM_COUNT"
             if [ "$OOM_COUNT" -ne 0 ]; then echo AI_OOM_DURING_PREWARM; exit 62; fi
             echo "AI_PREWARM_COMPLETE model=$MODEL keep_alive=indefinite timer=enabled"
+            exit 0
+          fi
+          if [ "$OP" = "art" ]; then
+            if ! command -v ollama >/dev/null 2>&1 || ! systemctl is-active --quiet ollama; then echo AI_ART_SERVICE_NOT_READY; exit 70; fi
+            if ! ollama show "$MODEL" >/dev/null 2>&1; then echo AI_ART_MODEL_MISSING; exit 71; fi
+            MODEL_ROW=$(ollama list | awk -v m="$MODEL" 'NR>1 && $1==m {print $2, $3; exit}')
+            read -r MODEL_DIGEST MODEL_SIZE <<EOF
+          $MODEL_ROW
+          EOF
+            if [[ "$MODEL_DIGEST" != "$DIGEST_PREFIX"* ]]; then echo AI_ART_MODEL_DIGEST_MISMATCH; exit 72; fi
+            LISTENERS=$(ss -ltnH | awk '$4 ~ /:11434$/ {print $4}' | tr '\n' ' ')
+            case "$LISTENERS" in *127.0.0.1:11434*|*'[::1]:11434'*) ;; *) echo AI_LOOPBACK_BIND_FAILED; exit 38;; esac
+            case "$LISTENERS" in *0.0.0.0:11434*|*'[::]:11434'*|*'*:11434'*) echo AI_PUBLIC_BIND_REJECTED; exit 39;; esac
+            START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+            ART_GEN_OK=0
+            ART_VISION_OK=0
+            echo AI_ART_GENERATION_BEGIN canvas=8x8 target=40x40
+            if python3 - <<'ART_REQUEST' | curl -fsS --max-time 300 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434/api/chat | python3 -c 'import hashlib,json,re,sys,pathlib;d=json.load(sys.stdin);m=d.get("message") or {};assert not str(m.get("thinking","")).strip(),"thinking output populated";p=json.loads(m.get("content",""));rows=p.get("rows");assert isinstance(rows,list) and len(rows)==8,"art must have eight rows";assert all(isinstance(x,str) and len(x)==8 and re.fullmatch(r"[.GRYB]{8}",x) for x in rows),"invalid 8x8 pixel grid";flat="".join(rows);assert flat.count("G")>=10 and flat.count("R")>=1 and flat.count("Y")>=1 and flat.count("B")>=1,"missing tree colors or features";pathlib.Path("/tmp/jh2-ai-art-grid.json").write_text(json.dumps(p));print("AI_ART_GENERATION_OK seconds=%.1f eval_tokens=%s green=%d red=%d yellow=%d trunk=%d grid_sha=%s"%(float(d.get("total_duration",0))/1e9,d.get("eval_count","?"),flat.count("G"),flat.count("R"),flat.count("Y"),flat.count("B"),hashlib.sha256(json.dumps(p).encode()).hexdigest()[:16]))'
+          import json
+          schema={
+            "type":"object",
+            "properties":{"rows":{"type":"array","items":{"type":"string","minLength":8,"maxLength":8,"pattern":"^[.GRYB]{8}$"},"minItems":8,"maxItems":8}},
+            "required":["rows"],
+            "additionalProperties":False
+          }
+          system="Create original symmetrical 8 by 8 pixel art of a Christmas tree with a star, red ornaments, green branches and a brown trunk. Use only . for background, G for green branches, R for red ornaments, Y for the star, and B for the brown trunk. Return exactly eight rows of eight characters in the supplied JSON schema. Keep the star at the top and trunk at the bottom. No explanation."
+          print(json.dumps({
+            "model":"minicpm-v4.6:1b",
+            "messages":[{"role":"system","content":system},{"role":"user","content":"Draw one clear Christmas tree sprite. Return only the structured pixel rows."}],
+            "format":schema,
+            "think":False,
+            "stream":False,
+            "keep_alive":-1,
+            "options":{"num_ctx":4096,"num_predict":128,"num_thread":2,"num_batch":256,"temperature":0.2}
+          }))
+          ART_REQUEST
+            then
+              ART_GEN_OK=1
+            else
+              echo AI_ART_GENERATION_FAILED
+            fi
+            if [ "$ART_GEN_OK" -eq 1 ]; then
+              echo AI_ART_VISION_BEGIN generated_sprite=40x40
+              if python3 - <<'ART_VISION_REQUEST' | curl -fsS --max-time 300 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434/api/generate | python3 -c 'import json,sys;d=json.load(sys.stdin);r=" ".join(str(d.get("response","")).split());assert r,"empty vision response";assert "tree" in r.lower(),"generated artwork not recognized as a tree";print("AI_ART_VISION_OK seconds=%.1f eval_tokens=%s label=%s"%(float(d.get("total_duration",0))/1e9,d.get("eval_count","?"),r[:160]))'
+          import base64,json,pathlib,struct,sys,zlib
+          obj=json.loads(pathlib.Path("/tmp/jh2-ai-art-grid.json").read_text())
+          rows=obj["rows"]
+          colors={".":(0,0,0),"G":(0,185,59),"R":(220,24,72),"Y":(255,215,0),"B":(139,69,19)}
+          raw=bytearray()
+          for row in rows:
+              line=bytearray([0])
+              for cell in row:
+                  line.extend(colors[cell]*5)
+              for _ in range(5): raw.extend(line)
+          def chunk(kind,data):
+              return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data)&0xffffffff)
+          w=h=40
+          png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">2I5B",w,h,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(bytes(raw),9))+chunk(b"IEND",b"")
+          payload={"model":"minicpm-v4.6:1b","prompt":"Identify the single main object in this pixel artwork. Reply with only its short common object name.","images":[base64.b64encode(png).decode("ascii")],"think":False,"stream":False,"keep_alive":-1,"options":{"num_ctx":4096,"num_predict":48,"num_thread":2,"num_batch":256,"temperature":0}}
+          json.dump(payload,sys.stdout)
+          ART_VISION_REQUEST
+                then
+                  ART_VISION_OK=1
+                else
+                  echo AI_ART_VISION_FAILED
+                fi
+            else
+              echo AI_ART_VISION_SKIPPED
+            fi
+            rm -f /tmp/jh2-ai-art-grid.json
+            python3 - <<'ART_METRICS'
+          import pathlib,subprocess
+          v={}
+          for line in pathlib.Path('/proc/meminfo').read_text().splitlines():
+              k,_,x=line.partition(':')
+              if k in ('MemAvailable','SwapTotal','SwapFree'): v[k]=int(x.split()[0])
+          cg=pathlib.Path('/sys/fs/cgroup')/pathlib.Path(subprocess.check_output(['systemctl','show','-p','ControlGroup','--value','ollama'],text=True).strip().lstrip('/'))
+          def read(name):
+              try:return int((cg/name).read_text().strip())
+              except Exception:return -1
+          swap_used=max(0,v.get('SwapTotal',0)-v.get('SwapFree',0))
+          print('AI_ART_MEMORY available_mib=%d swap_used_mib=%d service_current_mib=%d service_peak_mib=%d service_swap_mib=%d'%(
+              v.get('MemAvailable',0)//1024,swap_used//1024,read('memory.current')//(1024*1024),
+              read('memory.peak')//(1024*1024),read('memory.swap.current')//(1024*1024)))
+          ART_METRICS
+            OOM_COUNT=$(sudo -n journalctl -k --since "$START_TIME" --no-pager -o cat 2>/dev/null | grep -Eci 'out of memory|killed process' || true)
+            echo "AI_ART_OOM_EVENTS count=$OOM_COUNT"
+            if [ "$OOM_COUNT" -ne 0 ]; then echo AI_OOM_DURING_ART; exit 73; fi
+            if [ "$ART_GEN_OK" -ne 1 ] || [ "$ART_VISION_OK" -ne 1 ]; then echo "AI_ART_QUALIFICATION_FAILED generation=$ART_GEN_OK vision=$ART_VISION_OK"; exit 74; fi
+            echo "AI_ART_QUALIFICATION_COMPLETE model=$MODEL"
             exit 0
           fi
           if [ "$OP" = "inspect" ]; then exit 0; fi
