@@ -1,0 +1,99 @@
+name: Verify updated Google Drive editor authorization
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-compact-web-source-recovery
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Test actual existing recovery credential in private extraction destination
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone >/dev/null
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  import pathlib,configparser
+                  cfg=os.path.join(tmp,"config")
+                  source="jh2-restore/transfer-private/jh2-migration-recovery/readonly.conf"
+                  with open(cfg,"wb") as f:
+                      os.fchmod(f.fileno(),0o600)
+                      if subprocess.run(cmd+["cat "+source],stdout=f,stderr=subprocess.DEVNULL,timeout=60).returncode:raise RuntimeError("Existing backup connection unavailable")
+                  c=configparser.ConfigParser(interpolation=None);c.read(cfg)
+                  scope=c["jh2-readonly"].get("scope","unspecified")
+                  log("EXISTING_REMOTE_SCOPE "+scope if scope in ("drive","drive.readonly","drive.file","drive.metadata.readonly","drive.appfolder","unspecified") else "EXISTING_REMOTE_SCOPE other")
+                  env=dict(os.environ,HOME=tmp)
+                  base=["rclone","--config",cfg,"--drive-root-folder-id","1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1"]
+                  remote="jh2-readonly:"
+                  probe=".jh2-write-test-"+uuid.uuid4().hex+".txt"
+                  payload=b"JH2 destination authorization verification\n"
+                  result=subprocess.run(base+["rcat",remote+probe,"--size",str(len(payload)),"--retries","1","--low-level-retries","1"],input=payload,capture_output=True,env=env,timeout=90)
+                  if result.returncode:
+                      message=result.stderr.decode(errors="replace").lower()
+                      log("DRIVE_WRITE_TEST_FAILED "+("INSUFFICIENT_OAUTH_SCOPE" if "insufficient authentication scopes" in message or "insufficientpermissions" in message or "access_token_scope_insufficient" in message else "PERMISSION_DENIED" if "403" in message or "permission" in message else "DESTINATION_NOT_ACCESSIBLE" if "404" in message or "not found" in message else "OTHER"))
+                      raise RuntimeError("Drive write test did not pass")
+                  back=subprocess.run(base+["cat",remote+probe],capture_output=True,env=env,timeout=90)
+                  if back.returncode or back.stdout!=payload:raise RuntimeError("Drive write readback failed")
+                  log("DRIVE_WRITE_READBACK_PASS")
+                  cleanup=subprocess.run(base+["deletefile",remote+probe],capture_output=True,env=env,timeout=90)
+                  log("PROBE_CLEANUP_PASS" if cleanup.returncode==0 else "PROBE_RETAINED")
+                  log("DESTINATION_AUTHORIZATION_PASS")
+          try:
+              main()
+          except Exception as e:
+              log("DRIVE_AUTHORIZATION_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
