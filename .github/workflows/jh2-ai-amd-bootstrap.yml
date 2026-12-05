@@ -184,6 +184,7 @@ jobs:
           if sudo -n true 2>/dev/null; then echo AI_SUDO_AVAILABLE; else echo AI_SUDO_UNAVAILABLE; exit 30; fi
           if command -v ollama >/dev/null 2>&1; then echo "AI_OLLAMA_BINARY present version=$(ollama --version 2>/dev/null | tr -cd 'A-Za-z0-9 ._-')"; else echo AI_OLLAMA_BINARY absent; fi
           if systemctl is-active --quiet ollama 2>/dev/null; then echo AI_OLLAMA_SERVICE active; else echo AI_OLLAMA_SERVICE inactive; fi
+          if [ "$OP" = "audit" ]; then echo AI_REMOTE_AUDIT_READY; exit 0; fi
           if [ "$OP" = "plan" ]; then
             if ! command -v ollama >/dev/null 2>&1 || ! systemctl is-active --quiet ollama; then echo AI_PLAN_SERVICE_NOT_READY; exit 50; fi
             if ! ollama show "$MODEL" >/dev/null 2>&1; then echo AI_PLAN_MODEL_MISSING; exit 51; fi
