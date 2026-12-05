@@ -4,7 +4,7 @@ const by=id=>document.getElementById(id);
 const put=(el,value)=>{if(el)el.textContent=String(value??'')};
 const make=(tag,cls,value)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(value!==undefined)put(n,value);return n};
 const page=()=>document.querySelector('.page[data-page="ai-home"]');
-let state=null,busy=false,loading=false,lastCurrent='',lastPlans='',lastReview='',healthBusy=false,healthData=null;
+let state=null,busy=false,loading=false,lastCurtain='',lastExterior='',lastPlans='',lastReview='',healthBusy=false,healthData=null;
 async function api(op,input={}){
  const r=await fetch('./api/ai-home',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',cache:'no-store',body:JSON.stringify({op,input})});
  const j=await r.json();if(!r.ok||j.error)throw Error(j.error||'AI Home is unavailable');return j;
@@ -49,8 +49,8 @@ function renderCurtain(s){
  const delivered=!!(c.active&&c.online&&c.connected&&c.commandState==='applied'&&c.bleTransmitted===true);
  const frames=delivered?(p?.animationPreview||[]).filter(validImage):[];
  const key=JSON.stringify([c.phase,c.sha256,c.night,c.active,c.online,c.connected,c.commandState,c.bleTransmitted,c.physicalPlaybackConfirmed,p?.artwork,frames.length]);
- if(key===lastCurrent&&host.childNodes.length)return;
- lastCurrent=key;host.replaceChildren();
+ if(key===lastCurtain&&host.childNodes.length)return;
+ lastCurtain=key;host.replaceChildren();
  const copy=make('div','ai2Copy');
  copy.append(make('h3','', 'Curtain'),make('p','ai2Sub',!s.enabled?'Original Jason Home 2 control':!c.active?'No AI curtain animation is scheduled right now':!delivered?'Waiting for device delivery acknowledgment':p?.artwork||'AI curtain animation'));
  const ack=c.physicalPlaybackConfirmed?'Controller playback confirmed':c.bleTransmitted?'Bluetooth delivery acknowledged · no camera feed':c.connected?'Controller connected · awaiting delivery':(c.phase||'Checking curtain status');
@@ -73,7 +73,7 @@ function renderExterior(s){
  const status=active?owner+' reports an active lighting scene':owner+' is waiting for its scheduled window';
  const effect=[core.effect||p?.effect,core.pattern||p?.pattern,Number.isFinite(Number(core.speed??p?.speed))?'speed '+(core.speed??p.speed)+'%':null].filter(Boolean).join(' · ');
  const key=JSON.stringify([s.enabled,core,active,p?.night,p?.theme,p?.effect,p?.pattern,p?.speed,palette]);
- if(key===lastCurrent+':exterior'&&host.childNodes.length)return;
+ if(key===lastExterior&&host.childNodes.length)return;
  host.replaceChildren();
  const copy=make('div','ai2Copy');
  copy.append(make('h3','', 'Exterior lights'),make('p','ai2Sub',active?currentTitle:(s.enabled?'No AI exterior scene is playing right now':'Original exterior schedule is in control')),make('p','ai2StatusText',status));
@@ -85,7 +85,7 @@ function renderExterior(s){
  host.append(row);
  if(!active&&s.enabled)host.append(make('p','ai2Footnote','AI is preparing future scenes; device output remains unchanged until the next scheduled AI show.'));
  if(active)host.append(make('p','ai2Footnote','Live scheduler status and planned palette. This is not a camera feed.'));
- lastCurrent+= ' :exterior'; 
+ lastExterior=key; 
 }
 function renderPlans(s){
  const host=by('ai2Plans');if(!host)return;
@@ -110,9 +110,9 @@ function renderPlans(s){
    if(p.artSource)card.append(make('p','ai2Meta','Source · '+p.artSource));
    if(p.explanation)card.append(make('p','ai2Sub',p.explanation));
    if(p.visionLabels?.length)card.append(make('p','ai2Meta','Image labels · '+p.visionLabels.map(v=>v.label+(v.confirmed?' (confirmed)':'')).join(' · ')));
-   const regen=make('button','ai2Button ai2Regen',pending?'Regeneration requested':'Regenerate this night');
-   regen.type='button';regen.disabled=busy||pending;regen.addEventListener('click',()=>perform('regenerate',{night:p.night}));card.append(regen);
   }
+  const regen=make('button','ai2Button ai2Regen',pending?'Regeneration requested':'Regenerate this night');
+  regen.type='button';regen.disabled=busy||pending;regen.addEventListener('click',()=>perform('regenerate',{night:d.night}));card.append(regen);
   card.append(make('p','ai2Footnote',time(d.start)+' – '+time(d.end)+' · uses Jason Home 2 schedule'));
   host.append(card);
  }
