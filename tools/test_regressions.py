@@ -38,10 +38,11 @@ assert re.search(r'\.title=[A-Za-z_$][\w$]*\+" "\+[A-Za-z_$][\w$]*', web) and "p
 speed_block=re.search(r'static const uint8_t EVENT_SPEEDS\[\]\s*=\s*\{(.*?)\};',ev,re.S); assert speed_block
 speed_values=[int(x) for x in re.findall(r'\b\d+\b',speed_block.group(1))]; assert len(speed_values)==210 and max(speed_values)<=2
 assert 'EVENT_SPEEDS[index]>2?2:EVENT_SPEEDS[index]' in ev
-assert 'scheduledEventSpeedHint=constrain(o.speed,1,2)' in main and 'next.speed=constrain(sp,1,2)' in main
-assert 'sp=min((uint8_t)2,qs)' in main
+assert 'static int profileMaxSpeed(int oldMax=5){return newLighting()?8:oldMax;}' in main
+assert 'scheduledEventSpeedHint=constrain(o.speed,1,profileMaxSpeed(2))' in main and 'next.speed=constrain(sp,1,profileMaxSpeed(2))' in main
+assert 'sp=min((uint8_t)profileMaxSpeed(2),qs)' in main
 assert 'String raw=String("v5|")' in main and 'if(runningTheme.effect==Effect::Breath)runningTheme.effect=Effect::Strobe;' in main
-assert re.search(r'\.max=["\']2["\']', web) and 'id="eventsSpeed" type="range" min="1" max="2"' in web
+assert 'speedInput.max=window.andersonLightingOwner==="new"?"8":"2"' in web and 'id="eventsSpeed" type="range" min="1" max="2"' in web
 assert 'savedColorLabels' in web and re.search(r'\.name\|\|NAMED_COLOR_PALETTE\[[^\]]+\]\?\.name', web)
 
 assert web.index('let savedColors=[],savedColorLabels=[];') < web.index('function semanticColorName') < web.index('function renderColorBuilder')
