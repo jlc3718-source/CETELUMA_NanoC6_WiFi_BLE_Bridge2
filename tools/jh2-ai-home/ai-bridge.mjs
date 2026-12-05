@@ -13,12 +13,13 @@ if(!privateIPv4(listenIp)||!privateIPv4(allowedIp)||listenIp===allowedIp){
 }
 const server=net.createServer(client=>{
   const peer=String(client.remoteAddress||'').replace(/^::ffff:/,'');
-  if(peer!==allowedIp){client.destroy();return;}
+  if(peer!==allowedIp){console.error('AI_BRIDGE_REJECTED peer='+peer);client.destroy();return;}
   const upstream=net.connect({host:'127.0.0.1',port:11434});
+  upstream.on('connect',()=>console.log('AI_BRIDGE_UPSTREAM_CONNECTED peer='+peer));
   client.pipe(upstream);
   upstream.pipe(client);
-  client.on('error',()=>upstream.destroy());
-  upstream.on('error',()=>client.destroy());
+  client.on('error',error=>{console.error('AI_BRIDGE_CLIENT_FAILED code='+(error.code||'unknown'));upstream.destroy()});
+  upstream.on('error',error=>{console.error('AI_BRIDGE_UPSTREAM_FAILED code='+(error.code||'unknown'));client.destroy()});
 });
 server.on('error',error=>{
   console.error('AI_BRIDGE_START_FAILED code='+(error.code||'unknown'));
