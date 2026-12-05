@@ -103,7 +103,7 @@ export function createLicensedPackImporter({db,search=commonsSearch,clock=Date.n
     const context={...plan,subject:plan?.subject||pack.subject,event:plan?.event||pack.category};
     const art=await search(context,still);
     if(!art||!still()||!holidayCompatible(context,art,true))return null;
-    if(!/^(?:CC0(?: 1\\.0)?|Public domain|CC BY(?:-SA)? [234]\\.0)$/i.test(art.license||''))throw Error('Unapproved artwork license');
+    if(!/^(?:CC0(?: 1\.0)?|Public domain|CC BY(?:-SA)? [234]\.0)$/i.test(art.license||''))throw Error('Unapproved artwork license');
     const u=new URL(art.url);if(u.protocol!=='https:'||u.hostname!=='commons.wikimedia.org'||u.username||u.password||u.port)throw Error('Unapproved attribution URL');
     const bytes=Buffer.from(art.gif);
     if(bytes.length>MAX_GIF)throw Error('Artwork too large');
