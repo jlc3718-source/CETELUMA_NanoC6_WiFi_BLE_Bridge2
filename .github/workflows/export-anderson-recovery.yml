@@ -1,0 +1,33 @@
+name: Export Anderson recovery source
+on:
+  push:
+    branches: ['backup-export/anderson-20261205']
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '4c40d2e36c02d509a092a73ce465bfeb2979cb8a'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Package immutable recovery refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/anderson-recovery
+          git fetch --no-tags origin 5ff039e4e5aaacf856b3146b89bfed172d9a1d50 8f5f5372599478249ec56fa122e648c1e8650556
+          git archive --format=zip --prefix=Anderson-Home-3.1.108/ 4c40d2e36c02d509a092a73ce465bfeb2979cb8a > /tmp/anderson-recovery/Anderson-Home-3.1.108-source.zip
+          git archive --format=zip --prefix=Anderson-Home-main-before-dual/ 5ff039e4e5aaacf856b3146b89bfed172d9a1d50 > /tmp/anderson-recovery/Anderson-Home-main-before-dual-source.zip
+          git show 8f5f5372599478249ec56fa122e648c1e8650556:latest.json > /tmp/anderson-recovery/signed-ota-latest.json
+          cd /tmp/anderson-recovery
+          unzip -tq Anderson-Home-3.1.108-source.zip
+          unzip -tq Anderson-Home-main-before-dual-source.zip
+          sha256sum *.zip *.json > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Anderson-source-recovery-20261205
+          path: /tmp/anderson-recovery/
+          retention-days: 90
