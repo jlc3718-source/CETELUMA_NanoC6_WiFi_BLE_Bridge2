@@ -1,0 +1,125 @@
+name: Oracle original public IP recovery
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-free-tier-rebuild
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Recover original address if safely assignable
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              old_address = "150.136.245.51"
+              try:
+                  old = network.get_public_ip_by_ip_address(oci.core.models.GetPublicIpByIpAddressDetails(ip_address=old_address)).data
+              except ServiceError as e:
+                  log(f"Original public IP lookup: HTTP {e.status} ({e.code}).")
+                  if e.status in (403,404):
+                      log("Original IP is not accessible in this tenancy; current address preserved.")
+                      return
+                  raise
+              children = all_pages(identity.list_compartments, compartment, compartment_id_in_subtree=True, access_level="ACCESSIBLE").data
+              compartments = {compartment} | {c.id for c in children if c.lifecycle_state == "ACTIVE"}
+              log("Original public IP lifetime: " + old.lifetime)
+              log("Original public IP state: " + old.lifecycle_state)
+              if old.compartment_id not in compartments or old.lifetime != "RESERVED" or old.private_ip_id or getattr(old,"assigned_entity_id",None) or old.lifecycle_state != "AVAILABLE":
+                  log("Original address not an unassigned reserved IP owned by this tenancy; no changes.")
+                  return
+              instances = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(instances) != 1:
+                  log("AMD target not uniquely verified; no changes.")
+                  return
+              attachments = all_pages(compute.list_vnic_attachments, compartment, instance_id=instances[0].id).data
+              vnics = [network.get_vnic(a.vnic_id).data for a in attachments if a.lifecycle_state == "ATTACHED"]
+              primary = [v for v in vnics if v.is_primary]
+              if len(primary) != 1:
+                  log("Primary VNIC not uniquely verified; no changes.")
+                  return
+              v = primary[0]
+              if v.public_ip == old_address:
+                  log("Original public IP already assigned.")
+                  return
+              # Preserve the working primary public IP; use a secondary private IP only if the old address is confirmed available.
+              secondary = network.create_private_ip(oci.core.models.CreatePrivateIpDetails(vnic_id=v.id,display_name="jh2-recovered-public-ip")).data
+              try:
+                  result = network.update_public_ip(old.id,oci.core.models.UpdatePublicIpDetails(private_ip_id=secondary.id)).data
+                  log("Original IP assignment accepted: " + result.lifecycle_state)
+              except Exception:
+                  network.delete_private_ip(secondary.id)
+                  raise
+              for _ in range(6):
+                  time.sleep(3)
+                  current = network.get_public_ip(old.id).data
+                  if current.lifecycle_state == "ASSIGNED" and current.private_ip_id == secondary.id:
+                      log("Original IP assigned to AMD secondary private IP; primary address preserved. Guest networking still requires verification.")
+                      return
+              log("Original IP assignment not yet verified.")
+          try:
+              main()
+          except ServiceError as e:
+              log(f"OCI request failed: HTTP {e.status} ({e.code}).")
+              raise SystemExit(1)
+          except Exception as e:
+              log("IP recovery halted: " + type(e).__name__)
+              for frame in traceback.extract_tb(e.__traceback__):
+                  log("Failure location: " + os.path.basename(frame.filename) + ":" + str(frame.lineno))
+              raise SystemExit(1)
+          PY
