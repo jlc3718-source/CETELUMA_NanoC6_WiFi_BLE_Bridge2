@@ -104,23 +104,12 @@ jobs:
           # Its tick predates the later master-OFF integration. Adapt only that
           # missing prerequisite for isolated qualification; never enable live playback.
           old="    if n!=1:raise RuntimeError('Missing curtain tick scheduler anchor')"
-          new="""    if n!=1:
-                  s=replace(s,' function tick(){\n  tickShowSequence();',' function tick(){\n  if(masterOffActive())return;\n  if(aiAuthority().enabled){aiHomeTick();return;}\n  tickShowSequence();')"""
+          new="    if n!=1:\n        s=replace(s,"+repr(" function tick(){\n  tickShowSequence();")+","+repr(" function tick(){\n  if(masterOffActive())return;\n  if(aiAuthority().enabled){aiHomeTick();return;}\n  tickShowSequence();")+")"
           assert s.count(old)==1
           s=s.replace(old,new,1)
           s=s.replace("return {assetPreview,status,masterOffActive,","return {assetPreview,status,lastPlayable,").replace("return {stageAiAsset,setAiHomeAuthority,aiHomePlayback,assetPreview,status,masterOffActive,","return {stageAiAsset,setAiHomeAuthority,aiHomePlayback,masterOffActive,setMasterOffUntil,assetPreview,status,lastPlayable,")
           old="    s=replace(s,' // Oracle-owned preferred show, independent of the latest manual single effect.',helper+"
           assert s.count(old)==1
-          guard="""    helper+=r'''
-           function masterOffActive(){return Number(get('masterOffUntil',0))>now();}
-           function setMasterOffUntil(until){
-             if(!Number.isSafeInteger(until)||until<0)throw fail(400,'Invalid master OFF deadline');
-             put('masterOffUntil',until);put('aiHomeAppliedV2',null);
-             if(masterOffActive()){cancelAiPending();enqueue('power',{on:false},null,'master-off');}
-             return {ok:true,active:masterOffActive()};
-           }
-          '''
-          """
           # Dedent helper injection relative to the Python function body.
           guard='    helper+=r"""\n function masterOffActive(){return Number(get(\'masterOffUntil\',0))>now();}\n function setMasterOffUntil(until){if(!Number.isSafeInteger(until)||until<0)throw fail(400,\'Invalid master OFF deadline\');put(\'masterOffUntil\',until);put(\'aiHomeAppliedV2\',null);if(masterOffActive()){cancelAiPending();enqueue(\'power\',{on:false},null,\'master-off\');}return {ok:true,active:masterOffActive()};}\n"""\n'
           s=s.replace(old,guard+old,1)
@@ -265,6 +254,44 @@ jobs:
           echo GITHUB_SOURCE_CANDIDATE_COMPILED
           node --test "$P/autonomous.test.mjs"
           echo AUTONOMOUS_TEST_SUITE_PASS
+          cat > "$P/curtain-authority-recovery.test.mjs" <<'NODE'
+          import assert from 'node:assert/strict';
+          import {DatabaseSync} from 'node:sqlite';
+          import {createCurtainBridge} from './curtain_bridge.mjs';
+          const db=new DatabaseSync(':memory:');
+          const now=Date.parse('2026-12-05T23:00:00Z');
+          const bridge=createCurtainBridge({db,now:()=>now});
+          const set=(k,v)=>db.prepare('INSERT INTO curtain_meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k,JSON.stringify(v));
+          try{
+            const dark=Buffer.alloc(6400);for(let i=3;i<6400;i+=4)dark[i]=255;
+            const red=Buffer.from(dark);red[0]=255;
+            const a=await bridge.stageAiAsset({frames:[dark,red,dark].map(x=>x.toString('base64')),delays:[100,100,100],name:'Isolated test'},()=>true);
+            assert.ok(a.bytes>0&&a.bytes<=102400);
+            assert.ok(db.prepare('SELECT bytes FROM curtain_assets WHERE sha=?').get(a.sha256).bytes.length);
+            await assert.rejects(bridge.stageAiAsset({frames:[dark,red,dark].map(x=>x.toString('base64')),delays:[100,100,100]},()=>false),/cancelled/);
+            bridge.setAiHomeAuthority({enabled:true,revision:1,holdUntil:0,plans:[{night:'2026-12-05',start:now-1000,end:now+3600000,assetSha:a.sha256}]});
+            assert.equal(bridge.aiHomePlayback().enabled,true);
+            assert.equal(db.prepare('SELECT count(*) n FROM curtain_commands').get().n,0);
+            assert.throws(()=>bridge.enqueue('effect',{id:1}),/AI Home controls/);
+            set('lastSeen',now);set('status',{curtain:{connected:true}});
+            bridge.tick();
+            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='ai-home' AND action='asset' AND state='queued'").get().n,1);
+            bridge.setMasterOffUntil(now+3600000);
+            assert.equal(bridge.masterOffActive(),true);
+            bridge.tick();
+            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='ai-home' AND state IN ('queued','downloaded')").get().n,0);
+            assert.equal(db.prepare("SELECT count(*) n FROM curtain_commands WHERE source='master-off' AND action='power' AND state='queued'").get().n,1);
+            bridge.setAiHomeAuthority({enabled:false,revision:2,holdUntil:0,plans:[]});
+            assert.equal(bridge.aiHomePlayback().enabled,false);
+            assert.throws(()=>bridge.setAiHomeAuthority({enabled:true,revision:1,holdUntil:0,plans:[]}),/Stale/);
+            console.log('CURTAIN_AUTHORITY_ISOLATED_TEST_PASS');
+          }finally{bridge.close();db.close()}
+          NODE
+          if grep -q '^curtain_bridge.mjs:' "$P/REBUILD-STATUS.txt"; then
+            echo CURTAIN_AUTHORITY_TEST_BLOCKED
+          else
+            node --no-warnings=ExperimentalWarning "$P/curtain-authority-recovery.test.mjs"
+          fi
           echo REPLAY_STAGED_SOURCE_TESTS_PASS
           # Do not publish source or runner logs as public GitHub artifacts.
           # Production cutover and private archive publication require later acceptance.
