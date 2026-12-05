@@ -1,0 +1,46 @@
+name: Locate last complete GitHub Jason Home 2 website source
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+  packages: read
+jobs:
+  locate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect every reachable branch and tag for actual website source, plus published artifact metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo WEBSITE_SOURCE_HISTORY
+          git log --all --full-history --date=iso-strict --format='%H %cd %s' -- JasonHome2Server/server.mjs JasonHome2Server/curtain.js JasonHome2Server/web/anderson_home.html | head -100 || true
+          python3 - <<'PY'
+          import subprocess
+          def git(*args):
+              return subprocess.run(['git',*args],capture_output=True,text=True).stdout
+          refs=git('for-each-ref','--format=%(objectname) %(refname) %(committerdate:iso8601)','refs/remotes','refs/tags').splitlines()
+          found=[]
+          seen=set()
+          for row in refs:
+              sha,ref,*date=row.split()
+              if sha in seen:continue
+              seen.add(sha)
+              content=git('show',sha+':JasonHome2Server/server.mjs')
+              if not content:continue
+              curtain=git('show',sha+':JasonHome2Server/curtain.js')
+              found.append((sha,ref,' '.join(date),len(content),len(curtain),int('funimada' in content.lower()),int('aiHomeAuthority' in content),int('curtain_internet_art' in content),int('funimada' in curtain.lower())))
+          for row in sorted(found,key=lambda a:(a[7],a[6],a[5],a[3]),reverse=True)[:30]:
+              print('WEBSITE_REF_CANDIDATE',*row)
+          print('WEBSITE_REFS_INSPECTED',len(refs),len(found))
+          PY
+          gh api --paginate repos/${{ github.repository }}/actions/artifacts?per_page=100 --jq '.artifacts[] | select(.name|test("jh2|jason.home|oracle|web|server|source";"i")) | [.id,.name,.expired,.created_at,.workflow_run.id] | @tsv' | head -100 || true
+          gh api repos/${{ github.repository }}/deployments?per_page=100 --jq '.[] | [.id,.ref,.sha,.environment,.created_at] | @tsv' || true
+          echo SOURCE_SCAN_COMPLETE
