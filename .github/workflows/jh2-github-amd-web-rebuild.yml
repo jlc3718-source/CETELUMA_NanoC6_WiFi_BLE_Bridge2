@@ -86,7 +86,7 @@ jobs:
           print('REUSE_EXACT_PRIVATE_CANDIDATE_SHA256_PASS',flush=True)
           # Preserve the verified original and patch only a separate, disposable staging copy.
           original=candidate
-          stage=root/('github-web-candidate-nov09-bounded-status-'+str(time.time_ns()))
+          stage=root/('github-web-candidate-nov09-web-final-'+str(time.time_ns()))
           stage.mkdir(mode=0o700)
           candidate=stage/'files'
           shutil.copytree(original,candidate)
@@ -116,6 +116,50 @@ jobs:
               s='import * as recoveryHealthOS from "node:os";\nimport * as recoveryHealthFS from "node:fs";\n'+s[:start]+part+s[end:]
               f.write_text(s)
           print('BOUNDED_STATUS_AND_HEALTH_BINDINGS_STAGED',flush=True)
+          # Replay only the previously authorized legacy web-interface retirement.
+          # Do not run the historical hardware reboot, model, or host-maintenance steps.
+          p=candidate
+          def replace(s,a,b):
+              if b and b in s and a not in s:return s
+              if s.count(a)!=1:raise RuntimeError('Nonunique legacy UI anchor '+a[:70])
+              return s.replace(a,b,1)
+          def cut(s,a,b):
+              i=s.index(a);j=s.index(b,i+len(a));return s[:i]+s[j:]
+          f=p/'web/anderson_home.html';s=f.read_text()
+          if 'data-page="ai"' in s:
+              s=replace(s,'    <button class="tab" data-tab="ai">AI</button>','')
+              s=cut(s,'  <section class="page" data-page="ai">','  <section class="page" data-page="events">')
+              s=replace(s,'"ai"===e.dataset.tab&&loadAi(),','')
+              s=replace(s,'await loadAi();status(e.name+" changes applied to its one-time event.")','status(e.name+" changes applied to its one-time event.")')
+              s=replace(s,'buttons.append(addColorButton,previewAiEdits,save)','buttons.append(addColorButton,save)')
+              s=cut(s,'  const previewAiEdits=document.createElement','  if(aiOneTime){save.textContent')
+              s=cut(s,'  previewAiEdits.onclick=async()=>{','  function refreshEditorPreview()')
+              s=cut(s,'function renderAiChat(thread){','function refreshVisibleState()')
+              s=s.replace('let aiStateCache=null;','')
+          f.write_text(s)
+          f=p/'web/v3_mockup.js';s=f.read_text()
+          if 'function buildAi(){' in s:s=cut(s,'function buildAi(){','function buildFactory(){').replace('installNav();buildHome();buildAi();','installNav();buildHome();')
+          s=s.replace('ai:["spark","AI"],','').replace('ai:["01 / MAKE","Create Eufy Light Effects"],','').replace('ai:"CREATE EUFY\\nLIGHT EFFECTS",','')
+          f.write_text(s)
+          f=p/'server.mjs';s=f.read_text()
+          if 'async function callLightingAi(message)' in s:
+              # Retain shared Cloudflare photo subject recognition and curtain text parsing.
+              s=cut(s,'const AI_SYSTEM=`','function layerEffect(')
+              s=cut(s,'async function cloudflareAiChat(','function cloudflareAiText(')
+              s=cut(s,'async function callLightingAi(message)','const acceptsEncoding=')
+              s=cut(s,'let aiPreviewGeneration=0;','const TEST_HALLOWEEN_NAME=')
+              s=cut(s,'async function runTestHalloweenPreview(','const nightLocation=')
+              s=cut(s,'  if(method==="GET"&&path==="/api/ai")','  if(method==="POST"&&path==="/api/resume")')
+              s=s.replace('aiPreviewGeneration++;stopAiPreviewBrightness();','')
+              s=re.sub(r'    const brightnessOnly=Object.keys\(body\)\.length===1&&Object\.hasOwn\(body,"brightness"\)\n.*?    if\(brightnessOnly\)overrideAiPreviewBrightness\(target,body\.brightness\);\n','',s,flags=re.S)
+              s=re.sub(r'^const (?:AI_MODEL|AI_ASR_MODEL|AI_TTS_MODEL|AI_EFFECTS)=.*?;\n','',s,flags=re.M)
+              for n in ['callLightingAi','aiPreviewGeneration','aiPreviewActiveGeneration','overrideAiPreviewBrightness','stopAiPreviewBrightness','aiState','verifyCloudflareAi','AI_SYSTEM','AI_SCHEMA']:
+                  if re.search(r'\b'+n+r'\b',s):raise RuntimeError('Remaining retired reference '+n)
+          f.write_text(s)
+          assert 'data-tab="ai"' not in (p/'web/anderson_home.html').read_text()
+          assert 'aihToggle' in (p/'web/anderson_home.html').read_text()
+          assert 'async function callLightingAi(message)' not in (p/'server.mjs').read_text()
+          print('LEGACY_EUFY_WEB_RETIREMENT_STAGED',flush=True)
           test=stage/('acceptance-'+str(time.time_ns()))
           test.mkdir(mode=0o700)
           def d(*args):
@@ -185,8 +229,9 @@ jobs:
             const headers={cookie,'content-type':'application/json'};
             const html=await req(18081,'/',{headers});assert.equal(html.status,200,'dashboard HTTP');const markup=await html.text();assert.ok(markup.includes('aihToggle'),'dashboard native AI toggle');
             console.log('ISOLATED_BROWSER_AUTH_PASS');
+            assert.ok(!markup.includes('data-tab="ai"'),'legacy Eufy AI tab retired');
             console.log('ISOLATED_NATIVE_DASHBOARD_PASS');
-            for(const path of ['/ai-home.js','/v3_mockup.js'])assert.equal((await req(18081,path,{headers})).status,200,path);
+            for(const path of ['/ai-home.js','/v3_mockup.js','/curtain.js','/curtain_converter.html','/curtain_ai_animation.html'])assert.equal((await req(18081,path,{headers})).status,200,path);
             console.log('ISOLATED_AI_STATUS_BEGIN');
             const res=await req(18081,'/api/ai-home',{method:'POST',headers,body:JSON.stringify({op:'status'})});
             console.log('ISOLATED_AI_HOME_STATUS_HTTP',res.status);
@@ -232,6 +277,16 @@ jobs:
                   print('ISOLATED_ACCEPTANCE_FAILURE',','.join(sorted(set(re.findall(r'\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|ERR_[A-Z_]+|SQLITE_[A-Z_]+)\b',result.stderr)))),flush=True)
                   raise RuntimeError('Isolated application acceptance failed')
               print('ISOLATED_REAL_DATABASE_ACCEPTANCE_PASS',flush=True)
+              # Archive exact accepted source and lock every file to its SHA256.
+              import hashlib,tarfile
+              files=sorted(x for x in candidate.rglob('*') if x.is_file())
+              assert all(not x.is_symlink() for x in files)
+              manifest={str(x.relative_to(candidate)):hashlib.file_digest(x.open('rb'),'sha256').hexdigest() for x in files}
+              (stage/'accepted-manifest.json').write_text(json.dumps(manifest,sort_keys=True))
+              with tarfile.open(stage/'candidate.tgz','w:gz') as tar:
+                  for x in files:tar.add(x,arcname=str(x.relative_to(candidate)),recursive=False)
+              (stage/'ACCEPTANCE_PASS').write_text('website-only; database-copy tests passed; AI tick disabled\n')
+              print('ACCEPTED_SOURCE_ARCHIVE_SHA256',hashlib.file_digest((stage/'candidate.tgz').open('rb'),'sha256').hexdigest(),flush=True)
               print('QUALIFIED_STAGING_PATH',stage.name,flush=True)
           finally:
               # Retain only the verification results; disposable database copies are not production.
