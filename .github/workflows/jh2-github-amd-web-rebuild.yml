@@ -222,7 +222,8 @@ jobs:
             trap - EXIT
           fi
           echo GITHUB_SOURCE_CANDIDATE_COMPILED
-          node --test "$P/autonomous.test.mjs" || echo AUTONOMOUS_TEST_REQUIRES_ADAPTER_RECONSTRUCTION
+          node --test "$P/autonomous.test.mjs"
+          echo AUTONOMOUS_TEST_SUITE_PASS
           cd "$P"
           tar -czf "$RUNNER_TEMP/jh2-github-candidate.tgz" --exclude=node_modules --exclude=.git --exclude=data --exclude='*.env' .
       - uses: actions/upload-artifact@v4
