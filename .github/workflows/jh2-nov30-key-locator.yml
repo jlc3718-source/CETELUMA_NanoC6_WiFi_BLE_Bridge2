@@ -1,0 +1,128 @@
+name: Locate matching November recovery key without disclosing private material
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-compact-web-source-recovery
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      WRITE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+      RECOVERY_PUBLIC_KEY: |
+        -----BEGIN PUBLIC KEY-----
+        MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA4656IdrS/gp6o5q9tKvM
+        qvjREAzHdqYhG/By0LtOrcQwLfJBxQ5KBI9/sEfhJ5Z75OllB/KfkbCalK2dMwut
+        5hr5e+9b4WOO5hMbbrGeLmqLeZcAaD5OIIzHezYsgsMNfvrPbdM9t19PfvqXhYVR
+        jNjlU/K5B9eAAbZgk1UM/j3VrBzYDOt37gb0Usc/2981qgNfBQYBTdvB1Q+beBgY
+        al4wmKxXOZM/SppWVk4JZospB0SamL/su1IO9iPC04rCh0WNL48STOCpCDTXKuVG
+        F+GGedwuyK5EJGXR1LTVtIVyZ/3Qls0Iou+FlngZPKPG6SwzplzBPyIvwoPyXsy3
+        9jfocBgZRSZ6eayY6cfIWvcgbH5AynQWqro9lr8VYMThoY7WFq9z5ti0BK67p3aH
+        5XtuoT1joVzHEMs5bIzZiBF85MQ1HfhO7s9lrWGcj+neE5zBBr3N9vvF5hi5j9UI
+        IKe3CLT9XfAydjo6zNnXivsmuhaL1+Pza1a20VT6Z+63AgMBAAE=
+        -----END PUBLIC KEY-----
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Verify public key fingerprint and search authorized recovery paths only
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone >/dev/null
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  import pathlib,base64
+                  pub=os.environ["RECOVERY_PUBLIC_KEY"].encode()
+                  expected=hashlib.sha256(serialization.load_pem_public_key(pub).public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)).hexdigest()
+                  log("RECOVERY_PUBLIC_KEY_FINGERPRINT "+expected)
+                  probe=r'''import os,subprocess,hashlib,sys
+          expected=sys.argv[1]
+          roots=["/home/ubuntu","/opt/jason-home-2"]
+          count=0
+          for root in roots:
+              for d,dirs,files in os.walk(root):
+                  dirs[:]=[x for x in dirs if x not in (".git","node_modules","cache",".cache","models","venv","__pycache__")]
+                  for n in files:
+                      l=n.lower()
+                      if not (l.endswith((".pem",".key",".p12",".pfx")) or ("backup" in l and "key" in l) or ("recovery" in l and "key" in l)):continue
+                      p=os.path.join(d,n)
+                      try:
+                          if os.path.islink(p) or os.path.getsize(p)>65536:continue
+                          count+=1
+                          r=subprocess.run(["openssl","pkey","-in",p,"-passin","pass:","-pubout","-outform","DER"],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=3)
+                          if r.returncode==0 and hashlib.sha256(r.stdout).hexdigest()==expected:print("MATCHING_KEY_PRESENT",p,flush=True)
+                      except (OSError,subprocess.TimeoutExpired):pass
+          print("CANDIDATE_KEY_COUNT",count)
+          '''
+                  q=subprocess.run(cmd+["python3 - "+expected],input=probe,text=True,capture_output=True,timeout=180)
+                  log(q.stdout)
+                  if q.returncode:log("SERVER_KEY_SCAN_FAILED")
+                  wc=os.path.join(tmp,"drive.conf")
+                  with open(wc,"w") as w:w.write(os.environ["WRITE_CONFIG"])
+                  os.chmod(wc,0o600)
+                  del os.environ["WRITE_CONFIG"]
+                  env=dict(os.environ,HOME=tmp)
+                  rr=["rclone","--config",wc]
+                  p=subprocess.run(rr+["lsjson","jh2-write:","--recursive","--files-only","--fast-list","--filter","- /JH2-Migration-Full/JH2-Full-Extract-20261204/**"],capture_output=True,env=env,timeout=300)
+                  if p.returncode:raise RuntimeError("Drive inventory unavailable")
+                  entries=json.loads(p.stdout)
+                  for e in entries:
+                      n=e["Path"].lower()
+                      if e.get("Size",0)>65536:continue
+                      if n.endswith((".pem",".key",".p12",".pfx")) or ("key" in n and any(x in n for x in ("oracle","recovery","backup","jh2"))):
+                          log("DRIVE_KEY_CANDIDATE "+json.dumps({"path":e["Path"],"id":e.get("ID"),"size":e.get("Size")}))
+                  log("KEY_METADATA_SEARCH_COMPLETE")
+          try:
+              main()
+          except Exception as e:
+              log("KEY_SEARCH_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
