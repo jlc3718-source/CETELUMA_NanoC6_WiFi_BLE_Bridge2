@@ -1,0 +1,75 @@
+name: Read exact signed Nano 2.0.21 source reference
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-amd-nano-2021-source-ref
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Identify exact source and signed firmware versions without changing live devices
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  result=subprocess.run(cmd+["python3 -"],input="import pathlib,json,re,hashlib,subprocess\nroot=pathlib.Path.home()/'jh2-restore'/'data-stage'/'opt/jason-home-2/data/signed-ota/2.0.21'\nm=json.loads((root/'latest.json').read_text())\nf=dict(x.split('=',1) for x in m['payload'].strip().splitlines())\nassert f['product']=='jason-home-2-nanoc6' and f['version']=='2.0.21'\nassert re.fullmatch(r'[0-9a-f]{40}',f['commit'])\nb=(root/'jh2-runtime-2.0.21.bin').read_bytes()\nassert hashlib.sha256(b).hexdigest()==f['sha256'] and len(b)==int(f['bytes'])\nprint('NANO_2_0_21_SOURCE_COMMIT',f['commit'],flush=True)\nprint('NANO_2_0_21_RELEASE_URL',f['url'],flush=True)\nprint('NANO_2_0_21_BINARY_SHA256',f['sha256'],flush=True)\nfor p in root.iterdir():\n if p.name=='release.json':\n  d=json.loads(p.read_text());print('RELEASE_METADATA_FIELDS',sorted(d.keys()),flush=True)\n  for k in ('commit','source_commit','version'):\n   v=d.get(k,'')\n   if isinstance(v,str) and re.fullmatch(r'[0-9a-f]{40}|\\d+\\.\\d+\\.\\d+',v):print('RELEASE_METADATA',k,v,flush=True)\n",capture_output=True,text=True,timeout=120)
+                  log(result.stdout)
+                  if result.returncode:raise RuntimeError("Version inventory failed")
+          try:
+              main()
+          except Exception as e:
+              log("VERSION_INVENTORY_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
