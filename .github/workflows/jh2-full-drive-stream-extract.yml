@@ -98,13 +98,17 @@ jobs:
                   # privileged objects in Drive. Never follow archive symlinks.
                   work=pathlib.Path(tmp)/"batch";work.mkdir()
                   manifest=pathlib.Path(tmp)/"manifest.jsonl"
-                  batch_files=0;batch_bytes=0;files=0;total=0;members=0;special=0
+                  batch_files=0;batch_bytes=0;files=0;total=0;members=0;special=0;verified_files=0;verified_bytes=0
                   directories=set()
                   def flush_batch():
-                      nonlocal batch_files,batch_bytes
+                      nonlocal batch_files,batch_bytes,verified_files,verified_bytes
                       if not batch_files:return
-                      check(["copy",str(work),remote,"--transfers","8","--checkers","12","--checksum","--retries","5","--drive-chunk-size","16M"],timeout=1800)
-                      check(["check",str(work),remote,"--one-way","--checkers","12"],timeout=1800)
+                      # rclone copy compares existing objects by checksum and verifies uploaded MD5.
+                      # Avoid a second recursive listing of the entire destination per batch.
+                      check(["copy",str(work),remote,"--transfers","16","--checkers","24","--checksum","--no-traverse","--retries","8","--low-level-retries","20","--drive-chunk-size","16M","--contimeout","30s","--timeout","5m"],timeout=7200)
+                      verified_files=files;verified_bytes=total
+                      progress=json.dumps({"run":os.environ["GITHUB_RUN_ID"],"verified_files":verified_files,"verified_uncompressed_bytes":verified_bytes,"archive_members_seen":members,"state":"running","utc":datetime.datetime.now(datetime.timezone.utc).isoformat()})
+                      check(["rcat",remote+".jh2-extraction-progress.json","--size",str(len(progress.encode()))],input=progress.encode(),timeout=180)
                       import shutil
                       shutil.rmtree(work);work.mkdir()
                       batch_files=0;batch_bytes=0
@@ -122,7 +126,7 @@ jobs:
                               if p.is_absolute() or ".." in p.parts:raise RuntimeError("Unsafe archive pathname")
                               path=p.as_posix()
                               if path==".":continue
-                              if path.startswith(".jh2-extraction-manifest") or path.startswith(".jh2-extraction-complete"):raise RuntimeError("Reserved archive pathname")
+                              if path.startswith(".jh2-extraction-manifest") or path.startswith(".jh2-extraction-complete") or path.startswith(".jh2-extraction-progress"):raise RuntimeError("Reserved archive pathname")
                               members+=1
                               meta={"path":path,"type":m.type.decode("ascii","replace"),"size":m.size,"mode":m.mode,"uid":m.uid,"gid":m.gid,"mtime":m.mtime,"link":m.linkname,"pax":m.pax_headers}
                               if m.isfile():
@@ -136,7 +140,7 @@ jobs:
                                               if not b:break
                                               md5.update(b);upload.stdin.write(b)
                                           upload.stdin.close()
-                                          if upload.wait(timeout=1800):raise RuntimeError("Large file upload failed")
+                                          if upload.wait(timeout=7200):raise RuntimeError("Large file upload failed")
                                       info=json.loads(check(["lsjson",remote+path,"--stat","--hash"],timeout=120))
                                       if info["Size"]!=m.size or info.get("Hashes",{}).get("MD5","").lower()!=md5.hexdigest():raise RuntimeError("Large file hash mismatch")
                                       meta["md5"]=md5.hexdigest();files+=1;total+=m.size
@@ -150,11 +154,12 @@ jobs:
                                               if not b:break
                                               md5.update(b);out.write(b)
                                       meta["md5"]=md5.hexdigest();files+=1;total+=m.size;batch_files+=1;batch_bytes+=m.size
-                                      if batch_files>=2000 or batch_bytes>=512*1024*1024:flush_batch()
+                                      if batch_files>=250 or batch_bytes>=512*1024*1024:flush_batch()
                               elif m.isdir():directories.add(path)
                               else:special+=1
                               index.write(json.dumps(meta,ensure_ascii=True,separators=(",",":"))+"\n")
                       flush_batch()
+                      while p3.stdout.read(1024*1024):pass
                       p3.stdout.close()
                       codes=[p.wait(timeout=120) for p in (p1,p2,p3)]
                       log("ARCHIVE_PIPELINE_EXIT "+str(codes))
