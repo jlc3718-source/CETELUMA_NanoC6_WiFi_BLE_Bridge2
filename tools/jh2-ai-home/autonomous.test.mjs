@@ -56,29 +56,39 @@ test('holiday-specific palettes contain required colors and exclude unrelated co
  const p=validatedPlan({...answer,colors:['#ff69b4','#3498db','#e88333']},ctx);
  assert.ok(pertinentPalette(p,p.colors));assert.ok(!p.colors.includes('#ff69b4'));assert.ok(!p.colors.includes('#3498db'));
  for(const [id,name,colors] of [['observance-breast-cancer','Breast Cancer Awareness Month',['#ff69b4','#ffffff']],['observance-independence','Independence Day',['#ff0000','#ffffff','#0055ff']],['observance-halloween','Halloween',['#ff6600','#800080']]]){
-   const c={...ctx,candidates:[{id,name}]},q=validatedPlan({...answer,eventId:id,colors:['#123456','#abcdef']},c);assert.ok(pertinentPalette(q,q.colors));assert.ok(pertinentPalette({id,name},colors));
+   const c={...ctx,candidates:[{id,name}]},subject=id==='observance-breast-cancer'?'Pink ribbon':id==='observance-independence'?'American flag':'Jack-o-lantern',q=validatedPlan({...answer,eventId:id,theme:name,subject,colors:['#123456','#abcdef']},c);assert.ok(pertinentPalette(q,q.colors));assert.ok(pertinentPalette({id,name},colors));
  }
 });
 test('duplicate existing animation is automatically replaced without changing other night',async()=>{
  const p=validatedPlan(answer,ctx),other={...ctx,night:'2026-12-01',start:ctx.start+86400000,end:ctx.end+86400000};
- let s={enabled:false,revision:0,plans:[{...p,assetSha:sha,catalogVersion:3,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']},{...p,night:other.night,start:other.start,end:other.end,assetSha:sha,catalogVersion:3,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']}]};
+ let s={enabled:false,revision:0,plans:[{...p,assetSha:sha,catalogVersion:4,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']},{...p,night:other.night,start:other.start,end:other.end,assetSha:sha,catalogVersion:4,artwork:'Repeated tree',artworkId:'tree',animationPreview:['x','y']}]};
  const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx,other],prepare:async p=>{assert.ok(p.excludeAssetShas.includes(sha));assert.ok(p.excludeArtworkIds.includes('tree'));return prepared('Snowman','b'.repeat(64))},publish:async()=>{},clock:()=>now,model});
  await c.tick();assert.equal(s.plans[0].assetSha,sha);assert.equal(s.plans[1].assetSha,'b'.repeat(64));assert.equal(s.enabled,false);
 });
 
 test('source fingerprints from prior nights are excluded and retained in new plans',async()=>{
  const p=validatedPlan(answer,ctx),next={...ctx,night:'2026-12-01',start:ctx.start+86400000,end:ctx.end+86400000};
- let s={enabled:false,revision:0,plans:[{...p,catalogVersion:3,assetSha:sha,artwork:'Tree',artworkId:'tree',sourceHashes:['raw-tree'],libraries:['Funimada'],animationPreview:['x','y']}]};
- const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx,next],prepare:async p=>{assert.deepEqual(p.excludeSourceHashes,['raw-tree']);assert.equal(p.sourceUsage.Funimada,1);return {...prepared('Snowman','c'.repeat(64)),sourceHashes:['raw-snowman'],libraries:['SmartDawn','Internet Art'],catalogVersion:3}},publish:async()=>{},clock:()=>now,model});
+ let s={enabled:false,revision:0,plans:[{...p,catalogVersion:4,assetSha:sha,artwork:'Tree',artworkId:'tree',sourceHashes:['raw-tree'],libraries:['Funimada'],animationPreview:['x','y']}]};
+ const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx,next],prepare:async p=>{assert.deepEqual(p.excludeSourceHashes,['raw-tree']);assert.equal(p.sourceUsage.Funimada,1);return {...prepared('Snowman','c'.repeat(64)),sourceHashes:['raw-snowman'],libraries:['SmartDawn','Internet Art'],catalogVersion:4}},publish:async()=>{},clock:()=>now,model});
  await c.tick();assert.deepEqual(s.plans[1].libraries,['SmartDawn','Internet Art']);assert.deepEqual(s.plans[1].sourceHashes,['raw-snowman']);
 });
 
 test('excluded saved SmartDawn plans are withdrawn before publication and replaced while disabled',async()=>{
- const p=validatedPlan(answer,ctx),bad={...p,assetSha:sha,catalogVersion:3,artwork:'Funimada tree / SmartDawn E-61',artworkIds:['factory-61'],animationPreview:['x','y']};
+ const p=validatedPlan(answer,ctx),bad={...p,assetSha:sha,catalogVersion:4,artwork:'Funimada tree / SmartDawn E-61',artworkIds:['factory-61'],animationPreview:['x','y']};
  let s={enabled:false,revision:21,publishedRevision:21,plans:[bad]},published=[];
  const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx],prepare:async()=>prepared('Allowed tree','b'.repeat(64)),publish:async v=>published.push(structuredClone(v)),clock:()=>now,model});
  await c.tick();
  assert.equal(published[0].plans.length,0);assert.equal(published[0].revision,22);
  assert.equal(s.plans[0].assetSha,'b'.repeat(64));assert.equal(s.enabled,false);
  assert.ok(published.every(v=>v.plans.every(p=>!p.artwork.includes('E-61'))));
+});
+
+test('off-season subject is rejected even with valid selected event and colors',()=>{
+ assert.throws(()=>validatedPlan({...answer,subject:'Happy Mother’s Day'},ctx),/Off-season/);
+ assert.throws(()=>validatedPlan({...answer,subject:'Easter bunny'},ctx),/Off-season/);
+});
+test('obsolete catalog plans and excluded screen tests remain quarantined',async()=>{
+ const p=validatedPlan(answer,ctx);let s={enabled:false,revision:1,publishedRevision:1,plans:[{...p,assetSha:sha,catalogVersion:3,artwork:'Tree',animationPreview:['x','y']}]},published=[];
+ const c=createAutonomous({read:()=>s,write:v=>s=v,context:async()=>[ctx],prepare:async()=>prepared('Christmas tree','b'.repeat(64)),publish:async v=>published.push(v),clock:()=>now,model});
+ await c.tick();assert.equal(published[0].plans.length,0);assert.equal(s.plans[0].catalogVersion,4);assert.equal(s.plans[0].assetSha,'b'.repeat(64));
 });
