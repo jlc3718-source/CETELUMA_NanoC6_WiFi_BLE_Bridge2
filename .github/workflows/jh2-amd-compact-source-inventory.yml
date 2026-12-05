@@ -1,0 +1,95 @@
+name: Inspect compact December 4 application backups for exact web source
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-compact-web-source-recovery
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Inspect both smaller encrypted backup archives without restoring or exposing private content
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone >/dev/null
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  import pathlib
+                  files={"config":"jh2-restore/transfer-private/jh2-migration-recovery/readonly.conf","passphrase":"jh2-restore/transfer-private/jh2-migration-20261204.key"}
+                  for dst,src in files.items():
+                      with open(os.path.join(tmp,dst),"wb") as f:
+                          os.fchmod(f.fileno(),0o600)
+                          if subprocess.run(cmd+["cat "+src],stdout=f,stderr=subprocess.DEVNULL,timeout=60).returncode:raise RuntimeError("Private recovery material unavailable")
+                  selector=pathlib.Path(tmp)/"selector.py";selector.write_text("import tarfile,sys,re,collections\ncounts=collections.Counter()\nfor m in tarfile.open(fileobj=sys.stdin.buffer,mode='r|gz'):\n p=m.name.lstrip('./')\n if not m.isfile():continue\n if re.search(r'(^|/)(node_modules|\\.git|ollama|models)(/|$)',p):continue\n counts[p.split('/')[0]]+=1\n if re.search(r'(^|/)(server\\.mjs|curtain_bridge\\.mjs|anderson_home\\.html|v3_mockup\\.js|ai-home\\.js|local_ai\\.mjs|night_resolver\\.mjs|live-gateway-app\\.tar\\.gz|gateway-install\\.tar\\.gz|controller-source\\.tar\\.gz|release\\.json|package\\.json|ai_home_[^/]+\\.mjs)$',p) and re.fullmatch(r'[a-zA-Z0-9_ ./+-]{1,350}',p):\n  print('SOURCE_CANDIDATE',m.size,p,flush=True)\nprint('ARCHIVE_TOP_LEVEL_COUNTS',dict(counts),flush=True)\n")
+                  env=dict(os.environ,HOME=tmp,GNUPGHOME=os.path.join(tmp,"gnupg"))
+                  os.mkdir(env["GNUPGHOME"],0o700)
+                  for name in ("jh2-clean-20261204.tar.gz.gpg","jh2-app-data-20261204.tar.gz.gpg"):
+                      log("COMPACT_ARCHIVE_START "+name)
+                      with open(os.path.join(tmp,"errors"),"wb") as err:
+                          p1=subprocess.Popen(["rclone","--config",os.path.join(tmp,"config"),"--drive-root-folder-id","1xHCrx7YFtfO2HKggN9NMGVVKBMIJ6Ast","cat","jh2-readonly:JH2-Migration/"+name],stdout=subprocess.PIPE,stderr=err,env=env)
+                          p2=subprocess.Popen(["gpg","--batch","--pinentry-mode","loopback","--passphrase-file",os.path.join(tmp,"passphrase"),"--decrypt"],stdin=p1.stdout,stdout=subprocess.PIPE,stderr=err,env=env)
+                          p1.stdout.close()
+                          p3=subprocess.run(["python3",str(selector)],stdin=p2.stdout,stdout=subprocess.PIPE,stderr=err,text=True,timeout=360)
+                          p2.stdout.close()
+                          codes=(p1.wait(timeout=30),p2.wait(timeout=30),p3.returncode)
+                          log(p3.stdout)
+                          log("COMPACT_ARCHIVE_END "+name+" "+str(codes))
+                          if any(codes):raise RuntimeError("Compact archive validation failed")
+          try:
+              main()
+          except Exception as e:
+              log("COMPACT_INVENTORY_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
