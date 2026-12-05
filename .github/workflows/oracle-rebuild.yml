@@ -21,9 +21,9 @@ jobs:
         id: ready
         shell: bash
         run: |
-          if [[ -z "$OCI_REBUILD_CONFIG" || -z "$OCI_REBUILD_SSH_KEY" ]]; then
-            echo "::notice::Setup incomplete: configure the two OCI rebuild secrets. No Oracle requests made."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
           fi
@@ -36,7 +36,8 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import datetime, json, os, subprocess, tempfile, uuid
+          import datetime, hashlib, json, os, subprocess, tempfile, uuid
+          from cryptography.hazmat.primitives import serialization
           import oci
           from oci.pagination import list_call_get_all_results as all_pages
           from oci.exceptions import ServiceError
@@ -52,6 +53,13 @@ jobs:
           def main():
               conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
               conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
               oci.config.validate_config(conf)
               compartment = conf["tenancy"]
               options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
@@ -66,10 +74,13 @@ jobs:
               domains = sorted(d.name for d in identity.list_availability_domains(compartment).data)
               if not domains:
                   raise RuntimeError("No home-region availability domains")
+              log("OCI authentication verified; availability domains discovered.")
+              historical = []
               all_instances = []
               for c in compartments:
-                  all_instances.extend(x for x in all_pages(compute.list_instances, c).data
-                                       if x.lifecycle_state not in ACTIVE_EXCLUSIONS)
+                  instances = all_pages(compute.list_instances, c).data
+                  historical.extend(x for x in instances if x.display_name == "jason-home-server")
+                  all_instances.extend(x for x in instances if x.lifecycle_state not in ACTIVE_EXCLUSIONS)
               found = {}
               for x in all_instances:
                   if x.display_name not in NAMES:
@@ -91,12 +102,37 @@ jobs:
                   raise RuntimeError("Unexpected block storage; refusing to add resources")
               with tempfile.TemporaryDirectory() as tmp:
                   key = os.path.join(tmp, "key")
-                  with open(key, "w") as f:
-                      f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip() + "\n")
-                  os.chmod(key, 0o600)
-                  pub = subprocess.check_output(["ssh-keygen", "-y", "-f", key],
-                      text=True, stderr=subprocess.DEVNULL, timeout=10).strip()
+                  ssh_secret = os.environ.get("OCI_REBUILD_SSH_KEY", "").strip()
+                  pub = ""
+                  if ssh_secret:
+                      with open(key, "w") as f:
+                          f.write(ssh_secret + "\n")
+                      os.chmod(key, 0o600)
+                      pub = subprocess.check_output(["ssh-keygen", "-y", "-f", key],
+                          text=True, stderr=subprocess.DEVNULL, timeout=10).strip()
                   missing = next((n for n in NAMES if n not in found), None)
+                  if missing and not pub:
+                      # Only reuse the public SSH key from the original, user-authorized instance.
+                      for old in sorted(historical, key=lambda x: x.time_created, reverse=True):
+                          metadata = old.metadata or {}
+                          if not metadata.get("ssh_authorized_keys"):
+                              try:
+                                  metadata = compute.get_instance(old.id).data.metadata or {}
+                              except ServiceError as e:
+                                  if e.status != 404:
+                                      raise
+                          candidate = metadata.get("ssh_authorized_keys", "").strip()
+                          if candidate:
+                              with open(os.path.join(tmp, "public"), "w") as f:
+                                  f.write(candidate + "\n")
+                              test = subprocess.run(["ssh-keygen", "-l", "-f", os.path.join(tmp, "public")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              if test.returncode == 0:
+                                  pub = candidate
+                                  log("Recovered original instance SSH public key from OCI metadata.")
+                                  break
+                      if not pub:
+                          log("No original SSH public key available; refusing to launch an inaccessible instance.")
+                          raise RuntimeError("SSH public key unavailable")
                   if missing:
                       # Do not launch if a prior accepted request may still be creating storage.
                       if len(boot_volumes) > len(found):
@@ -180,6 +216,9 @@ jobs:
                       if not ip:
                           log(f"{name}: public IP not ready.")
                           return
+                      if not ssh_secret:
+                          log(f"{name}: RUNNING, 100 GB boot, public IP assigned; SSH login requires separate verification.")
+                          continue
                       try:
                           subprocess.run(["ssh", "-i", key, "-o", "BatchMode=yes",
                               "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
@@ -202,7 +241,7 @@ jobs:
               log("Rebuild halted: " + type(e).__name__ + ". Check configuration and quota.")
               raise SystemExit(1)
           PY
-      - name: Disable schedule after both servers pass verification
+      - name: Disable schedule after both servers are provisioned
         if: steps.provision.outputs.complete == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
