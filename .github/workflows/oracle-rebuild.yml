@@ -1,0 +1,209 @@
+name: Oracle free-tier rebuild
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+concurrency:
+  group: oracle-free-tier-rebuild
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: write
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" || -z "$OCI_REBUILD_SSH_KEY" ]]; then
+            echo "::notice::Setup incomplete: configure the two OCI rebuild secrets. No Oracle requests made."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Reconcile and provision one instance at a time
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, json, os, subprocess, tempfile, uuid
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2", "Daily-Tasks")
+          SHAPE = "VM.Standard.A1.Flex"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              children = all_pages(identity.list_compartments, compartment,
+                  compartment_id_in_subtree=True, access_level="ACCESSIBLE").data
+              compartments = [compartment] + [c.id for c in children if c.lifecycle_state == "ACTIVE"]
+              domains = sorted(d.name for d in identity.list_availability_domains(compartment).data)
+              if not domains:
+                  raise RuntimeError("No home-region availability domains")
+              all_instances = []
+              for c in compartments:
+                  all_instances.extend(x for x in all_pages(compute.list_instances, c).data
+                                       if x.lifecycle_state not in ACTIVE_EXCLUSIONS)
+              found = {}
+              for x in all_instances:
+                  if x.display_name not in NAMES:
+                      raise RuntimeError("Unexpected live instance; refusing to consume its allocation")
+                  if x.display_name in found or x.compartment_id != compartment:
+                      raise RuntimeError("Duplicate or unexpected compartment")
+                  if x.shape != SHAPE or x.shape_config.ocpus != 1 or x.shape_config.memory_in_gbs != 6:
+                      raise RuntimeError("Existing instance has unexpected shape; refusing changes")
+                  found[x.display_name] = x
+              boot_volumes, other_volumes = [], []
+              for c in compartments:
+                  for ad in domains:
+                      boot_volumes.extend(v for v in all_pages(block.list_boot_volumes, ad, c).data
+                                          if v.lifecycle_state not in ACTIVE_EXCLUSIONS)
+                  other_volumes.extend(v for v in all_pages(block.list_volumes, c).data
+                                       if v.lifecycle_state not in ACTIVE_EXCLUSIONS)
+              used_storage = sum(int(v.size_in_gbs or 0) for v in boot_volumes + other_volumes)
+              if other_volumes or used_storage > 200:
+                  raise RuntimeError("Unexpected block storage; refusing to add resources")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key = os.path.join(tmp, "key")
+                  with open(key, "w") as f:
+                      f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip() + "\n")
+                  os.chmod(key, 0o600)
+                  pub = subprocess.check_output(["ssh-keygen", "-y", "-f", key],
+                      text=True, stderr=subprocess.DEVNULL, timeout=10).strip()
+                  missing = next((n for n in NAMES if n not in found), None)
+                  if missing:
+                      # Do not launch if a prior accepted request may still be creating storage.
+                      if len(boot_volumes) > len(found):
+                          log("Pending or detached boot storage; no new request.")
+                          return
+                      for limit, need in (("standard-a1-core-regional-count", 1),
+                                          ("standard-a1-memory-regional-count", 6)):
+                          available = limits.get_resource_availability(
+                              "compute", limit, compartment).data.available
+                          if available is None or available < need:
+                              log("Free compute quota not available; no launch.")
+                              return
+                      if used_storage + 100 > 200:
+                          log("Storage ceiling would be exceeded; no launch.")
+                          return
+                      subnets = [s for s in all_pages(network.list_subnets, compartment).data
+                                 if s.display_name == "public subnet-jason-home-vcn"
+                                 and s.lifecycle_state == "AVAILABLE"
+                                 and not s.prohibit_public_ip_on_vnic]
+                      if len(subnets) != 1:
+                          raise RuntimeError("Expected exactly one existing public subnet")
+                      subnet = subnets[0]
+                      # Rotate one domain per 10-minute slot; no burst of launch requests.
+                      slot = int(datetime.datetime.now(datetime.timezone.utc).timestamp() // 600)
+                      ad = domains[slot % len(domains)]
+                      if subnet.availability_domain and subnet.availability_domain != ad:
+                          log("Subnet is not regional; skipping incompatible availability domain.")
+                          return
+                      storage_available = limits.get_resource_availability(
+                          "block-storage", "total-storage-gb", compartment,
+                          availability_domain=ad).data.available
+                      if storage_available is None or storage_available < 100:
+                          log("Insufficient storage quota in selected domain; no launch.")
+                          return
+                      images = compute.list_images(compartment, shape=SHAPE,
+                          operating_system="Canonical Ubuntu", operating_system_version="24.04",
+                          sort_by="TIMECREATED", sort_order="DESC", limit=10).data
+                      image = next((i for i in images if i.lifecycle_state == "AVAILABLE"
+                                    and "aarch64" in i.display_name.lower()), None)
+                      if not image:
+                          raise RuntimeError("No suitable Ubuntu ARM image")
+                      model = oci.core.models
+                      details = model.LaunchInstanceDetails(
+                          availability_domain=ad, compartment_id=compartment,
+                          display_name=missing, shape=SHAPE,
+                          shape_config=model.LaunchInstanceShapeConfigDetails(ocpus=1, memory_in_gbs=6),
+                          create_vnic_details=model.CreateVnicDetails(
+                              subnet_id=subnet.id, assign_public_ip=True),
+                          source_details=model.InstanceSourceViaImageDetails(
+                              image_id=image.id, boot_volume_size_in_gbs=100),
+                          metadata={"ssh_authorized_keys": pub})
+                      token = str(uuid.uuid5(uuid.NAMESPACE_URL, missing + ad + str(slot)))
+                      try:
+                          result = compute.launch_instance(details, opc_retry_token=token).data
+                          log(f"{missing}: launch accepted ({result.lifecycle_state}).")
+                      except ServiceError as e:
+                          if e.status in (429, 500, 503):
+                              log(f"{missing}: OCI {e.status} ({e.code}); no further requests this run.")
+                              return
+                          raise
+                      return
+                  if any(x.lifecycle_state != "RUNNING" for x in found.values()):
+                      log("Both instances exist; waiting for RUNNING.")
+                      return
+                  for name in NAMES:
+                      x = found[name]
+                      attachments = all_pages(compute.list_boot_volume_attachments,
+                          x.availability_domain, compartment, instance_id=x.id).data
+                      attached = [a for a in attachments if a.lifecycle_state == "ATTACHED"]
+                      if len(attached) != 1:
+                          log(f"{name}: boot attachment not ready.")
+                          return
+                      volume = block.get_boot_volume(attached[0].boot_volume_id).data
+                      if int(volume.size_in_gbs) != 100:
+                          raise RuntimeError("Unexpected boot size; manual review required")
+                      vnics = all_pages(compute.list_vnic_attachments, compartment,
+                                          instance_id=x.id).data
+                      ips = [network.get_vnic(a.vnic_id).data.public_ip for a in vnics
+                             if a.lifecycle_state == "ATTACHED"]
+                      ip = next((p for p in ips if p), None)
+                      if not ip:
+                          log(f"{name}: public IP not ready.")
+                          return
+                      try:
+                          subprocess.run(["ssh", "-i", key, "-o", "BatchMode=yes",
+                              "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
+                              "-o", "UserKnownHostsFile=" + os.path.join(tmp, "known_hosts"),
+                              "ubuntu@" + ip, "true"], check=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                      except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                          log(f"{name}: SSH not verified; no additional infrastructure created.")
+                          return
+                      log(f"{name}: RUNNING, 100 GB boot, SSH verified.")
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("complete=true\n")
+          try:
+              main()
+          except ServiceError as e:
+              log(f"OCI request failed: HTTP {e.status} ({e.code}).")
+              raise SystemExit(1)
+          except Exception as e:
+              # Never emit raw exceptions or config, including private keys, into public logs.
+              log("Rebuild halted: " + type(e).__name__ + ". Check configuration and quota.")
+              raise SystemExit(1)
+          PY
+      - name: Disable schedule after both servers pass verification
+        if: steps.provision.outputs.complete == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/oracle-rebuild.yml/disable"
