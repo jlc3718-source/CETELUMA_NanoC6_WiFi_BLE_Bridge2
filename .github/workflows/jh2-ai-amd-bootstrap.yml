@@ -9,6 +9,7 @@ on:
         options:
           - inspect
           - install
+          - plan
         default: inspect
 permissions:
   contents: read
@@ -43,7 +44,7 @@ jobs:
           EXPECTED_PUBLIC = "158.101.103.99"
           EXPECTED_PRIVATE = "10.0.0.49"
           operation = os.environ.get("JH2_OPERATION", "")
-          if operation not in ("inspect", "install"):
+          if operation not in ("inspect", "install", "plan"):
               raise SystemExit("Unsupported operation")
 
           def log(s):
@@ -113,6 +114,92 @@ jobs:
           if sudo -n true 2>/dev/null; then echo AI_SUDO_AVAILABLE; else echo AI_SUDO_UNAVAILABLE; exit 30; fi
           if command -v ollama >/dev/null 2>&1; then echo "AI_OLLAMA_BINARY present version=$(ollama --version 2>/dev/null | tr -cd 'A-Za-z0-9 ._-')"; else echo AI_OLLAMA_BINARY absent; fi
           if systemctl is-active --quiet ollama 2>/dev/null; then echo AI_OLLAMA_SERVICE active; else echo AI_OLLAMA_SERVICE inactive; fi
+          if [ "$OP" = "plan" ]; then
+            if ! command -v ollama >/dev/null 2>&1 || ! systemctl is-active --quiet ollama; then echo AI_PLAN_SERVICE_NOT_READY; exit 50; fi
+            if ! ollama show "$MODEL" >/dev/null 2>&1; then echo AI_PLAN_MODEL_MISSING; exit 51; fi
+            MODEL_ROW=$(ollama list | awk -v m="$MODEL" 'NR>1 && $1==m {print $2, $3; exit}')
+            read -r MODEL_DIGEST MODEL_SIZE <<EOF
+          $MODEL_ROW
+          EOF
+            if [[ "$MODEL_DIGEST" != "$DIGEST_PREFIX"* ]]; then echo AI_PLAN_MODEL_DIGEST_MISMATCH; exit 52; fi
+            LISTENERS=$(ss -ltnH | awk '$4 ~ /:11434$/ {print $4}' | tr '\n' ' ')
+            case "$LISTENERS" in *127.0.0.1:11434*|*'[::1]:11434'*) ;; *) echo AI_LOOPBACK_BIND_FAILED; exit 38;; esac
+            case "$LISTENERS" in *0.0.0.0:11434*|*'[::]:11434'*|*'*:11434'*) echo AI_PUBLIC_BIND_REJECTED; exit 39;; esac
+            START_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+            PLAN_OK=0
+            echo AI_PLAN_TEST_BEGIN date=2026-12-05 event=Christmas
+            if python3 - <<'PLAN_REQUEST' | curl -fsS --max-time 300 -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:11434/api/chat | python3 -c 'import json,re,sys;d=json.load(sys.stdin);m=d.get("message") or {};assert not str(m.get("thinking","")).strip(),"thinking field populated";p=json.loads(m.get("content",""));required={"eventId","theme","colors","effect","pattern","speed","subject","motion","explanation"};assert set(p)==required,"wrong planning fields";assert p["eventId"]=="season-christmas","wrong calendar event";assert 2<=len(p["colors"])<=6 and all(re.fullmatch(r"#[0-9a-fA-F]{6}",x) for x in p["colors"]),"invalid palette";colors=[x.lower() for x in p["colors"]];red={"#ff0000","#b5121b","#dc143c"};green={"#00ff00","#00b83b","#00802b","#176b32"};white={"#ffffff","#fff4db"};gold={"#ffd700","#ffbf40"};allowed=red|green|white|gold;assert set(colors)<=allowed and set(colors)&red and set(colors)&green,"holiday palette mismatch";assert p["effect"] in {"Static","Flow1","Flow2","Cycle","Streamlight","Twinkle"},"unsupported or Breath effect";assert p["pattern"] in {"Alternating","Bands","Mirror","Gradient","Scatter"},"unsupported pattern";assert isinstance(p["speed"],int) and 1<=p["speed"]<=5,"invalid speed";assert all(str(p[k]).strip() for k in ("theme","subject","motion","explanation")),"incomplete plan";assert re.search(r"christmas|santa|tree|snowflake|reindeer|candy|ornament|star",p["subject"],re.I),"subject not Christmas-specific";print("AI_PLAN_TEST_OK seconds=%.1f eval_tokens=%s plan=%s"%(float(d.get("total_duration",0))/1e9,d.get("eval_count","?"),json.dumps(p,separators=(",",":"))[:800]))'
+          import json
+          schema={
+            "type":"object",
+            "properties":{
+              "eventId":{"type":"string","enum":["season-christmas"]},
+              "theme":{"type":"string"},
+              "colors":{"type":"array","items":{"type":"string","pattern":"^#[0-9a-fA-F]{6}$"},"minItems":2,"maxItems":6},
+              "effect":{"type":"string","enum":["Static","Flow1","Flow2","Cycle","Streamlight","Twinkle"]},
+              "pattern":{"type":"string","enum":["Alternating","Bands","Mirror","Gradient","Scatter"]},
+              "speed":{"type":"integer","minimum":1,"maximum":5},
+              "subject":{"type":"string"},
+              "motion":{"type":"string"},
+              "explanation":{"type":"string"}
+            },
+            "required":["eventId","theme","colors","effect","pattern","speed","subject","motion","explanation"],
+            "additionalProperties":False
+          }
+          system="You are the autonomous Jason Home 2 nightly show director. Select a real calendar event from the supplied IDs. Prefer exact-date events over month observances and seasons; choose the most appropriate event. Follow the supplied holiday palette and mandatory color groups. Plan a tasteful coordinated exterior lighting palette using 2-6 hexadecimal colors, an actual supported effect and color arrangement, and a recognizable curtain subject and motion for a 40x40 LED matrix. Do not choose Breath. No weather, no owner instructions, no questions, no URLs. Keep the show visually clear, smooth, and appropriate. Return only the specified JSON."
+          context={
+            "date":"2026-12-05",
+            "candidates":[{
+              "id":"season-christmas",
+              "name":"Christmas season",
+              "subject":"Christmas trees, Santa, stars and snowflakes",
+              "priority":80,
+              "palette":{
+                "allowed":["#ff0000","#b5121b","#dc143c","#00ff00","#00b83b","#00802b","#176b32","#ffffff","#fff4db","#ffd700","#ffbf40"],
+                "required":[["#ff0000","#b5121b","#dc143c"],["#00ff00","#00b83b","#00802b","#176b32"]]
+              }
+            }],
+            "previous":[{"theme":"Winter","subject":"snowflakes and stars","artwork":"Winter snow fall"}],
+            "instruction":"Vary the show from adjacent nights."
+          }
+          print(json.dumps({
+            "model":"minicpm-v4.6:1b",
+            "messages":[{"role":"system","content":system},{"role":"user","content":json.dumps(context,separators=(",",":"))}],
+            "format":schema,
+            "think":False,
+            "stream":False,
+            "keep_alive":"15m",
+            "options":{"num_ctx":4096,"num_predict":380,"num_thread":2,"num_batch":256,"temperature":0.2}
+          }))
+          PLAN_REQUEST
+            then
+              PLAN_OK=1
+            else
+              echo AI_PLAN_TEST_FAILED
+            fi
+            python3 - <<'PLAN_METRICS'
+          import pathlib, subprocess
+          v={}
+          for line in pathlib.Path('/proc/meminfo').read_text().splitlines():
+              k,_,x=line.partition(':')
+              if k in ('MemAvailable','SwapTotal','SwapFree'): v[k]=int(x.split()[0])
+          cg=pathlib.Path('/sys/fs/cgroup')/pathlib.Path(subprocess.check_output(['systemctl','show','-p','ControlGroup','--value','ollama'],text=True).strip().lstrip('/'))
+          def read(name):
+              try:return int((cg/name).read_text().strip())
+              except Exception:return -1
+          swap_used=max(0,v.get('SwapTotal',0)-v.get('SwapFree',0))
+          print('AI_PLAN_MEMORY available_mib=%d swap_used_mib=%d service_current_mib=%d service_peak_mib=%d service_swap_mib=%d'%(
+              v.get('MemAvailable',0)//1024,swap_used//1024,read('memory.current')//(1024*1024),
+              read('memory.peak')//(1024*1024),read('memory.swap.current')//(1024*1024)))
+          PLAN_METRICS
+            OOM_COUNT=$(sudo -n journalctl -k --since "$START_TIME" --no-pager -o cat 2>/dev/null | grep -Eci 'out of memory|killed process' || true)
+            echo "AI_PLAN_OOM_EVENTS count=$OOM_COUNT"
+            if [ "$OOM_COUNT" -ne 0 ]; then echo AI_OOM_DURING_PLAN; exit 53; fi
+            if [ "$PLAN_OK" -ne 1 ]; then echo AI_PLAN_QUALIFICATION_FAILED; exit 54; fi
+            echo "AI_PLAN_TEST_COMPLETE model=$MODEL"
+            exit 0
+          fi
+
           if [ "$OP" = "inspect" ]; then exit 0; fi
           if [ "$(uname -m)" != "x86_64" ] || [ "$ID" != "ubuntu" ]; then echo AI_PLATFORM_UNSUPPORTED; exit 31; fi
           AVAIL_MIB=$(df -Pm / | awk 'NR==2{print $4}')
