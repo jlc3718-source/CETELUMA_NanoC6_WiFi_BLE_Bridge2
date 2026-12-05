@@ -1,5 +1,6 @@
 #pragma once
 #include <Preferences.h>
+#include "LightingProfile.h"
 #include "Types.h"
 class SettingsStore {
  public:
@@ -12,7 +13,7 @@ class SettingsStore {
   bool saveWiFi(const String& ssid,const String& pass);
   bool clearWiFi();
  private:
-  Preferences prefs;
+  LightingPreferences prefs;
   AppSettings s;
   bool writeSettings(const AppSettings& value);
 };
