@@ -104,13 +104,18 @@ jobs:
                               log("BROWSER_TAB "+key+" active="+json.dumps(active))
                               if key=="ai-home":
                                   log("AI_UI_ELEMENTS "+json.dumps({k:page.locator("#"+k).count() for k in ["aihToggle","aihPlans","aihCurrentCurtain","aihReview","aihProgress","aihStop"]}))
+                                  page.wait_for_timeout(8000)
                                   log("AI_WEEKLY_CARDS "+str(page.locator("#aihPlans .aihCard").count()))
+                                  log("AI_STATUS_TEXT "+json.dumps({k:page.locator("#"+k).inner_text()[:180] for k in ["aihProgress","aihState","aihModel"]}))
+                                  log("AI_PLANS_TEXT "+page.locator("#aihPlans").inner_text()[:180])
                               if key=="curtain":
                                   log("CURTAIN_SUBTABS "+json.dumps(page.locator(".jh2-curtain-subnav button").all_text_contents()))
                                   if page.locator("#jh2LibraryTab").count():
                                       page.locator("#jh2LibraryTab").click(timeout=5000)
                                       page.wait_for_timeout(1500)
+                                      page.wait_for_timeout(4000)
                                       log("BROWSER_LIBRARY_CARDS "+str(page.locator("#jh2LibraryPanel article").count()))
+                                      log("LIBRARY_PANEL_STATUS "+page.locator("#jh2LibraryPanel p[role=status]").inner_text()[:180])
                                       for source in ["internet","funimada","factory"]:
                                           page.locator("#jh2LibraryPanel select").select_option(source)
                                           page.wait_for_timeout(1000)
@@ -121,6 +126,8 @@ jobs:
                           # Error class only; no text possibly derived from private settings.
                           log("BROWSER_JS_ERROR "+(re.match(r'^[A-Za-z]+Error',err).group(0) if re.match(r'^[A-Za-z]+Error',err) else "JavaScriptError"))
                       log("BROWSER_HTTP_FAILURES "+json.dumps(failures[:40]))
+                      # Check actual browser request URLs and JSON without logging private settings.
+                      log("BROWSER_API_PROBE "+json.dumps(page.evaluate("""async()=>{const results={};for(const [k,path,opt] of [['gallery','./api/curtain/library?source=funimada&limit=3',{}],['ai','./api/ai-home',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'status'})}]]){try{const r=await fetch(path,{...opt,credentials:'same-origin'});let j;try{j=await r.json()}catch{}results[k]={http:r.status,url:new URL(r.url).pathname,type:r.headers.get('content-type'),keys:Object.keys(j||{}),total:j?.total,items:j?.items?.length,calendar:j?.calendar?.length,plans:j?.plans?.length,error:j?.error?String(j.error).slice(0,140):null}}catch(e){results[k]={error:e.name}}}return results}""")))
                       browser.close()
           try:
               main()
