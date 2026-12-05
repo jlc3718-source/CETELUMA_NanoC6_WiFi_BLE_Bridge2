@@ -3,7 +3,7 @@ name: Build isolated Anderson dual-lighting candidate
 on:
   push:
     branches: ['anderson/dual-lighting-development']
-    paths: ['.github/workflows/compile-anderson-dual-candidate.yml', 'firmware/**', 'FIRMWARE_VERSION.txt']
+    paths: ['.github/workflows/compile-anderson-dual-candidate.yml', 'firmware/**', 'FIRMWARE_VERSION.txt', 'tools/**']
   workflow_dispatch:
     inputs:
       full_image:
