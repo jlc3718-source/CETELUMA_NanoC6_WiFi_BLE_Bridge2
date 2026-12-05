@@ -1,0 +1,130 @@
+name: Inspect public rendered Jason Home 2 website in Chromium
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: jh2-amd-web-cutover-preflight
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Read-only browser inspection of public web UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0' playwright
+          python -m playwright install --with-deps chromium
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time, re
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  from playwright.sync_api import sync_playwright
+                  # The existing application credential stays in process memory, never logs or artifacts.
+                  probe=subprocess.run(cmd+["sudo -n docker exec jason-home-2-web node -e 'process.stdout.write(process.env.JH2_UPSTREAM_TOKEN||\"\")'"],capture_output=True,text=True,timeout=30)
+                  if probe.returncode or not probe.stdout.strip():raise RuntimeError("Existing app credential unavailable")
+                  token=probe.stdout.strip()
+                  with sync_playwright() as p:
+                      browser=p.chromium.launch(headless=True)
+                      context=browser.new_context(ignore_https_errors=True,viewport={"width":412,"height":850},is_mobile=True,has_touch=True)
+                      page=context.new_page()
+                      errors=[]
+                      failures=[]
+                      page.on("pageerror",lambda e:errors.append(str(e).splitlines()[0][:180]))
+                      page.on("response",lambda r:failures.append((r.status,r.url.split("?")[0].rsplit("/",1)[-1])) if r.status>=400 else None)
+                      origin="https://"+ip
+                      url=origin+"/jason-home-2/"
+                      initial=page.goto(url,wait_until="domcontentloaded",timeout=30000)
+                      log("PUBLIC_LANDING_HTTP "+str(initial.status))
+                      if page.locator("#token").count():
+                          page.locator("#token").fill(token)
+                          page.locator("#login button").click()
+                          page.wait_for_selector(".nav",timeout=25000)
+                      else:
+                          page.wait_for_selector(".nav",timeout=15000)
+                      page.wait_for_timeout(2000)
+                      log("PUBLIC_PATH "+page.url.split("?")[0])
+                      log("VISIBLE_TABS "+json.dumps(page.locator(".nav .tab:visible").evaluate_all("(xs)=>xs.map(x=>({tab:x.dataset.tab,label:x.textContent.trim()}))")))
+                      log("STATIC_SCRIPT_TAGS "+json.dumps(page.locator("script[src]").evaluate_all("(xs)=>xs.map(x=>x.getAttribute('src'))")))
+                      for key in ["home","ai","ai-home","events","favorites","curtain","settings"]:
+                          button=page.locator('.nav .tab[data-tab="'+key+'"]')
+                          if not button.count() or not button.first.is_visible():
+                              log("BROWSER_TAB_MISSING "+key);continue
+                          try:
+                              button.first.click(timeout=5000)
+                              page.wait_for_timeout(1200)
+                              active=page.locator(".page.active").evaluate_all("(xs)=>xs.map(x=>x.dataset.page)")
+                              log("BROWSER_TAB "+key+" active="+json.dumps(active))
+                              if key=="ai-home":
+                                  log("AI_UI_ELEMENTS "+json.dumps({k:page.locator("#"+k).count() for k in ["aihToggle","aihPlans","aihCurrentCurtain","aihReview","aihProgress","aihStop"]}))
+                                  log("AI_WEEKLY_CARDS "+str(page.locator("#aihPlans .aihCard").count()))
+                              if key=="curtain":
+                                  log("CURTAIN_SUBTABS "+json.dumps(page.locator(".jh2-curtain-subnav button").all_text_contents()))
+                                  if page.locator("#jh2LibraryTab").count():
+                                      page.locator("#jh2LibraryTab").click(timeout=5000)
+                                      page.wait_for_timeout(1500)
+                                      log("BROWSER_LIBRARY_CARDS "+str(page.locator("#jh2LibraryPanel article").count()))
+                                      for source in ["internet","funimada","factory"]:
+                                          page.locator("#jh2LibraryPanel select").select_option(source)
+                                          page.wait_for_timeout(1000)
+                                          log("BROWSER_LIBRARY "+source+" cards="+str(page.locator("#jh2LibraryPanel article").count())+" images="+str(page.locator("#jh2LibraryPanel img").count()))
+                              if key=="settings":log("HEALTH_BUTTON "+str(page.locator("#aihHealthOpen").count()))
+                          except Exception as e:log("BROWSER_TAB_ERROR "+key+" "+type(e).__name__)
+                      for err in errors[:20]:
+                          # Error class only; no text possibly derived from private settings.
+                          log("BROWSER_JS_ERROR "+(re.match(r'^[A-Za-z]+Error',err).group(0) if re.match(r'^[A-Za-z]+Error',err) else "JavaScriptError"))
+                      log("BROWSER_HTTP_FAILURES "+json.dumps(failures[:40]))
+                      browser.close()
+          try:
+              main()
+          except Exception as e:
+              log("PUBLIC_BROWSER_INSPECTION_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
