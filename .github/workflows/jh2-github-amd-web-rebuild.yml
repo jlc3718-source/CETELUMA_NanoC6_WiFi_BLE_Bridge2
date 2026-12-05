@@ -45,6 +45,12 @@ jobs:
           (cd JasonHomeServer && npm ci --ignore-scripts && npm run build)
           cp -a JasonHome2Server/. "$P/"
           cp -a JasonHomeServer/dist/. "$P/core/"
+          # Preserve the core runtime relative imports as well as the gateway shared modules.
+          mkdir -p "$P/core/shared"
+          if [ ! -f "$P/core/shared/scheduler.js" ]; then
+            cp -a JasonHomeServer/dist/. "$P/core/shared/"
+          fi
+          test -f "$P/core/shared/scheduler.js"
           cp -a JasonHomeServer/dist/. "$P/shared/"
           cd ..
           export P
