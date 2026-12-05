@@ -181,7 +181,12 @@ jobs:
           fi
           BRIDGE_OK=0
           for i in $(seq 1 30); do
-            if sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node -e 'fetch(process.env.JH2_AI_BRIDGE_URL+"/api/tags").then(async r=>{if(!r.ok)throw Error("bad status");const d=await r.json();const m=d.models?.find(x=>x.name==="minicpm-v4.6:1b");if(!m||!m.digest?.startsWith("e95583acac77"))throw Error("wrong model");console.log("AI_DEPLOY_APP_ROUTE_OK minicpm-v4.6:1b")}).catch(e=>{console.error(e.message);process.exit(1)})'; then BRIDGE_OK=1; break; fi
+            if sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node -e 'fetch(process.env.JH2_AI_BRIDGE_URL+"/api/tags").then(async r=>{if(!r.ok)throw Error("bad status");const d=await r.json();const m=d.models?.find(x=>x.name==="minicpm-v4.6:1b");if(!m||!m.digest?.startsWith("e95583acac77"))throw Error("wrong model");console.log("AI_DEPLOY_APP_ROUTE_OK minicpm-v4.6:1b")}).catch(e=>{console.error("AI_DEPLOY_APP_ROUTE_FAILED",e.message,e.cause?.code||"",e.cause?.message||"");process.exit(1)})'; then BRIDGE_OK=1; break; fi
+            if [ "$i" -eq 1 ]; then
+              sudo -n docker inspect --format 'AI_DEPLOY_BRIDGE_STATE running={{.State.Running}} status={{.State.Status}} error={{.State.Error}} pid={{.State.Pid}}' "$BRIDGE_NAME" || true
+              sudo -n docker logs --tail 40 "$BRIDGE_NAME" || true
+              sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node -e 'const u=new URL(process.env.JH2_AI_BRIDGE_URL),net=require("net"),s=net.connect({host:u.hostname,port:Number(u.port)});s.on("connect",()=>{console.log("AI_DEPLOY_TCP_CONNECT_OK");s.end()});s.on("error",e=>console.error("AI_DEPLOY_TCP_CONNECT_FAILED",e.code||"",e.message))' || true
+            fi
             sleep 2
           done
           test "$BRIDGE_OK" = 1
