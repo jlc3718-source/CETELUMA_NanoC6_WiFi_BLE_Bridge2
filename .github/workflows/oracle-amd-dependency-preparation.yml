@@ -1,0 +1,94 @@
+name: Oracle AMD application dependency preparation
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-amd-dependency-preparation
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Install AMD compatible application dependencies
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if not ip: raise RuntimeError("No primary address")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  s=subprocess.run(cmd+["bash -s"],input="set -eu\nsudo -n true\necho DEPENDENCY_PREP_STARTED\ntest \"$(uname -m)\" = x86_64\ndf -h /\nsudo -n nice -n 10 apt-get update -qq\nsudo -n env DEBIAN_FRONTEND=noninteractive nice -n 10 apt-get install -y --no-install-recommends docker.io ca-certificates curl openssl nginx-light sqlite3 > /home/ubuntu/jh2-restore/dependencies-install.log 2>&1\necho PACKAGES_INSTALLED\nsudo -n systemctl enable --now docker >/dev/null\nsudo -n systemctl stop nginx\nsudo -n systemctl disable nginx >/dev/null\nsudo -n docker version --format '{{.Server.Version}}'\necho DOCKER_ACTIVE\nsudo -n nice -n 10 docker pull --platform linux/amd64 node:22-slim > /home/ubuntu/jh2-restore/node-image-pull.log 2>&1\nsudo -n docker image inspect node:22-slim --format 'NODE_IMAGE {{.Architecture}} {{.Os}}'\nsudo -n docker run --rm --network none --memory 192m node:22-slim node --version\necho NODE_AMD_READY\nnginx -v 2>&1\necho NGINX_INSTALLED_NOT_PUBLIC\nsqlite3 --version\necho RECOVERY_STATE\nsystemctl show jh2-runtime-recovery.service --property=ActiveState,SubState,Result,ExecMainStatus\nif test -f \"$HOME/jh2-restore/runtime-recovery.log\"; then \n grep -E 'APP_DATA_INVENTORY_COMPLETE|RUNTIME_SELECTION_COMPLETE|FULL_BACKUP_SELECTIVE_RUNTIME|RUNTIME_FILES_STAGED|Transferred:|ERROR|Failed|failed|RUNTIME_RECOVERY_STARTED' \"$HOME/jh2-restore/runtime-recovery.log\" | tail -20 || true\nfi\nif test -e \"$HOME/jh2-restore/runtime-stage.ready\"; then echo RUNTIME_STAGE_READY; fi\ndf -h /\nfree -m\necho DEPENDENCY_PREP_COMPLETE\n",capture_output=True,text=True,timeout=900)
+                  log(s.stdout)
+                  if s.returncode!=0:
+                      log("DEPENDENCY_PREPARATION_FAILED "+str(s.returncode))
+                      raise RuntimeError("Dependency preparation failed")
+          try:
+              main()
+          except Exception as e:
+              log("DEPENDENCY_AUDIT_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
