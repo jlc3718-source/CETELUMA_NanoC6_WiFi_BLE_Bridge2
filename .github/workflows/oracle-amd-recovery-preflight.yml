@@ -1,0 +1,112 @@
+name: Oracle AMD recovery preflight
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-free-tier-rebuild
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Inspect reserved IP and recovery access
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data
+                         if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state not in ACTIVE_EXCLUSIONS]
+              if len(matches) != 1:
+                  log("Expected exactly one AMD recovery instance; found " + str(len(matches)))
+                  return
+              x = matches[0]
+              log("AMD instance state: " + x.lifecycle_state)
+              vnics = all_pages(compute.list_vnic_attachments, compartment, instance_id=x.id).data
+              for a in vnics:
+                  if a.lifecycle_state == "ATTACHED":
+                      v = network.get_vnic(a.vnic_id).data
+                      log("Current public address matches original: " + str(v.public_ip == "150.136.245.51"))
+                      log("Public IP present: " + str(bool(v.public_ip)))
+              reserved = all_pages(network.list_public_ips, "REGION", compartment_id=compartment).data
+              old = [p for p in reserved if p.ip_address == "150.136.245.51" and p.lifetime == "RESERVED"]
+              log("Original reserved public IP found: " + str(bool(old)))
+              if old:
+                  log("Original reserved IP state: " + old[0].lifecycle_state)
+                  log("Original reserved IP unassigned: " + str(not old[0].private_ip_id))
+              log("Cloud Agent disabled: " + str(getattr(x.agent_config,"is_management_disabled",None)))
+              log("Cloud Agent plugin configuration: " + str([(p.name,p.desired_state) for p in (getattr(x.agent_config,"plugins_config",None) or [])]))
+              try:
+                  agent = oci.compute_instance_agent.ComputeInstanceAgentClient(conf, **options)
+                  commands = agent.list_instance_agent_commands(compartment, instance_id=x.id).data
+                  for cmd in commands:
+                      if cmd.display_name == "AMD read-only access verification":
+                          e = agent.get_instance_agent_command_execution(cmd.id,x.id).data
+                          log("Previous command state: " + e.lifecycle_state)
+              except ServiceError as e:
+                  log("Agent query returned HTTP " + str(e.status) + " ("+e.code+").")
+              except Exception as e:
+                  log("Agent query unavailable: " + type(e).__name__)
+          try:
+              main()
+          except ServiceError as e:
+              log(f"OCI request failed: HTTP {e.status} ({e.code}).")
+              raise SystemExit(1)
+          except Exception as e:
+              log("Preflight halted: " + type(e).__name__)
+              for frame in traceback.extract_tb(e.__traceback__):
+                  log("Failure location: " + os.path.basename(frame.filename) + ":" + str(frame.lineno))
+              raise SystemExit(1)
+          PY
