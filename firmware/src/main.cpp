@@ -116,7 +116,7 @@ static uint16_t parseTime(const String& s,uint16_t def){if(s.length()<5)return d
 static String fmtTime(uint16_t m){char b[6];snprintf(b,sizeof(b),"%02d:%02d",m/60,m%60);return b;}
 static String fmtDisplayTime(uint16_t m){uint8_t h=(uint8_t)((m/60U)%24U),min=(uint8_t)(m%60U);const bool pm=h>=12U;uint8_t h12=(uint8_t)(h%12U);if(!h12)h12=12U;char b[12];snprintf(b,sizeof(b),"%u:%02u %s",h12,min,pm?"PM":"AM");return String(b);}
 static bool timeValid(){return time(nullptr)>1700000000;}
-static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.113";
+static constexpr const char* ANDERSON_FIRMWARE_VERSION="3.1.114";
 static bool bootFirmwareCheckPending=true,bootRecoveryMode=false,bootMarkedHealthy=false;
 static uint32_t bootHealthyAfter=0;
 static constexpr uint32_t BOOT_HEALTHY_GRACE_MS=120UL*1000UL;
@@ -613,7 +613,7 @@ static bool clearEventOverride(size_t i){if(i>=EVENT_COUNT||i>=MAX_BUILTIN_EVENT
 
 void addTheme(JsonObject o,const Theme&t){o["name"]=t.name;o["effect"]=effectName(t.effect);if(newLighting()){o["variant"]=t.nativeVariant;o["direction"]=t.nativeDirection;o["density"]=t.nativeDensity;o["nativeSpeed"]=t.nativeRate;}JsonArray a=o["colors"].to<JsonArray>();for(int i=0;i<t.colorCount;i++)a.add(colorHex(t.colors[i]));}
 String loginPreviewJson(){
-  JsonDocument d;d["power"]=power;d["brightness"]=brightness;d["speed"]=speedLevel;JsonObject r=d["running"].to<JsonObject>();r["effect"]=effectName(runningTheme.effect);JsonArray a=r["colors"].to<JsonArray>();for(int i=0;i<runningTheme.colorCount;i++)a.add(colorHex(runningTheme.colors[i]));
+  JsonDocument d;d["power"]=power;d["brightness"]=brightness;d["speed"]=speedLevel;JsonObject r=d["running"].to<JsonObject>();r["effect"]=effectName(runningTheme.effect);if(newLighting())r["nativeSpeed"]=runningTheme.nativeRate;JsonArray a=r["colors"].to<JsonArray>();for(int i=0;i<runningTheme.colorCount;i++)a.add(colorHex(runningTheme.colors[i]));
   if(timeValid()){time_t n=time(nullptr);tm l{};localtime_r(&n,&l);d["dawn"]=fmtDisplayTime(scheduler.civilDawnMinutes(l));d["dusk"]=fmtDisplayTime(scheduler.civilDuskMinutes(l));}
   else{d["dawn"]="";d["dusk"]="";}
   String out;serializeJson(d,out);return out;
@@ -879,7 +879,7 @@ void setupRoutes(){
     if(masterPowerCommand)ble.setTarget(0);
     if(!d["power"].isNull())power=d["power"].as<bool>();else if(sceneRequested)power=true;
     if(!d["brightness"].isNull())brightness=constrain(d["brightness"].as<int>(),1,100);
-    if(!d["speed"].isNull())speedLevel=constrain(d["speed"].as<int>(),1,profileMaxSpeed());
+    if(!d["speed"].isNull()){speedLevel=constrain(d["speed"].as<int>(),1,profileMaxSpeed());if(newLighting())runningTheme.nativeRate=0;}
     if(!d["name"].isNull())runningTheme.name=d["name"].as<String>();
     if(!d["effect"].isNull()){runningTheme.effect=profileEffectFromString(d["effect"].as<String>());runningTheme.nativeVariant=0;runningTheme.nativeDirection=1;runningTheme.nativeDensity=100;runningTheme.nativeRate=0;}
     if(newLighting()){if(!d["variant"].isNull())runningTheme.nativeVariant=constrain(d["variant"]|0,0,255);if(!d["direction"].isNull())runningTheme.nativeDirection=constrain(d["direction"]|1,1,6);if(!d["density"].isNull())runningTheme.nativeDensity=constrain(d["density"]|100,0,100);if(!d["nativeSpeed"].isNull())runningTheme.nativeRate=constrain(d["nativeSpeed"]|0,0,100);}
@@ -904,10 +904,10 @@ void setupRoutes(){
     int mode=d["mode"]|0,variant=d["variant"]|0,direction=d["direction"]|1,density=d["density"]|100,rate=d["rate"]|5,br=d["brightness"]|brightness;
     JsonArray a=d["colors"].as<JsonArray>();
     if(!((mode>=1&&mode<=22)||mode==101||mode==102)||variant<0||variant>255||direction<1||direction>6||density<0||density>100||rate<1||rate>100||br<1||br>100||a.isNull()||!a.size()||a.size()>8){server.send(400,"text/plain","Invalid native effect settings");return;}
-    Theme t;t.name=nativeEffectName(mode);t.effect=nativeEffect(mode);t.nativeVariant=variant;t.nativeDirection=direction;t.nativeDensity=density;t.nativeRate=rate;t.colorCount=0;
+    Theme t;t.name=d["name"]|String(nativeEffectName(mode));if(t.name.length()>64)t.name=t.name.substring(0,64);t.effect=nativeEffect(mode);t.nativeVariant=variant;t.nativeDirection=direction;t.nativeDensity=density;t.nativeRate=rate;t.colorCount=0;
     for(JsonVariant v:a){String cs=v.as<String>();if(cs.startsWith("#"))cs.remove(0,1);if(cs.length()!=6){server.send(400,"text/plain","Invalid color");return;}char* end=nullptr;uint32_t c=strtoul(cs.c_str(),&end,16);if(!end||*end){server.send(400,"text/plain","Invalid color");return;}t.colors[t.colorCount++]=c;}
-    clearFavoriteOverride();tonightOptionOverride=false;manualOverride=true;manualOverrideUntil=timeValid()?nextPlannedScheduleChange(time(nullptr)):0;runningTheme=t;power=true;brightness=br;
-    applyRunning(true);sendJson(stateJson());
+    clearFavoriteOverride();tonightOptionOverride=false;manualOverride=true;manualOverrideUntil=timeValid()?nextPlannedScheduleChange(time(nullptr)):0;runningTheme=t;power=true;brightness=br;const int rates[]={1,3,5,10,20,35,50,75};speedLevel=1;for(int i=1;i<8;i++)if(abs(rate-rates[i])<abs(rate-rates[speedLevel-1]))speedLevel=i+1;
+    applyRunning(true);recordSceneState("native-effect");sendJson(stateJson());
   });
   server.on("/api/events",HTTP_GET,[]{
     if(!requireUser())return;int year=server.arg("year").toInt(),month=server.arg("month").toInt();if(year<2020)year=2026;if(year>2037){server.send(400,"text/plain","Built-in variable-date calendar is supported through 2037");return;}if(month<1||month>12)month=1;
