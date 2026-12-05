@@ -1,1 +1,1 @@
-Build and publish Anderson Home v3.1.111 — intentional mode switches must not count as failed boots; preserve crash recovery.
+Build and publish Anderson Home v3.1.112 — permanent Old Lighting A/B controller identities.
