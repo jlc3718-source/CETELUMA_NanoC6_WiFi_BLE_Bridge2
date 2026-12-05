@@ -1,8 +1,6 @@
 name: Oracle free-tier rebuild
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '*/10 * * * *'
 concurrency:
   group: oracle-free-tier-rebuild
   cancel-in-progress: false
