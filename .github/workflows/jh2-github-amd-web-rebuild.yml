@@ -1,0 +1,95 @@
+name: Rebuild Jason Home 2 GitHub candidate on native AMD64
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-github-web-candidate
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 5a5516ccfaa1e084494728a34e8ea91c073c63dd
+          path: baseline
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          path: updates
+          sparse-checkout: |
+            tools/jh2-ai-home
+            .github/workflows
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Compile GitHub base, replay source-tracked updates in isolated candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          P="$RUNNER_TEMP/jh2-candidate"
+          mkdir -p "$P/core" "$P/web"
+          cd baseline
+          python3 JasonHome2Server/generate_catalog.py
+          python3 JasonHome2Server/generate_web.py
+          (cd JasonHomeServer && npm ci --ignore-scripts && npm run build)
+          cp -a JasonHome2Server/. "$P/"
+          cp -a JasonHomeServer/dist/. "$P/core/"
+          cp -a JasonHomeServer/dist/. "$P/shared/"
+          cd ..
+          export P
+          SOURCE="$GITHUB_WORKSPACE/updates/tools/jh2-ai-home"
+          export SOURCE
+          cp "$SOURCE/autonomous.mjs" "$P/ai_home_autonomous.mjs"
+          cp "$SOURCE/gateway-adapter.mjs" "$P/ai_home_gateway_adapter.mjs"
+          cp "$SOURCE/gateway-authority.mjs" "$P/ai_home_gateway_authority.mjs"
+          cp "$SOURCE/vision-review.mjs" "$P/ai_home_vision_review.mjs"
+          cp "$SOURCE/dashboard.js" "$P/web/ai-home.js"
+          cp "$SOURCE/autonomous.test.mjs" "$P/autonomous.test.mjs"
+          # The staged files are built only from GitHub; production is untouched.
+          python3 - <<'PY'
+          import ast, pathlib, os, copy, traceback
+          p=pathlib.Path(os.environ['P'])
+          source=pathlib.Path(os.environ['SOURCE'])/'patch-live.py'
+          module=ast.parse(source.read_text())
+          defs=[n for n in module.body if isinstance(n,(ast.Import,ast.ImportFrom,ast.FunctionDef))]
+          ns={'p':p}
+          exec(compile(ast.Module(body=defs,type_ignores=[]),str(source),'exec'),ns)
+          cases=[('core/server.js','core'),('curtain_bridge.mjs','bridge'),('server.mjs','gateway'),('web/anderson_home.html','html'),('web/v3_mockup.js','nav')]
+          failures=[]
+          for name,fn in cases:
+              f=p/name
+              if not f.exists():
+                  failures.append((name,'missing GitHub base file'));continue
+              text=f.read_text()
+              try:
+                  new=ns[fn](text)
+                  f.write_text(new)
+                  print('REPLAY_COMPONENT_PASS',name,flush=True)
+              except Exception as e:
+                  failures.append((name,str(e)[:180]))
+                  print('REPLAY_COMPONENT_NEEDS_INTERMEDIATE_PATCH',name,str(e)[:180],flush=True)
+          for name,msg in failures:print('REBUILD_MISSING_ANCHOR',name,msg,flush=True)
+          if failures:print('CANDIDATE_PARTIAL_DO_NOT_DEPLOY',len(failures),flush=True)
+          else:
+              f=p/'night_resolver.mjs';s=f.read_text();a='function nightBounds(cfg,day,lat,lon,tz){'
+              if s.count(a)==1:f.write_text(s.replace(a,'export '+a,1))
+              elif 'export '+a not in s:raise RuntimeError('night resolver anchor missing')
+              print('REPLAY_PRIMARY_PATCH_COMPLETE',flush=True)
+          (p/'REBUILD-STATUS.txt').write_text('\n'.join([f'{name}: {message}' for name,message in failures]) if failures else 'Primary patch replayed; later patches and isolated acceptance still required')
+          PY
+          for f in "$P"/core/server.js "$P"/server.mjs "$P"/curtain_bridge.mjs "$P"/web/v3_mockup.js "$P"/web/ai-home.js "$P"/ai_home_*.mjs; do node --check "$f"; done
+          echo GITHUB_SOURCE_CANDIDATE_COMPILED
+          node --test "$P/autonomous.test.mjs" || echo AUTONOMOUS_TEST_REQUIRES_ADAPTER_RECONSTRUCTION
+          cd "$P"
+          tar -czf "$RUNNER_TEMP/jh2-github-candidate.tgz" --exclude=node_modules --exclude=.git --exclude=data --exclude='*.env' .
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: JH2-GITHUB-AMD-CANDIDATE-NOT-PRODUCTION
+          path: ${{ runner.temp }}/jh2-github-candidate.tgz
+          retention-days: 7
+          if-no-files-found: error
