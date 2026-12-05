@@ -17,7 +17,6 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2' && github.ref == 'refs/heads/integration/jh2-dedicated-ai-tunnel-20261205'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -85,7 +84,11 @@ jobs:
             ip -4 route || true
             echo AI_DEPLOY_DOCKER_NETWORKS
             sudo -n docker network ls --format '{{.Name}} {{.Driver}}' || true
-            if [ "$OP" = "audit" ]; then echo AI_DEPLOY_AUDIT_COMPLETE; exit 0; fi
+            if [ "$OP" = "audit" ]; then
+              sudo -n docker exec "$G" node -e 'const fs=require("fs");for(const f of ["/app/local_ai.mjs","/app/server.mjs","/app/ai_home_gateway_authority.mjs","/app/ai_home_vision_review.mjs"]){for(const line of fs.readFileSync(f,"utf8").split("\n"))if(line.includes("127.0.0.1:11434")||line.includes("createLocalAI"))console.log("AI_DEPLOY_AI_ROUTE "+f+" "+line.trim().slice(0,260));}'
+              echo AI_DEPLOY_AUDIT_COMPLETE
+              exit 0
+            fi
             echo "AI_DEPLOY_ABORT expected_host_network"
             exit 92
           fi
