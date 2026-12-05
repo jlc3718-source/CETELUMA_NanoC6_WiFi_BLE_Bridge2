@@ -11,7 +11,7 @@ static constexpr uint32_t RELIABLE_RETRY_DELAY_MS=100UL;
 static constexpr uint32_t STATIC_REASSERT_INTERVAL_MS=120000UL;
 static constexpr uint32_t CONTROL_REASSERT_INTERVAL_MS=120000UL;
 #ifndef MOCK_BLE
-static bool andersonAllowedController(const String& address){return address.equalsIgnoreCase(lightingAddress(0))||address.equalsIgnoreCase(lightingAddress(1));}
+static bool andersonAllowedController(const String& address){if(newLighting())return newLightingAddress(address);return address.equalsIgnoreCase("be:68:5c:0f:ef:0f")||address.equalsIgnoreCase("be:68:b3:01:f0:19");}
 #endif
 static uint32_t failureRetryMs(uint8_t failures){uint8_t shift=failures>1?min((uint8_t)4,(uint8_t)(failures-1)):0;uint32_t wait=250UL<<shift;return min(wait,5000UL);}
 
