@@ -190,15 +190,15 @@ void BleController::setBrightness(uint8_t B,bool reliable){B=constrain(B,0,100);
 void BleController::applyTheme(const Theme& t,uint8_t bright,uint8_t speedLevel,uint32_t nowMs,bool force){
   const Theme& syncTheme=t;
   if(newLighting()){
-    bool changed=force||!activeValid||activeTheme.name!=t.name||activeTheme.effect!=t.effect||activeTheme.colorCount!=t.colorCount||activeBrightness!=bright||activeSpeed!=speedLevel;
+    bool changed=force||!activeValid||activeTheme.name!=t.name||activeTheme.effect!=t.effect||activeTheme.colorCount!=t.colorCount||activeBrightness!=bright||activeSpeed!=speedLevel||activeTheme.nativeVariant!=t.nativeVariant||activeTheme.nativeDirection!=t.nativeDirection||activeTheme.nativeDensity!=t.nativeDensity||activeTheme.nativeRate!=t.nativeRate;
     for(uint8_t i=0;!changed&&i<t.colorCount&&i<8;++i)changed=activeTheme.colors[i]!=t.colors[i];
     if(!changed)return;
     activeTheme=t;activeBrightness=bright;activeSpeed=speedLevel;activeValid=true;setPower(true);setBrightness(bright,true);
     uint8_t packed[24]{};size_t count=constrain((int)t.colorCount,1,8);
     for(size_t i=0;i<count;++i)AndersonSurplife::hsv(t.colors[i],100,packed+3*i);
-    uint8_t mode=nativeMode?nativeMode:(t.effect==Effect::Solid?102:t.effect==Effect::Strobe?11:10);
-    const uint8_t rates[]={1,3,5,10,20};uint8_t rate=nativeMode?nativeSpeed:rates[constrain((int)speedLevel,1,5)-1];
-    uint8_t frame[AndersonSurplife::MAX_FRAME]{};size_t n=AndersonSurplife::scene(frame,sizeof(frame),0,mode,nativeVariant,nativeDirection,nativeDensity,rate,bright,packed,count);
+    uint8_t mode=nativeEffectMode(t.effect);
+    const uint8_t rates[]={1,3,5,10,20,35,50,75};uint8_t rate=t.nativeRate?t.nativeRate:rates[constrain((int)speedLevel,1,8)-1];
+    uint8_t frame[AndersonSurplife::MAX_FRAME]{};size_t n=AndersonSurplife::scene(frame,sizeof(frame),0,mode,t.nativeVariant,t.nativeDirection,t.nativeDensity,rate,bright,packed,count);
     if(n)enqueueToTargets(2,frame,n,true);
     return;
   }
