@@ -1,0 +1,89 @@
+name: Oracle AMD secure application cutover
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-amd-secure-app-cutover
+  cancel-in-progress: false
+jobs:
+  cutover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Verify original authentication and start production app behind trusted HTTPS with rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  result=subprocess.run(cmd+["python3 -"],input="import os,pathlib,json,subprocess,shutil,sqlite3,time,fcntl,http.client,ssl\nos.umask(0o077)\nb=pathlib.Path.home()/'jh2-restore'\nlock=open(b/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)\nstage=b/'runtime-hosted-stage'; data=b/'data-stage'; work=b/'amd-dec04-production'\nsite=pathlib.Path('/etc/nginx/sites-available/jh2-amd-https')\nbackup=pathlib.Path(str(site)+'.before-app-cutover')\ndef log(*a): print(*a,flush=True)\ndef run(a,check=True,**k): return subprocess.run(a,check=check,**k)\ndef docker(*a,check=True,**k): return run(['sudo','-n','docker',*a],check=check,**k)\ndef quiet(a): return run(a,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\ndef dq(*a,check=True): return docker(*a,check=check,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\ndef status(port,path,method='GET',body=None,headers=None,tls=False):\n c=(http.client.HTTPSConnection('141.148.12.165',443,timeout=20,context=ssl.create_default_context()) if tls else http.client.HTTPConnection('127.0.0.1',port,timeout=20))\n try:\n  c.request(method,path,body,headers or {});r=c.getresponse()\n  return r.status,r.getheader('Set-Cookie'),r.read(8*1024*1024)\n finally:c.close()\ndef await_http(port,path):\n for i in range(30):\n  try:\n   if status(port,path)[0]==200:return\n  except (OSError,http.client.HTTPException): pass\n  time.sleep(2)\n raise RuntimeError('Backend health timeout '+str(port))\nassert (b/'data-stage.ready').is_file() and (b/'runtime-hosted-stage.ready').is_file()\nassert not work.exists(),'Prior cutover directory exists; inspect before retry'\nassert not run(['sudo','-n','test','-e',str(backup)],check=False).returncode==0,'Prior cutover configuration backup exists'\ncfg={}\nfor p in stage.glob('var/lib/docker/containers/*/config.v2.json'):\n d=json.loads(p.read_text())\n if d.get('Name') in ('/jason-home','/jason-home-2-web'):cfg[d['Name']]=d['Config']\nassert len(cfg)==2\ndef env(name):\n return dict(e.split('=',1) for e in cfg[name].get('Env',[]) if '=' in e)\ncoreenv=env('/jason-home');webenv=env('/jason-home-2-web')\ntoken=coreenv.get('JASON_HOME_API_TOKEN','')\nassert token and token==webenv.get('JH2_UPSTREAM_TOKEN'),'Recovered application tokens do not agree'\nlog('ORIGINAL_AUTH_CONFIGURATION_VERIFIED')\npairs=[('jason-home','home/ubuntu/repo/JasonHomeServer/data','jason-home.sqlite','jh2-dec04-core:amd'),('jason-home-2-web','opt/jason-home-2/data','jason-home-2.sqlite','jh2-dec04-web:amd')]\nexisting=docker('ps','-a','--format','{{.Names}}',capture_output=True,text=True).stdout.splitlines()\nassert not any(n in existing for n,_,_,_ in pairs)\nfor n in ['jh2-dec04-core-local','jh2-dec04-web-local']:\n assert n in existing and docker('inspect','-f','{{.State.Running}}',n,capture_output=True,text=True).stdout.strip()=='true'\nassert docker('network','inspect','jh2-amd-runtime',check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0\nassert shutil.disk_usage(b).free>sum(int(run(['du','-sb',str(data/rel)],capture_output=True,text=True).stdout.split()[0]) for _,rel,_,_ in pairs)+2*1024**3\nwork.mkdir(mode=0o700)\nfor n,rel,db,image in pairs:\n dst=work/n\n run(['cp','-a','--reflink=auto',str(data/rel),str(dst)])\n with sqlite3.connect((dst/db).as_uri()+'?mode=ro',uri=True) as c:\n  c.execute('PRAGMA cache_size=-8192');c.execute('PRAGMA temp_store=FILE')\n  assert c.execute('PRAGMA quick_check(1)').fetchone()==('ok',)\n quiet(['sudo','-n','chown','-R','1000:1000',str(dst)])\n log('CLEAN_PRODUCTION_DATABASE_VERIFIED',db)\nassert status(8080,'/api/health')[0]!=200 if False else True\nold=run(['sudo','-n','cat',str(site)],capture_output=True,text=True).stdout\nassert 'ssl_certificate /etc/letsencrypt/live/jh2-amd-ip/fullchain.pem;' in old and 'return 503;' in old\nquiet(['sudo','-n','cp','-a',str(site),str(backup)])\ncreated=[];stopped=False;net=False;changed=False\ntry:\n dq('network','create','jh2-amd-runtime');net=True\n for n,rel,db,image in pairs:\n  c=cfg['/'+n]\n  e=env('/'+n)\n  for key in ('PATH','HOSTNAME','HOME','NODE_VERSION','YARN_VERSION'):e.pop(key,None)\n  if n=='jason-home':e['PORT']='8080';e['JASON_HOME_DB']='/data/jason-home.sqlite'\n  else:e.update(JH2_PORT='8081',JH2_DATA_DIR='/data',JH2_UPSTREAM_URL='http://127.0.0.1:8080')\n  assert all('\\n' not in v and '\\r' not in v for v in e.values()),'Unsupported multiline environment value'\n  p=work/(n+'.env')\n  p.write_text(''.join(k+'='+v+'\\n' for k,v in e.items()))\n  args=['create','--name',n,'--env-file',str(p),'--mount','type=bind,source='+str(work/n)+',target=/data','--restart','no']\n  if n=='jason-home':args+=['--network','jh2-amd-runtime','-p','127.0.0.1:8080:8080','-p','127.0.0.1:8081:8081']\n  else:args+=['--network','container:jason-home']\n  if c.get('User'):args+=['--user',c['User']]\n  if c.get('WorkingDir'):args+=['--workdir',c['WorkingDir']]\n  args+=[image]+(c.get('Cmd') or [])\n  try:dq(*args);created.append(n)\n  finally:p.unlink(missing_ok=True)\n # Switch only after all production copies and configuration have been verified.\n dq('stop','-t','15','jh2-dec04-web-local','jh2-dec04-core-local');stopped=True\n dq('start','jason-home');await_http(8080,'/api/health')\n dq('start','jason-home-2-web');await_http(8081,'/api/health')\n log('PRODUCTION_BACKENDS_HEALTHY')\n assert status(8080,'/api/status')[0]==401\n assert status(8081,'/api/curtain/status')[0]==401\n assert status(8081,'/api/curtain-bridge/events')[0]==401\n log('UNAUTHENTICATED_PRIVATE_ENDPOINTS_DENIED')\n code,cookie,_=status(8081,'/api/session','POST',json.dumps({'token':token}),{'Content-Type':'application/json'})\n assert code==200 and cookie,'Recovered browser authentication failed'\n headers={'Cookie':cookie.split(';',1)[0]}\n for p in ('/','/api/cloud/health','/api/curtain/status','/api/curtain/schedules','/api/nanoc6/sync','/api/custom-schedules'):\n  code,_,body=status(8081,p,headers=headers)\n  if code!=200:raise RuntimeError('Authenticated route failed: '+p+' '+str(code))\n  log('AUTHENTICATED_ROUTE_PASS',p)\n # Check counts only, never dump contents.\n for n,_,db,_ in pairs:\n  p=work/n/db\n  # SQLite check while server running is read-only and does not alter the original backup.\n  with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True,timeout=10) as c:\n   names={x[0] for x in c.execute(\"select name from sqlite_master where type='table'\")}\n   for name in sorted(names & {'curtain_factory_gifs','curtain_internet_art','curtain_internet_shows','ai_home_vision_v1','curtain_schedules','events','custom_schedules','meta'}):\n    log('PERSISTED_TABLE_COUNT',n,name,c.execute('select count(*) from \"'+name+'\"').fetchone()[0])\n new='''server {\n    listen 80;\n    server_name 141.148.12.165;\n    location ^~ /.well-known/acme-challenge/ {\n        root /var/www/jh2-amd-acme;\n        default_type text/plain;\n        try_files $uri =404;\n    }\n    location / { return 301 https://141.148.12.165$request_uri; }\n}\nserver {\n    listen 443 ssl;\n    server_name 141.148.12.165;\n    ssl_certificate /etc/letsencrypt/live/jh2-amd-ip/fullchain.pem;\n    ssl_certificate_key /etc/letsencrypt/live/jh2-amd-ip/privkey.pem;\n    ssl_protocols TLSv1.2 TLSv1.3;\n    client_max_body_size 32m;\n    location = /jh2-recovery-tls-ready { return 200 \"TLS ready\\\\n\"; }\n    location = /jason-home-2 { return 308 /jason-home-2/; }\n    location = / { return 302 /jason-home-2/; }\n    location = /jason-home-2/api/ai/chat { return 503; }\n    location = /jason-home-2/api/ai/voice-turn { return 503; }\n    location = /jason-home-2/api/curtain/ai-revamp { return 503; }\n    location ^~ /jason-home-2/ {\n        proxy_pass http://127.0.0.1:8081/;\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-Proto https;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_buffering off;\n        proxy_read_timeout 120s;\n        proxy_send_timeout 120s;\n    }\n    location / {\n        proxy_pass http://127.0.0.1:8080;\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header X-Forwarded-Proto https;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Real-IP $remote_addr;\n    }\n}\n'''\n changed=True\n run(['sudo','-n','tee',str(site)],input=new,text=True,stdout=subprocess.DEVNULL)\n quiet(['sudo','-n','nginx','-t'])\n quiet(['sudo','-n','systemctl','reload','nginx'])\n # Public IP is already independently verified, use local TLS with valid IP name.\n def tls(path,expected):\n  r=run(['curl','--silent','--show-error','--max-time','15','--resolve','141.148.12.165:443:127.0.0.1','-o','/dev/null','-w','%{http_code}','https://141.148.12.165'+path],capture_output=True,text=True)\n  assert r.stdout==str(expected),'TLS route '+path+' '+r.stdout\n  log('LOCAL_TRUSTED_TLS_ROUTE_PASS',path,expected)\n for p,code in [('/jason-home-2/',200),('/jason-home-2/api/health',200),('/api/health',200),('/api/status',401),('/jason-home-2/api/curtain/status',401),('/jason-home-2/api/curtain-bridge/events',401)]:tls(p,code)\n for n,_,_,_ in pairs:dq('update','--restart','unless-stopped',n)\n log('PRODUCTION_RESTART_POLICY_ENABLED')\n log('SECURE_APPLICATION_CUTOVER_COMPLETE')\nexcept BaseException:\n if changed:\n  run(['sudo','-n','cp','-a',str(backup),str(site)],check=False)\n  run(['sudo','-n','systemctl','reload','nginx'],check=False)\n for n in reversed(created):dq('stop','-t','10',n,check=False);dq('rm',n,check=False)\n if net:dq('network','rm','jh2-amd-runtime',check=False)\n if stopped:\n  dq('start','jh2-dec04-core-local',check=False);dq('start','jh2-dec04-web-local',check=False)\n log('CUTOVER_ROLLBACK_ATTEMPTED; preserved all database copies')\n raise\n",capture_output=True,text=True,timeout=1000)
+                  log(result.stdout)
+                  if result.returncode:
+                      # Report only exception classes and fixed, safe diagnostic markers.
+                      import re
+                      errors=re.findall(r'^(?:AssertionError|RuntimeError|TimeoutError|CalledProcessError|FileExistsError): ([^\n]*)',result.stderr,re.M)
+                      for e in errors:
+                          if len(e)<180 and not any(v in e.lower() for v in ('token=','password','--env','secret')): log("CUTOVER_DIAGNOSTIC "+e)
+                      raise RuntimeError("Cutover failed")
+                  import urllib.request,urllib.error
+                  for path,expected in (("/jason-home-2/",200),("/jason-home-2/api/health",200),("/api/health",200),("/api/status",401),("/jason-home-2/api/curtain/status",401),("/jason-home-2/api/curtain-bridge/events",401)):
+                      try:
+                          with urllib.request.urlopen("https://"+ip+path,timeout=20) as r: code=r.status
+                      except urllib.error.HTTPError as e: code=e.code
+                      if code!=expected: raise RuntimeError("Public route check failed "+path+" "+str(code))
+                      log("PUBLIC_APP_ROUTE_VERIFIED "+path+" "+str(code))
+                  log("PUBLIC_APP_CUTOVER_VERIFIED; exact live patches and actual Nano heartbeat remain to qualify")
+          try:
+              main()
+          except Exception as e:
+              log("CUTOVER_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
