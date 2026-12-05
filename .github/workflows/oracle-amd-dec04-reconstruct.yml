@@ -83,6 +83,18 @@ jobs:
                   if extract.returncode or source.wait(): raise RuntimeError("Archived core source missing")
                   log("ARCHIVED_CORE_SOURCE_READY")
                   for tag,context,dockerfile in (("jh2-dec04-core:amd",core,os.path.join(core,"Dockerfile")),("jh2-dec04-web:amd",".","JasonHome2Server/Dockerfile")):
+                      if tag == "jh2-dec04-web:amd":
+                          # Generated assets are intentionally omitted from version control.
+                          subprocess.run(["python3","JasonHome2Server/generate_catalog.py"],check=True,timeout=120)
+                          subprocess.run(["python3","JasonHome2Server/generate_web.py"],check=True,timeout=120)
+                          os.makedirs("JasonHome2Server/shared",exist_ok=True)
+                          cid=subprocess.check_output(["docker","create","jh2-dec04-core:amd"],text=True).strip()
+                          try:
+                              for name in ("calendar.js","scheduler.js","types.js","effects.js"):
+                                  subprocess.run(["docker","cp",cid+":/app/dist/"+name,"JasonHome2Server/shared/"+name],check=True)
+                          finally:
+                              subprocess.run(["docker","rm",cid],check=True,stdout=subprocess.DEVNULL)
+                          log("GENERATED_GATEWAY_ASSETS_READY")
                       subprocess.run(["docker","build","--platform","linux/amd64","-t",tag,"-f",dockerfile,context],check=True,timeout=900)
                       log("AMD_IMAGE_BUILT "+tag)
                   sender=subprocess.Popen(["docker","save","jh2-dec04-core:amd","jh2-dec04-web:amd"],stdout=subprocess.PIPE)
