@@ -1,0 +1,139 @@
+name: Stage tested GitHub candidate on AMD web host and qualify live compatibility
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: jh2-amd-web-cutover-preflight
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: JH2-GITHUB-AMD-CANDIDATE-NOT-PRODUCTION
+          run-id: '47540550053'
+          github-token: ${{ github.token }}
+          path: candidate
+      - name: Transfer verified candidate and inspect live compatibility without changing production
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  from pathlib import Path
+                  archive=Path("candidate/jh2-github-candidate.tgz").resolve()
+                  if not archive.is_file():raise RuntimeError("Verified build artifact unavailable")
+                  sha=hashlib.sha256()
+                  with archive.open("rb") as f:
+                      for chunk in iter(lambda:f.read(1024*1024),b""):sha.update(chunk)
+                  digest=sha.hexdigest()
+                  target="jh2-restore/github-web-candidate-47540550053"
+                  subprocess.run(cmd+["umask 077; mkdir -p "+target],check=True,timeout=30)
+                  scp=["scp",*cmd[1:-1],str(archive),"ubuntu@"+ip+":"+target+"/candidate.tgz"]
+                  subprocess.run(scp,check=True,timeout=180)
+                  remote=r'''
+          import pathlib,hashlib,subprocess,tarfile,os,fcntl,urllib.request,json,shutil
+          root=pathlib.Path.home()/'jh2-restore'
+          lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          stage=root/'github-web-candidate-47540550053'
+          a=stage/'candidate.tgz'
+          with a.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==EXPECTED
+          print('CANDIDATE_TRANSFER_SHA256_PASS',flush=True)
+          dest=stage/'files'
+          dest.mkdir(exist_ok=True)
+          with tarfile.open(a,'r:gz') as t:
+              members=t.getmembers()
+              assert len(members)<50000
+              assert sum(m.size for m in members)<2*1024**3
+              assert all(not pathlib.PurePosixPath(m.name).is_absolute() and '..' not in pathlib.PurePosixPath(m.name).parts and (m.isfile() or m.isdir()) for m in members)
+              assert shutil.disk_usage(stage).free>sum(m.size for m in members)+512*1024**2
+              t.extractall(dest,filter='data')
+          for path in ['server.mjs','curtain_bridge.mjs','core/server.js','core/shared/scheduler.js','web/anderson_home.html','web/ai-home.js']:
+              assert (dest/path).is_file(),path
+          print('CANDIDATE_STAGED_FILES_PASS',flush=True)
+          def d(*args):
+              return subprocess.run(['sudo','-n','docker',*args],check=True,capture_output=True,text=True).stdout.strip()
+          for name in ['jason-home','jason-home-2-web']:
+              print('LIVE_CONTAINER',name,d('inspect','-f','{{.State.Status}} restart={{.RestartCount}} oom={{.State.OOMKilled}} workdir={{.Config.WorkingDir}} image={{.Image}}',name),flush=True)
+              print('LIVE_MOUNT_DESTINATIONS',name,d('inspect','-f','{{range .Mounts}}{{.Destination}} {{end}}',name),flush=True)
+          for p in [8080,8081]:
+              with urllib.request.urlopen('http://127.0.0.1:'+str(p)+'/api/health',timeout=5) as r:assert r.status==200
+          print('UNCHANGED_LIVE_HEALTH_PASS',flush=True)
+          js=r"""import {DatabaseSync} from 'node:sqlite';
+          import {existsSync} from 'node:fs';
+          import {join} from 'node:path';
+          const paths=[process.env.JH2_DATA_DIR?join(process.env.JH2_DATA_DIR,'jason-home-2.sqlite'):'', '/data/jason-home-2.sqlite','/app/data/jason-home-2.sqlite'].filter(Boolean);
+          const file=paths.find(existsSync);if(!file)throw Error('Gateway data file unavailable');
+          const db=new DatabaseSync(file,{readOnly:true});
+          const tables=['meta','curtain_factory_gifs','curtain_factory_examples','curtain_internet_art','curtain_internet_tags','curtain_funimada_optimization','curtain_internet_hidden_gallery','curtain_internet_to_import','curtain_internet_sequence_frames','ai_home_vision_v1','ai_home_imported_art','curtain_commands','curtain_assets','curtain_asset_slots'];
+          for(const name of tables){
+            const found=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+            if(!found){console.log('LIVE_SCHEMA_MISSING',name);continue}
+            console.log('LIVE_SCHEMA',name,JSON.stringify(db.prepare('PRAGMA table_info('+name+')').all().map(x=>x.name)),db.prepare('SELECT count(*) n FROM '+name).get().n);
+          }
+          console.log('LIVE_SCHEMA_READ_ONLY_PASS');db.close();"""
+          print(d('exec','jason-home-2-web','node','--input-type=module','-e',js),flush=True)
+          print('WEB_CUTOVER_PREFLIGHT_COMPLETE_NO_DEPLOY',flush=True)
+          '''
+                  result=subprocess.run(cmd+["python3 -"],input="EXPECTED="+repr(digest)+"\n"+remote,capture_output=True,text=True,timeout=180)
+                  log(result.stdout)
+                  if result.returncode:
+                      log("REMOTE_PREFLIGHT_FAILED")
+                      raise RuntimeError("Candidate preflight failed")
+          try:
+              main()
+          except Exception as e:
+              log("WEB_PREFLIGHT_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
