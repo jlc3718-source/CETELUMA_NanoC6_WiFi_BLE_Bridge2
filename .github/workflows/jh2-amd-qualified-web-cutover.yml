@@ -1,0 +1,205 @@
+name: Deploy qualified GitHub website with protected rollback
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: jh2-amd-web-cutover-preflight
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Deploy only the accepted website candidate, retain verified rollback
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  remote=r'''
+          import pathlib,subprocess,sqlite3,os,fcntl,shutil,time,json,tarfile,hashlib,urllib.request,re
+          root=pathlib.Path.home()/'jh2-restore'
+          lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          stage=root/'github-web-candidate-47545194444'
+          candidate=stage/'files'
+          def say(*args):print(*args,flush=True)
+          def d(*args,timeout=120):
+              return subprocess.run(['sudo','-n','docker',*args],check=True,capture_output=True,text=True,timeout=timeout).stdout.strip()
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          with tarfile.open(stage/'candidate.tgz','r:gz') as t:
+              for m in t:
+                  if m.isfile():
+                      p=candidate/m.name
+                      assert p.is_file() and hashlib.file_digest(t.extractfile(m),'sha256').hexdigest()==sha(p)
+          say('CUTOVER_EXACT_STAGED_BYTES_PASS')
+          names=[('jason-home','jason-home.sqlite','sha256:488e67c979cdebaaa5e93250d9282ea7e21fa5bfbf12c60736f2bb7dc1d809a1'),('jason-home-2-web','jason-home-2.sqlite','sha256:4c148e1d2314dc8291e6a032fe992f93c4b2a8de6d13f2cc3f25ace14f07a06a')]
+          mounts={}
+          for name,filename,image in names:
+              i=json.loads(d('inspect',name))[0]
+              assert i['State']['Running'] and i['Image']==image and i['Config']['WorkingDir']=='/app'
+              assert any(x['Destination']=='/data' and x['Type']=='bind' for x in i['Mounts'])
+              assert not any(x['Destination'].startswith('/app') for x in i['Mounts'])
+              cmd=i['Config']['Cmd']
+              assert any(('dist/server.js' if name=='jason-home' else 'server.mjs') in arg for arg in cmd)
+              if name=='jason-home-2-web':
+                  env=dict(x.split('=',1) for x in i['Config']['Env'] if '=' in x)
+                  assert env.get('JH2_ENABLE_AI_RECOVERY_TICK','0')!='1','Separate AI tick must remain disabled for website-only deployment'
+              mounts[name]=pathlib.Path(next(x['Source'] for x in i['Mounts'] if x['Destination']=='/data'))/filename
+          def healthy(port,seconds=60):
+              until=time.monotonic()+seconds
+              while time.monotonic()<until:
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/api/health',timeout=4) as r:
+                          if r.status==200:return
+                  except Exception:time.sleep(1)
+              raise RuntimeError('Health timeout '+str(port))
+          for p in (8080,8081):healthy(p,10)
+          rollback=stage/('production-rollback-'+str(time.time_ns()))
+          rollback.mkdir(mode=0o700)
+          copydb=r"""
+          import sqlite3,pathlib,sys
+          src,dst=map(pathlib.Path,sys.argv[1:])
+          with sqlite3.connect(src.as_uri()+'?mode=ro',uri=True,timeout=15) as a, sqlite3.connect(dst) as b:
+              a.backup(b,pages=128,sleep=.02)
+              assert b.execute('PRAGMA quick_check(1)').fetchone()==('ok',)
+          """
+          # Retain a local, root-protected rollback copy of application files and each database.
+          size=sum(int(subprocess.run(['sudo','-n','stat','-c','%s',str(p)],check=True,capture_output=True,text=True).stdout) for p in mounts.values())
+          assert shutil.disk_usage(stage).free>size*2+1024**3
+          for name,filename,image in names:
+              app=rollback/(name+'-app');app.mkdir(mode=0o700)
+              d('cp',name+':/app/.',str(app),timeout=120)
+              assert (app/('dist/server.js' if name=='jason-home' else 'server.mjs')).is_file()
+              say('CUTOVER_ROLLBACK_APP_PASS',name)
+          # Copy only runtime source from the accepted artifact; no production configuration, secrets or dependencies.
+          payload=stage/('deploy-runtime-'+str(time.time_ns()));payload.mkdir(mode=0o700)
+          core=payload/'core';gate=payload/'gateway';core.mkdir();gate.mkdir()
+          for p in (candidate/'core').rglob('*'):
+              if p.is_file() and not p.name.endswith('.test.mjs'):
+                  dest=core/p.relative_to(candidate/'core');dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,dest)
+          for p in candidate.iterdir():
+              if p.is_file() and ((p.suffix=='.mjs' and not p.name.endswith('.test.mjs')) or p.name in ('catalog.json','nano_remote.html')):
+                  shutil.copy2(p,gate/p.name)
+          for folder in ('shared','web'):shutil.copytree(candidate/folder,gate/folder)
+          assert (core/'server.js').is_file() and (gate/'curtain_library.mjs').is_file() and (gate/'web/curtain-library.js').is_file()
+          subprocess.run(['sudo','-n','chmod','-R','a+rX',str(payload)],check=True)
+          # Preserve the actual container IDs, environment, mounts, network and restart policy.
+          started=False;changed=False
+          try:
+              d('stop','-t','15','jason-home-2-web');started=True
+              d('stop','-t','15','jason-home')
+              for name,filename,image in names:
+                  subprocess.run(['sudo','-n','python3','-c',copydb,str(mounts[name]),str(rollback/filename)],check=True,capture_output=True,timeout=180)
+                  say('CUTOVER_ROLLBACK_DATABASE_PASS',name)
+              changed=True
+              d('cp',str(core)+'/.' ,'jason-home:/app/dist/',timeout=120)
+              d('cp',str(gate)+'/.' ,'jason-home-2-web:/app/',timeout=120)
+              d('start','jason-home');healthy(8080)
+              d('start','jason-home-2-web');healthy(8081)
+              # Read the existing credential only inside the web container and do not emit it.
+              script=r"""
+          import assert from 'node:assert/strict';
+          const token=process.env.JH2_UPSTREAM_TOKEN;
+          assert.ok(token);
+          const request=(path,opt={})=>fetch('http://127.0.0.1:8081'+path,{...opt,signal:AbortSignal.timeout(15000)});
+          const login=await request('/api/session',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token})});
+          assert.equal(login.status,200);
+          const cookie=login.headers.get('set-cookie')?.split(';')[0];assert.ok(cookie);
+          const headers={cookie};
+          const page=await request('/',{headers});assert.equal(page.status,200);
+          const html=await page.text();assert.ok(html.includes('aihToggle')&&html.includes('curtain-library.js'));
+          for(const p of ['/ai-home.js','/v3_mockup.js','/curtain-library.js','/curtain.js','/curtain_converter.html','/curtain_ai_animation.html'])assert.equal((await request(p,{headers})).status,200);
+          for(const source of ['internet','funimada','factory']){
+            const r=await request('/api/curtain/library?source='+source+'&limit=1',{headers});assert.equal(r.status,200);
+            const a=await r.json();assert.ok(a.total>0&&a.items.length===1);
+            const image=await request('/api/curtain/library/preview?'+new URLSearchParams({id:a.items[0].id,library:source}),{headers});
+            assert.equal(image.status,200);assert.ok((await image.arrayBuffer()).byteLength>0);
+            console.log('CUTOVER_GALLERY_PASS',source,a.total);
+          }
+          console.log('CUTOVER_AUTHENTICATED_WEB_PASS');
+          """
+              output=d('exec','-i','jason-home-2-web','node','--input-type=module','-e',script,timeout=100)
+              for line in output.splitlines():
+                  if line.startswith('CUTOVER_'):say(line)
+              for name,_,_ in names:
+                  assert d('inspect','-f','{{.State.Running}}',name)=='true'
+              (rollback/'CUTOVER_SUCCESS').write_text('47545194444\n')
+              say('PRODUCTION_WEB_CUTOVER_PASS')
+          except Exception as e:
+              say('CUTOVER_ERROR',type(e).__name__)
+              if started:
+                  for name in ['jason-home-2-web','jason-home']:
+                      try:d('stop','-t','10',name)
+                      except Exception:pass
+                  if changed:
+                      for name,_,_ in names:
+                          d('cp',str(rollback/(name+'-app'))+'/.' ,name+':/app/',timeout=120)
+                  d('start','jason-home');healthy(8080)
+                  d('start','jason-home-2-web');healthy(8081)
+                  say('CUTOVER_ROLLBACK_HEALTH_PASS')
+              raise
+
+          '''
+                  result=subprocess.run(cmd+["python3 -"],input=remote,capture_output=True,text=True,timeout=1100)
+                  log(result.stdout)
+                  if result.returncode:
+                      import re
+                      log("CUTOVER_REMOTE_ERROR_CLASSES "+",".join(sorted(set(re.findall(r"\b(?:OperationalError|RuntimeError|AssertionError|PermissionError|CalledProcessError|TimeoutExpired|FileNotFoundError)\b",result.stderr)))))
+                      log("CUTOVER_REMOTE_TRACE_LINES "+",".join(re.findall(r'File "<stdin>", line (\d+)',result.stderr)))
+                      raise RuntimeError("Website cutover failed")
+          try:
+              main()
+          except Exception as e:
+              log("PRODUCTION_CUTOVER_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
