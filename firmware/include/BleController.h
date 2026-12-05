@@ -81,10 +81,6 @@ class BleController {
   Theme activeTheme;
   uint8_t activeBrightness=0,activeSpeed=0;
   bool activeValid=false;
-  uint8_t nativeMode=0,nativeVariant=0,nativeDirection=1,nativeDensity=100,nativeSpeed=5;
- public:
-  void setNativeEffect(uint8_t mode,uint8_t variant,uint8_t direction,uint8_t density,uint8_t speed){nativeMode=mode;nativeVariant=variant;nativeDirection=direction;nativeDensity=density;nativeSpeed=speed;activeValid=false;}
- private:
   std::vector<BleFound> asyncScanResults;
   volatile bool asyncScanBusy=false,asyncScanReady=false;
   uint32_t asyncScanMs=6500;
