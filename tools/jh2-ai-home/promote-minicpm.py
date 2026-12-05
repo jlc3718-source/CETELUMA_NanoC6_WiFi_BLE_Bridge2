@@ -57,7 +57,7 @@ if page.count(start)!=1 or page.count(end)!=1: raise RuntimeError('AI Home page 
 i=page.index(start); j=page.index(end,i)
 if j<=i: raise RuntimeError('Invalid AI Home section boundaries')
 section=(repo/'active-ai-home-section.html').read_text().lstrip().rstrip()
-page=page[:i]+section+'\n  '+page[j:]
+page=page[:i]+section+'\n'+page[j:]
 save(n,page)
 for n in ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','local_ai.mjs']:
     if 'gemma4:12b' in read(n): raise RuntimeError('Old model remains selected in '+n)
