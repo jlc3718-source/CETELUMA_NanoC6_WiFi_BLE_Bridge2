@@ -6,8 +6,8 @@ def replace(s,a,b,name):
     if s.count(a)!=1:raise RuntimeError(f'{name}: expected one anchor {a[:100]}')
     return s.replace(a,b,1)
 # Work from exact production files, not old complete application snapshots.
-v=(repo/'minicpm-vision-review.mjs').read_text()
-save('ai_home_vision_review.mjs',v)
+v=(repo/'minicpm-autonomous-review.mjs').read_text()
+save('ai_home_vision_review.mjs',v)\nsave('web/dashboard.js',(repo/'dashboard.js').read_text())
 n='ai_home_autonomous.mjs';s=read(n)
 s=replace(s,'export function decodeGif40(input,maxFrames=12){','export function decodeGif40(input,maxFrames=12,allowStill=false){',n)
 s=replace(s,'if(!terminated||frames.length<2)','if(!terminated||frames.length<(allowStill?1:2))',n)
@@ -38,4 +38,4 @@ save(n,s)
 for n in ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','local_ai.mjs']:
     s=read(n)
     if 'gemma4:12b' in s:raise RuntimeError('Old model still selected in '+n)
-print('Staged full MiniCPM replacement and version-5 library rescan.')
+print('Staged MiniCPM autonomous reviewer v7 with saved-classification reconciliation.')
