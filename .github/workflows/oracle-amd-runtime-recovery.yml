@@ -1,0 +1,94 @@
+name: Oracle AMD recover latest application runtime
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-amd-application-recovery
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Start selective latest runtime recovery
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if not ip: raise RuntimeError("No primary address")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  s=subprocess.run(cmd+["bash -s"],input="set -eu\numask 077\nB=\"$HOME/jh2-restore\"\ntest -s \"$B/data-stage.ready\"\ntest -s \"$B/transfer-private/jh2-migration-recovery/readonly.conf\"\ntest -s \"$B/transfer-private/jh2-migration-20261204.key\"\nif sudo systemctl is-active --quiet jh2-runtime-recovery.service; then echo RUNTIME_RECOVERY_ALREADY_RUNNING; exit 0; fi\nsudo -n apt-get update -qq\nsudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends rclone zstd >/dev/null\necho RECOVERY_TOOLS_INSTALLED\ncat > \"$B/recover-runtime.sh\" <<'RECOVER_SCRIPT'\n#!/usr/bin/env bash\nset -euo pipefail\numask 077\nB=\"$HOME/jh2-restore\"\nCFG=\"$B/transfer-private/jh2-migration-recovery/readonly.conf\"\nKEY=\"$B/transfer-private/jh2-migration-20261204.key\"\nAPPF=1T8ASj-VlCVQTtjgCg0m6I_qHjY6UMxIJ\nFULLF=1xHCrx7YFtfO2HKggN9NMGVVKBMIJ6Ast\ncd \"$B\"\ntest -s \"$CFG\"\ntest -s \"$KEY\"\ntest -s data-stage.ready\ntest -x select-runtime.py\necho RUNTIME_RECOVERY_STARTED\nrclone --config \"$CFG\" --drive-root-folder-id \"$APPF\" lsf jh2-readonly: --files-only | grep -Fx 'jh2-app-data-20261204.tar.gz.gpg'\necho APP_DATA_INVENTORY_STARTED\nrclone --config \"$CFG\" --drive-root-folder-id \"$APPF\" cat jh2-readonly:jh2-app-data-20261204.tar.gz.gpg | gpg --batch --pinentry-mode loopback --passphrase-file \"$KEY\" --decrypt | python3 -c 'import tarfile,sys,collections,pathlib; c=collections.Counter(); a=[]; t=tarfile.open(fileobj=sys.stdin.buffer,mode=\"r|gz\"); \nfor m in t:\n p=pathlib.PurePosixPath(m.name); c[\"/\".join(p.parts[:3])]+=1\n if m.isfile() and p.name in (\"server.mjs\",\"server.ts\",\"server.js\",\"Dockerfile\",\"package.json\",\"docker-compose.yml\",\"compose.yml\"): a.append(m.name)\nprint(\"APP_DATA_GROUPS\",dict(c),flush=True); print(\"APP_DATA_RUNTIME_FILES\",len(a),flush=True); print(\"\\n\".join(a[:50]),flush=True)' > \"$B/app-data-inventory.txt\"\ncat \"$B/app-data-inventory.txt\"\necho APP_DATA_INVENTORY_COMPLETE\nif ! grep -q '^APP_DATA_RUNTIME_FILES 0$' \"$B/app-data-inventory.txt\"; then\n echo APP_DATA_HAS_RUNTIME_CANDIDATES\nfi\necho FULL_BACKUP_SELECTIVE_RUNTIME_STARTED\nrclone --config \"$CFG\" --drive-root-folder-id \"$FULLF\" cat jh2-readonly:jh2-filesystem-20261204.tar.zst.gpg --stats 30s --stats-one-line --stats-log-level NOTICE | gpg --batch --pinentry-mode loopback --passphrase-file \"$KEY\" --decrypt | zstd -dc | python3 \"$B/select-runtime.py\"\ntouch \"$B/runtime-stage.ready\"\necho FULL_BACKUP_SELECTIVE_RUNTIME_COMPLETE\nRECOVER_SCRIPT\nchmod 700 \"$B/recover-runtime.sh\"\nsudo -n systemctl reset-failed jh2-runtime-recovery.service 2>/dev/null || true\nsudo -n systemd-run --unit=jh2-runtime-recovery --uid=ubuntu --gid=ubuntu --setenv=HOME=/home/ubuntu --property=Nice=10 --property=StandardOutput=append:/home/ubuntu/jh2-restore/runtime-recovery.log --property=StandardError=append:/home/ubuntu/jh2-restore/runtime-recovery.log /bin/bash \"$B/recover-runtime.sh\"\nsudo -n systemctl show jh2-runtime-recovery.service --property=ActiveState,SubState\necho RUNTIME_RECOVERY_SUBMITTED\n",capture_output=True,text=True,timeout=540)
+                  log(s.stdout)
+                  if s.returncode!=0:
+                      log("Runtime preparation failed: exit "+str(s.returncode))
+                      for line in s.stderr.splitlines()[-5:]:
+                          if "Error:" in line or "Failed" in line or "E:" in line: log(line[:200])
+                      raise RuntimeError("Runtime setup failed")
+          try:
+              main()
+          except Exception as e:
+              log("Runtime recovery start failed: "+type(e).__name__)
+              raise SystemExit(1)
+          PY
