@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import datetime, hashlib, json, os, subprocess, tempfile, uuid
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid
           from cryptography.hazmat.primitives import serialization
           import oci
           from oci.pagination import list_call_get_all_results as all_pages
@@ -238,7 +238,9 @@ jobs:
               raise SystemExit(1)
           except Exception as e:
               # Never emit raw exceptions or config, including private keys, into public logs.
-              log("Rebuild halted: " + type(e).__name__ + ". Check configuration and quota.")
+              log("Rebuild halted: " + type(e).__name__)
+              for frame in traceback.extract_tb(e.__traceback__):
+                  log("Failure location: " + os.path.basename(frame.filename) + ":" + str(frame.lineno) + " (" + frame.name + ")")
               raise SystemExit(1)
           PY
       - name: Disable schedule after both servers are provisioned
