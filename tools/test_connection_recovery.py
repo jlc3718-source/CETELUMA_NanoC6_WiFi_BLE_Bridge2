@@ -66,3 +66,22 @@ js=helper+"""
 const assert=require('node:assert/strict');function stalled(signal){return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true}));}(async()=>{global.fetch=(_,options)=>stalled(options.signal);await assert.rejects(controllerRequest('/test',{},5),/timed out/);global.fetch=async()=>({ok:true,text:async()=>'{"ok":true}'});const result=await controllerRequest('/test',{},50);assert.equal(JSON.parse(result.text).ok,true);console.log('PASS: timed-out requests release the UI for retry')})().catch(e=>{console.error(e);process.exitCode=1});
 """
 subprocess.run(['node'],input=js,text=True,check=True)
+
+
+# Old Lighting slots are permanent, including after restoring an older settings backup.
+profile=(ROOT/'firmware/include/LightingProfile.h').read_text()
+settings=(ROOT/'firmware/src/SettingsStore.cpp').read_text()
+main=(ROOT/'firmware/src/main.cpp').read_text()
+assert 'be:68:5c:0f:ef:0f' in profile and 'be:68:b3:01:f0:19' in profile
+assert 'ELK-BLEDDM 8F' in profile and 'ELK-BLEDDM E3' in profile
+fixed=settings.split('static void enforceFixedOldControllers(',1)[1].split('void SettingsStore::begin()',1)[0]
+assert 'if(newLighting())return;' in fixed
+assert 's.bleAddress=lightingAddress(0);s.bleName=lightingControllerName(0);s.bleProtocol=4;' in fixed
+assert 's.bleAddress2=lightingAddress(1);s.bleName2=lightingControllerName(1);s.bleProtocol2=4;' in fixed
+assert 'enforceFixedOldControllers(s);' in settings.split('void SettingsStore::begin()',1)[1].split('bool SettingsStore::writeSettings',1)[0]
+assert 'bool SettingsStore::saveBle(){enforceFixedOldControllers(s);' in settings
+for route in ('remove','rename'):
+    handler=main.split('server.on("/api/ble/'+route+'",HTTP_POST',1)[1].split('server.on(',1)[0]
+    assert 'if(!newLighting()){server.send(409' in handler
+assert 'c["fixed"]=!newLighting();' in main and 'e.fixed||t.append(i)' in html
+print('PASS: permanent Old Lighting controller identities and profile-specific mutation guards')
