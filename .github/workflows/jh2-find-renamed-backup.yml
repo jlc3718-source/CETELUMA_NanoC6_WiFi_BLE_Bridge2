@@ -1,0 +1,48 @@
+name: Locate renamed November 30 backup by exact sizes and hashes
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  locate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      WRITE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+    steps:
+      - name: Inventory Drive by original artifact sizes, names and backup dates
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D=$(mktemp -d)
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$WRITE_CONFIG" > "$D/drive.conf"
+          unset WRITE_CONFIG
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone >/dev/null
+          python3 - "$D" <<'PY'
+          import sys,json,subprocess,hashlib
+          d=sys.argv[1]
+          r=["rclone","--config",d+"/drive.conf"]
+          sizes={1243072766:"full ZIP",471860655:"part 01 ZIP",471859382:"part 02 ZIP",299353542:"part 03 ZIP",471859200:"raw chunk"}
+          hashes={1243072766:"4ecaab089243d89cb574e292c84494264da6fbf7837e244c29f70ddf400081fa",471860655:"4323e39838d202d9023e063ad379f6d619de37d5172016fdd91db748323c06b0",471859382:"f23d955e43fc0c067da42e08dd4bc2a4a6a5dd719b72ac3277b89b077dc5f4b0",299353542:"ff035751651a91d56af1df5dce31d9fd48e056d02b9776b012d78e573e1e54dc"}
+          entries=json.loads(subprocess.check_output(r+["lsjson","jh2-write:","--recursive","--files-only","--fast-list","--filter","- /JH2-Migration-Full/JH2-Full-Extract-20261204/**"]))
+          print("DRIVE_FILES_SCANNED",len(entries),flush=True)
+          for e in entries:
+              path=e["Path"];n=path.lower();size=e.get("Size",0);date=e.get("ModTime","")[:10]
+              exact=size in sizes
+              named=any(x in n for x in ("pre-resize","pre_resize","oracle-recovery","oracle_recovery","live-gateway-app","jason-home-2","jason_home_2","jh2","password.rsa"))
+              near=any(abs(size-s)<2000000 for s in sizes) and size>0
+              date_match="2026-11-29"<=date<="2026-12-02" and size>=100000000
+              if not(exact or named or near or date_match):continue
+              print("BACKUP_CANDIDATE "+json.dumps({"path":path,"size":size,"date":date,"id":e.get("ID"),"exact_size":sizes.get(size)}),flush=True)
+              if size in hashes:
+                  p=subprocess.Popen(r+["cat","jh2-write:"+path],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                  h=hashlib.sha256()
+                  while True:
+                      b=p.stdout.read(1048576)
+                      if not b:break
+                      h.update(b)
+                  if p.wait()==0:print("ARTIFACT_HASH_MATCH "+json.dumps({"path":path,"match":h.hexdigest()==hashes[size],"sha256":h.hexdigest()}),flush=True)
+          PY
