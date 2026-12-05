@@ -1,0 +1,24 @@
+name: Measure full backup extraction progress
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      WRITE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+    steps:
+      - name: Count actual destination bytes and files without changing anything
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D=$(mktemp -d)
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$WRITE_CONFIG" > "$D/drive.conf"
+          unset WRITE_CONFIG
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone >/dev/null
+          rclone --config "$D/drive.conf" --drive-root-folder-id 1eC830xzHguPK4OPOC8Q9vXOTwA-a4XO1 size jh2-write: --json --fast-list
