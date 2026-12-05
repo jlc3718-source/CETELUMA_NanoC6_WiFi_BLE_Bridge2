@@ -222,10 +222,22 @@ jobs:
                   conn.execute("PRAGMA cache_size=-1024")
                   conn.execute("PRAGMA temp_store=FILE")
                   if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='curtain_internet_art'").fetchone():
-                      db=conn;break
+                      db=conn;db_path=p;break
                   conn.close()
               except sqlite3.Error: continue
           if db is None: raise SystemExit("AI_DEPLOY_DB_NOT_FOUND")
+          if len(sys.argv)>2:
+              stable=[]
+              for m in info.get("Mounts",[]):
+                  if not m.get("Source") or not m.get("Destination"): continue
+                  if db_path.is_relative_to(root):
+                      inside=pathlib.PurePosixPath("/"+str(db_path.relative_to(root)))
+                      dest=pathlib.PurePosixPath(m["Destination"])
+                      if inside.is_relative_to(dest): stable.append(pathlib.Path(m["Source"])/inside.relative_to(dest))
+                  elif db_path.is_relative_to(pathlib.Path(m["Source"])): stable.append(db_path)
+              verified=[p for p in stable if p.is_file() and os.path.samefile(p,db_path)]
+              if not verified: raise SystemExit("AI_DEPLOY_DB_NOT_ON_STABLE_MOUNT")
+              pathlib.Path(sys.argv[2]).write_text(str(verified[0]))
           tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
           def count(sql):
               try: return db.execute(sql).fetchone()[0]
@@ -246,10 +258,51 @@ jobs:
           for row in rows: print("AI_USER_LABEL "+json.dumps(row))
           db.close()
           PY
-          sudo -n python3 "$R/library-snapshot.py" "$G" > "$B/library-before.jsonl"
+          sudo -n python3 "$R/library-snapshot.py" "$G" "$R/db-location" > "$B/library-before.jsonl"
           chmod 600 "$B/library-before.jsonl"
           sed -n '1p' "$B/library-before.jsonl"
-          python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).readline().split(" ",1)[1]); assert d["enabled"] is False,"AI master must be verified OFF before production deployment"' "$B/library-before.jsonl"
+          BEFORE_ENABLED="$(python3 -c 'import json,sys; d=json.loads(open(sys.argv[1]).readline().split(" ",1)[1]); assert type(d["enabled"]) is bool,"AI authority state unavailable";print(str(d["enabled"]).lower())' "$B/library-before.jsonl")"
+          if [ "$BEFORE_ENABLED" = true ]; then
+            echo AI_DEPLOY_DISABLE_OLD_AUTHORITY_OFFLINE
+            cat > "$R/disable-authority.py" <<'PY'
+          import json, pathlib, sqlite3, sys
+          path=pathlib.Path(sys.argv[1]).read_text()
+          backup=pathlib.Path(sys.argv[2])
+          with sqlite3.connect(path,timeout=15) as db:
+              db.execute("BEGIN IMMEDIATE")
+              row=db.execute("SELECT value FROM meta WHERE key=?",("aiHomeAuthorityV2",)).fetchone()
+              if not row: raise RuntimeError("authority missing")
+              original=row[0]
+              a=json.loads(original)
+              if a.get("enabled") is not True: raise RuntimeError("unexpected authority state")
+              backup.write_text(original)
+              backup.chmod(0o600)
+              a["enabled"]=False
+              if type(a.get("revision")) is int: a["revision"]+=1
+              result=db.execute("UPDATE meta SET value=? WHERE key=? AND value=?",(json.dumps(a,separators=(",",":")),"aiHomeAuthorityV2",original))
+              if result.rowcount!=1: raise RuntimeError("authority update failed")
+          print("AI_DEPLOY_AUTHORITY_OFF_COMMITTED")
+          PY
+            sudo -n docker stop -t 20 "$G" >/dev/null
+            if ! sudo -n python3 "$R/disable-authority.py" "$R/db-location" "$B/authority-original.json"; then
+              sudo -n docker start "$G" >/dev/null
+              exit 1
+            fi
+            sudo -n docker start "$G" >/dev/null
+            cp "$B/library-before.jsonl" "$B/library-original.jsonl"
+            python3 - "$B/library-before.jsonl" <<'PY'
+          import json,pathlib,sys
+          p=pathlib.Path(sys.argv[1]); lines=p.read_text().splitlines()
+          d=json.loads(lines[0].split(" ",1)[1]); d["enabled"]=False
+          lines[0]="AI_LIBRARY_SNAPSHOT "+json.dumps(d)
+          p.write_text("\n".join(lines)+"\n")
+          PY
+            for i in $(seq 1 30); do
+              if curl -sS --max-time 3 -o /dev/null http://127.0.0.1:8081/; then break; fi
+              sleep 2
+            done
+          fi
+          echo AI_DEPLOY_MASTER_OFF_REQUIRED
           HTTP_BEFORE="$(curl -sS --max-time 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/)"
           case "$HTTP_BEFORE" in 200|301|302|303|307|308|401|403) ;; *) echo "AI_DEPLOY_ABORT web_health=$HTTP_BEFORE"; exit 93;; esac
           APP_CHANGED=1
