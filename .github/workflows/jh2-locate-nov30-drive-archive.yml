@@ -1,0 +1,31 @@
+name: Locate November 30 original website recovery archive in Drive
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  locate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      WRITE_CONFIG: ${{ secrets.JH2_DRIVE_WRITE_CONFIG }}
+    steps:
+      - name: Locate exact archive names and metadata only
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D=$(mktemp -d)
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$WRITE_CONFIG" > "$D/drive.conf"
+          unset WRITE_CONFIG
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone >/dev/null
+          rclone --config "$D/drive.conf" lsjson jh2-write: --recursive --files-only --fast-list --exclude '/JH2-Migration-Full/JH2-Full-Extract-20261204/**' --include '**/*oracle-recovery*' --include '**/*password.rsa*' --include '**/*SHA256SUMS*' --include '**/*Pre-Resize*' --include '**/*pre-resize*' --include '**/*live-gateway-app*' --include '**/*controller-source*' --include '**/*gateway-install*' > "$D/matches.json"
+          python3 - "$D/matches.json" <<'PY'
+          import sys,json
+          x=json.load(open(sys.argv[1]))
+          for v in x:
+              print("RECOVERY_MATCH "+json.dumps({k:v.get(k) for k in ("Path","Size","ID","ModTime")}))
+          print("RECOVERY_MATCH_COUNT",len(x))
+          PY
