@@ -1,0 +1,82 @@
+name: Repair AMD web gateway after core restart
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-amd-gateway-reconnect
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Restore shared namespace connection only when core healthy and gateway unreachable
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  result=subprocess.run(cmd+["python3 -"],input="import subprocess,time,urllib.request,urllib.error,json\ndef run(*args):return subprocess.run(['sudo','-n','docker',*args],check=True,capture_output=True,text=True).stdout.strip()\ndef http(port):\n try:\n  with urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/api/health',timeout=4) as r:return r.status\n except Exception:return 0\nassert http(8080)==200,'Core backend unhealthy; refuse unrelated restart'\nif http(8081)!=200:\n core=run('inspect','-f','{{.Id}}','jason-home')\n gateway=run('inspect','-f','{{.HostConfig.NetworkMode}}','jason-home-2-web')\n assert gateway.startswith('container:'),'Unexpected gateway network configuration'\n assert gateway.split(':',1)[1] in (core,'jason-home'),'Unexpected core namespace; refuse changes'\n print('CORE_HEALTHY_GATEWAY_UNREACHABLE; restarting gateway to reconnect core network namespace',flush=True)\n run('restart','-t','15','jason-home-2-web')\n for _ in range(25):\n  if http(8081)==200:break\n  time.sleep(2)\nassert http(8080)==200 and http(8081)==200,'Gateway did not recover'\nprint('CORE_AND_GATEWAY_HEALTH_PASS',flush=True)\n",capture_output=True,text=True,timeout=180)
+                  log(result.stdout)
+                  if result.returncode:raise RuntimeError("Gateway reconnect did not verify")
+                  import urllib.request,urllib.error
+                  for path,expected in (("/jason-home-2/",200),("/jason-home-2/api/health",200),("/jason-home-2/api/curtain/status",401)):
+                      try:
+                          with urllib.request.urlopen("https://"+ip+path,timeout=15) as r:code=r.status
+                      except urllib.error.HTTPError as e:code=e.code
+                      if code!=expected:raise RuntimeError("Unexpected public response")
+                      log("PUBLIC_GATEWAY_VERIFIED "+path+" "+str(code))
+          try:
+              main()
+          except Exception as e:
+              log("GATEWAY_REPAIR_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
