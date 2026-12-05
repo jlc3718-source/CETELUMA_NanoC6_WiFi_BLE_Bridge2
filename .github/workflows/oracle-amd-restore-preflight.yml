@@ -1,0 +1,110 @@
+name: Oracle AMD restore access preparation
+on:
+  workflow_dispatch:
+  # Scheduled provisioning paused at user's request.
+concurrency:
+  group: oracle-free-tier-rebuild
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Check credential configuration
+        id: ready
+        shell: bash
+        run: |
+          if [[ -z "$OCI_REBUILD_CONFIG" ]]; then
+            echo "::error::OCI configuration secret is missing. No Oracle requests made."
+            exit 1
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install OCI SDK
+        if: steps.ready.outputs.ready == 'true'
+        run: python -m pip install --quiet 'oci==2.191.0'
+      - name: Enable supported Run Command plugin and check access
+        if: steps.ready.outputs.ready == 'true'
+        id: provision
+        shell: bash
+        run: |
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  log("AMD target not uniquely verified; no changes.")
+                  return
+              x = matches[0]
+              m = oci.core.models
+              current = x.agent_config
+              configs = [m.InstanceAgentPluginConfigDetails(name=p.name,desired_state=p.desired_state) for p in (current.plugins_config or []) if p.name != "Compute Instance Run Command"]
+              configs.append(m.InstanceAgentPluginConfigDetails(name="Compute Instance Run Command",desired_state="ENABLED"))
+              if not any(p.name == "Compute Instance Run Command" and p.desired_state == "ENABLED" for p in (current.plugins_config or [])):
+                  compute.update_instance(x.id,m.UpdateInstanceDetails(agent_config=m.UpdateInstanceAgentConfigDetails(is_management_disabled=current.is_management_disabled,is_monitoring_disabled=current.is_monitoring_disabled,are_all_plugins_disabled=current.are_all_plugins_disabled,plugins_config=configs)))
+                  log("OCI accepted enabling the supported Run Command plugin for the AMD VM.")
+              else:
+                  log("Run Command plugin already enabled.")
+              try:
+                  client = oci.compute_instance_agent.ComputeInstanceAgentClient(conf, **options)
+                  cmd = client.create_instance_agent_command(oci.compute_instance_agent.models.CreateInstanceAgentCommandDetails(compartment_id=compartment,display_name="JH2 AMD restoration preflight",execution_time_out_in_seconds=90,target=oci.compute_instance_agent.models.InstanceAgentCommandTarget(instance_id=x.id),content=oci.compute_instance_agent.models.InstanceAgentCommandContent(source=oci.compute_instance_agent.models.InstanceAgentCommandSourceViaTextDetails(text="uname -m; free -m; df -h /; if sudo -n -l >/dev/null 2>&1; then echo ADMIN_COMMANDS_AVAILABLE; else echo ADMIN_COMMANDS_NOT_VERIFIED; fi"),output=oci.compute_instance_agent.models.InstanceAgentCommandOutputViaTextDetails()))).data
+                  log("Restoration preflight command accepted.")
+                  for _ in range(12):
+                      time.sleep(5)
+                      e=client.get_instance_agent_command_execution(cmd.id,x.id).data
+                      log("Agent command state: " + e.lifecycle_state)
+                      if e.lifecycle_state in ("SUCCEEDED","FAILED","TIMED_OUT","CANCELED","CANCELLED"):
+                          if e.lifecycle_state == "SUCCEEDED":
+                              log("Remote execution verified.")
+                              log(str(getattr(e.content,"message","") or ""))
+                          return
+              except ServiceError as e:
+                  log(f"Agent request failed: HTTP {e.status} ({e.code}).")
+              log("Restore not started; remote administration must be verified.")
+          try:
+              main()
+          except ServiceError as e:
+              log(f"OCI request failed: HTTP {e.status} ({e.code}).")
+              raise SystemExit(1)
+          except Exception as e:
+              log("Restore preflight halted: " + type(e).__name__)
+              for frame in traceback.extract_tb(e.__traceback__):
+                  log("Failure location: " + os.path.basename(frame.filename) + ":" + str(frame.lineno))
+              raise SystemExit(1)
+          PY
