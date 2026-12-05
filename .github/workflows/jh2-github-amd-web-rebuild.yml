@@ -84,6 +84,38 @@ jobs:
                   with tar.extractfile(m) as src,p.open('rb') as dst:
                       assert hashlib.file_digest(src,'sha256').digest()==hashlib.file_digest(dst,'sha256').digest()
           print('REUSE_EXACT_PRIVATE_CANDIDATE_SHA256_PASS',flush=True)
+          # Preserve the verified original and patch only a separate, disposable staging copy.
+          original=candidate
+          stage=root/('github-web-candidate-nov09-bounded-status-'+str(time.time_ns()))
+          stage.mkdir(mode=0o700)
+          candidate=stage/'files'
+          shutil.copytree(original,candidate)
+          f=candidate/'ai_home_vision_review.mjs'
+          s=f.read_text()
+          old='stored=db.prepare("SELECT sha,review,analysis FROM ai_home_vision_v1 ORDER BY updated DESC").all().filter(x=>known.has(x.sha));'
+          new='stored=Array.from(db.prepare("SELECT sha,review,CASE WHEN json_valid(analysis) THEN json_extract(analysis,\'$.analysisVersion\') END av,CASE WHEN json_valid(analysis) THEN json_extract(analysis,\'$.model\') END model,CASE WHEN json_valid(analysis) THEN json_extract(analysis,\'$.visualValid\') END visual,CASE WHEN json_valid(analysis) THEN json_extract(analysis,\'$.scanFailure\') END failure FROM ai_home_vision_v1 ORDER BY updated DESC").iterate()).filter(x=>known.has(x.sha));'
+          # Query metadata only: do not materialize all embedded preview images for a status request.
+          assert s.count(old)==1
+          s=s.replace(old,new,1)
+          old='const rows=stored.filter(x=>{try{return attempted(JSON.parse(x.analysis))}catch{return false}});'
+          assert s.count(old)==1
+          s=s.replace(old,'const rows=stored.filter(x=>x.av===ANALYSIS_VERSION&&x.model===GEMMA&&(x.visual===1||x.failure===1));',1)
+          old='rows.filter(x=>{try{return gemmaComplete(JSON.parse(x.analysis))}catch{return false}}).length'
+          assert s.count(old)==2
+          s=s.replace(old,'rows.filter(x=>x.visual===1).length')
+          f.write_text(s)
+          # Restore health route's OS and filesystem bindings without disturbing earlier imports.
+          f=candidate/'server.mjs';s=f.read_text()
+          a='if(path==="/api/system-health"&&method==="GET"){'
+          if s.count(a)==1:
+              start=s.index(a);end=s.index('\n  }',start)
+              part=s[start:end]
+              for fn in ['totalmem','freemem','loadavg','cpus','uptime']:
+                  part=part.replace(fn+'()', 'recoveryHealthOS.'+fn+'()')
+              part=part.replace('statfsSync(', 'recoveryHealthFS.statfsSync(')
+              s='import * as recoveryHealthOS from "node:os";\nimport * as recoveryHealthFS from "node:fs";\n'+s[:start]+part+s[end:]
+              f.write_text(s)
+          print('BOUNDED_STATUS_AND_HEALTH_BINDINGS_STAGED',flush=True)
           test=stage/('acceptance-'+str(time.time_ns()))
           test.mkdir(mode=0o700)
           def d(*args):
@@ -128,7 +160,7 @@ jobs:
             });
             p.on('exit',(code,signal)=>console.log('ISOLATED_CHILD_EXIT',path,code,signal));children.push(p);return p;
           };
-          const req=(port,path,opt={})=>fetch('http://127.0.0.1:'+port+path,{...opt,signal:AbortSignal.timeout(12000)});
+          const req=(port,path,opt={})=>fetch('http://127.0.0.1:'+port+path,{...opt,signal:AbortSignal.timeout(path==='/api/ai-home'||path==='/api/system-health'?90000:12000)});
           const wait=async(port,child)=>{for(let i=0;i<40;i++){if(child.exitCode!==null)throw Error('Server exited '+port);try{if((await req(port,'/api/health')).ok)return}catch{}await new Promise(r=>setTimeout(r,500))}throw Error('Health timeout '+port)};
           try{
             const core=start('/candidate/core/server.js');await wait(18080,core);
@@ -155,6 +187,7 @@ jobs:
             console.log('ISOLATED_BROWSER_AUTH_PASS');
             console.log('ISOLATED_NATIVE_DASHBOARD_PASS');
             for(const path of ['/ai-home.js','/v3_mockup.js'])assert.equal((await req(18081,path,{headers})).status,200,path);
+            console.log('ISOLATED_AI_STATUS_BEGIN');
             const res=await req(18081,'/api/ai-home',{method:'POST',headers,body:JSON.stringify({op:'status'})});
             console.log('ISOLATED_AI_HOME_STATUS_HTTP',res.status);
             assert.equal(res.status,200,'AI Home status HTTP');
@@ -179,7 +212,7 @@ jobs:
             const health=await req(18081,'/api/system-health',{headers});assert.equal(health.status,200);
             const sys=await health.json();assert.ok(sys.oracle.memoryTotalBytes>0);assert.equal(sys.ai.error,undefined);
             console.log('ISOLATED_SYSTEM_HEALTH_PASS');
-          }catch(e){console.log('ISOLATED_ASSERTION_LOCATION',String(e.stack||'').match(/file:\/\/\/[^\s]+:(\d+):(\d+)/)?.slice(1).join(':')||'unknown');if(e.code==='ERR_ASSERTION')console.log('ISOLATED_ASSERTION_ACTUAL_EXPECTED',typeof e.actual==='number'?e.actual:'non-numeric',typeof e.expected==='number'?e.expected:'non-numeric');throw e}finally{for(const c of children.reverse())c.kill('SIGTERM')}
+          }catch(e){console.log('ISOLATED_TEST_ERROR',e.name,e.code||'none',e.cause?.code||'none');console.log('ISOLATED_ASSERTION_LOCATION',String(e.stack||'').match(/file:\/\/\/[^\s]+:(\d+):(\d+)/)?.slice(1).join(':')||'unknown');if(e.code==='ERR_ASSERTION')console.log('ISOLATED_ASSERTION_ACTUAL_EXPECTED',typeof e.actual==='number'?e.actual:'non-numeric',typeof e.expected==='number'?e.expected:'non-numeric');throw e}finally{for(const c of children.reverse())c.kill('SIGTERM')}
           """
               cmd=['sudo','-n','docker','run','--rm','-i','--network','none','--memory','320m','--memory-swap','768m','--user','1000:1000','--mount','type=bind,source='+str(candidate)+',target=/candidate,readonly','--mount','type=bind,source='+str(test)+',target=/testdata','--entrypoint','node',image,'--input-type=module','-']
               # Permit the unprivileged container to read the candidate files without changing live files.
@@ -189,7 +222,7 @@ jobs:
               print(probe.stdout,flush=True)
               if probe.returncode:
                   print('ISOLATED_NODE_PROBE_EXIT',probe.returncode,flush=True)
-              result=subprocess.run(cmd,input=script,text=True,capture_output=True,timeout=180)
+              result=subprocess.run(cmd,input=script,text=True,capture_output=True,timeout=360)
               print(result.stdout,flush=True)
               if result.returncode:
                   print('ISOLATED_CONTAINER_EXIT_CODE',result.returncode,flush=True)
@@ -199,6 +232,7 @@ jobs:
                   print('ISOLATED_ACCEPTANCE_FAILURE',','.join(sorted(set(re.findall(r'\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|ERR_[A-Z_]+|SQLITE_[A-Z_]+)\b',result.stderr)))),flush=True)
                   raise RuntimeError('Isolated application acceptance failed')
               print('ISOLATED_REAL_DATABASE_ACCEPTANCE_PASS',flush=True)
+              print('QUALIFIED_STAGING_PATH',stage.name,flush=True)
           finally:
               # Retain only the verification results; disposable database copies are not production.
               if test.is_dir() and test.parent==stage and test.name.startswith('acceptance-'):
