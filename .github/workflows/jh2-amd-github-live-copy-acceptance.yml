@@ -139,9 +139,18 @@ jobs:
               cmd=['sudo','-n','docker','run','--rm','-i','--network','none','--memory','320m','--memory-swap','768m','--user','1000:1000','--mount','type=bind,source='+str(candidate)+',target=/candidate,readonly','--mount','type=bind,source='+str(test)+',target=/testdata','--entrypoint','node',image,'--input-type=module','-']
               # Permit the unprivileged container to read the candidate files without changing live files.
               subprocess.run(['sudo','-n','chmod','-R','a+rX',str(candidate)],check=True)
+              # Probe the same isolated container configuration before starting either process.
+              probe=subprocess.run(cmd,input="console.log('ISOLATED_NODE_RUNTIME_READY',process.version)",text=True,capture_output=True,timeout=30)
+              print(probe.stdout,flush=True)
+              if probe.returncode:
+                  print('ISOLATED_NODE_PROBE_EXIT',probe.returncode,flush=True)
               result=subprocess.run(cmd,input=script,text=True,capture_output=True,timeout=180)
               print(result.stdout,flush=True)
               if result.returncode:
+                  print('ISOLATED_CONTAINER_EXIT_CODE',result.returncode,flush=True)
+                  # Surface only explicitly recognized runtime errors, not arbitrary live application output.
+                  safe=[v for v in ['permission denied','no such file or directory','failed to create','invalid mount config','executable file not found','memory limit','memoryswap','out of memory','cgroup','cannot allocate memory','exec format error','operation not permitted','read-only file system','OCI runtime','Server exited','Health timeout','AssertionError','Error [ERR_','SQLITE_','EACCES'] if v.lower() in result.stderr.lower()]
+                  print('ISOLATED_STARTUP_DIAGNOSTIC',','.join(safe) or 'unclassified runtime error',flush=True)
                   print('ISOLATED_ACCEPTANCE_FAILURE',','.join(sorted(set(re.findall(r'\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|ERR_[A-Z_]+|SQLITE_[A-Z_]+)\b',result.stderr)))),flush=True)
                   raise RuntimeError('Isolated application acceptance failed')
               print('ISOLATED_REAL_DATABASE_ACCEPTANCE_PASS',flush=True)
