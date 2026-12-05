@@ -110,20 +110,31 @@ jobs:
           for p in [8080,8081]:
               with urllib.request.urlopen('http://127.0.0.1:'+str(p)+'/api/health',timeout=5) as r:assert r.status==200
           print('UNCHANGED_LIVE_HEALTH_PASS',flush=True)
-          js=r"""import {DatabaseSync} from 'node:sqlite';
-          import {existsSync} from 'node:fs';
-          import {join} from 'node:path';
-          const paths=[process.env.JH2_DATA_DIR?join(process.env.JH2_DATA_DIR,'jason-home-2.sqlite'):'', '/data/jason-home-2.sqlite','/app/data/jason-home-2.sqlite'].filter(Boolean);
-          const file=paths.find(existsSync);if(!file)throw Error('Gateway data file unavailable');
-          const db=new DatabaseSync(file,{readOnly:true});
-          const tables=['meta','curtain_factory_gifs','curtain_factory_examples','curtain_internet_art','curtain_internet_tags','curtain_funimada_optimization','curtain_internet_hidden_gallery','curtain_internet_to_import','curtain_internet_sequence_frames','ai_home_vision_v1','ai_home_imported_art','curtain_commands','curtain_assets','curtain_asset_slots'];
-          for(const name of tables){
-            const found=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
-            if(!found){console.log('LIVE_SCHEMA_MISSING',name);continue}
-            console.log('LIVE_SCHEMA',name,JSON.stringify(db.prepare('PRAGMA table_info('+name+')').all().map(x=>x.name)),db.prepare('SELECT count(*) n FROM '+name).get().n);
-          }
-          console.log('LIVE_SCHEMA_READ_ONLY_PASS');db.close();"""
-          print(d('exec','jason-home-2-web','node','--input-type=module','-e',js),flush=True)
+          # Inspect the exact live bind mount using host SQLite in read-only mode.
+          # Do not depend on the container node binary or guess database paths.
+          mount=d('inspect','-f','{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}','jason-home-2-web')
+          source=pathlib.Path(mount).resolve()
+          assert source.is_dir() and source!=pathlib.Path('/')
+          probe=r"""
+          import sqlite3,pathlib,sys
+          file=pathlib.Path(sys.argv[1])/'jason-home-2.sqlite'
+          if not file.is_file():raise SystemExit("DB_FILE_MISSING")
+          db=sqlite3.connect(file.as_uri()+'?mode=ro',uri=True,timeout=8)
+          db.execute('PRAGMA query_only=ON')
+          tables=['meta','curtain_factory_gifs','curtain_factory_examples','curtain_internet_art','curtain_internet_tags','curtain_funimada_optimization','curtain_internet_hidden_gallery','curtain_internet_to_import','curtain_internet_sequence_frames','ai_home_vision_v1','ai_home_imported_art','curtain_commands','curtain_assets','curtain_asset_slots']
+          for name in tables:
+              found=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone()
+              if not found:print('LIVE_SCHEMA_MISSING',name,flush=True);continue
+              print('LIVE_SCHEMA',name,','.join(x[1] for x in db.execute('PRAGMA table_info('+name+')')),db.execute('SELECT count(*) FROM '+name).fetchone()[0],flush=True)
+          db.close()
+          print('LIVE_SCHEMA_READ_ONLY_PASS',flush=True)
+          """
+          result=subprocess.run(['sudo','-n','python3','-c',probe,str(source)],capture_output=True,text=True,timeout=45)
+          print(result.stdout,flush=True)
+          if result.returncode:
+              import re
+              print('SCHEMA_PROBE_ERROR_CLASSES',','.join(sorted(set(re.findall(r'\b(?:OperationalError|DatabaseError|PermissionError|FileNotFoundError|DB_FILE_MISSING|SQLITE_[A-Z_]+)\b',result.stderr)))),flush=True)
+              raise RuntimeError('Read-only schema inspection failed')
           print('WEB_CUTOVER_PREFLIGHT_COMPLETE_NO_DEPLOY',flush=True)
           '''
                   result=subprocess.run(cmd+["python3 -"],input="EXPECTED="+repr(digest)+"\n"+remote,capture_output=True,text=True,timeout=180)
