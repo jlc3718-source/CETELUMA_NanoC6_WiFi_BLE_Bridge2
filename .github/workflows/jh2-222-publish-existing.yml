@@ -1,0 +1,107 @@
+name: JH2 Nano 2.0.22 publish verified existing build
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: jh2-nano-dynamic-endpoint-release
+  cancel-in-progress: false
+jobs:
+  sign-publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f7d4cf78fdf4869e76616d1d0ec2c912835c2b0b
+      - uses: actions/download-artifact@v4
+        with:
+          name: JH2-2.0.22-VERIFIED-RUNTIME
+          path: signed-package
+          run-id: 47529992294
+          github-token: ${{ github.token }}
+      - name: Verify current Oracle origin, sign firmware and independent endpoint manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OTA_SIGNING_KEY_B64: ${{ secrets.ANDERSON_OTA_SIGNING_KEY_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/jh2-222-sign.pem"
+          trap 'shred -u "$key" 2>/dev/null || rm -f "$key"' EXIT
+          test -n "$OTA_SIGNING_KEY_B64"
+          printf '%s' "$OTA_SIGNING_KEY_B64" | base64 -d > "$key"
+          chmod 600 "$key"
+          export JH2_SIGNING_FILE="$key"
+          python3 JasonHome2NanoC6/tools/sign_manifest.py --key "$key" --release signed-package/release.json --output signed-package/latest.json
+          python3 - <<'PY'
+          import base64,hashlib,json,os,subprocess,tempfile,time,urllib.request
+          from pathlib import Path
+          p=Path('signed-package')
+          b=(p/'jh2-runtime-2.0.22.bin').read_bytes()
+          m=json.loads((p/'latest.json').read_text())
+          fields=dict(row.split('=',1) for row in m['payload'].strip().splitlines())
+          assert fields['commit']=='f7d4cf78fdf4869e76616d1d0ec2c912835c2b0b'
+          assert fields['version']=='2.0.22' and len(b)==int(fields['bytes'])<=0x160000
+          assert fields['sha256']==hashlib.sha256(b).hexdigest()
+          endpoint='https://141.148.12.165/jason-home-2'
+          with urllib.request.urlopen(endpoint+'/api/health',timeout=20) as r:
+              x=json.load(r)
+              assert x['ok'] is True and x['service']=='jason-home-2-web'
+          payload=f'product=jason-home-2-oracle-endpoint\nrevision={int(time.time())}\nendpoint={endpoint}\n'
+          with tempfile.TemporaryDirectory() as d:
+              q=Path(d)
+              for manifest in [m]:
+                  (q/'payload').write_text(manifest['payload'])
+                  (q/'sig').write_bytes(base64.b64decode(manifest['signature'],validate=True))
+                  subprocess.run(['openssl','dgst','-sha256','-verify','JasonHome2NanoC6_IDF/main/ota_public.pem','-signature',str(q/'sig'),str(q/'payload')],check=True)
+              (q/'payload').write_text(payload)
+              subprocess.run(['openssl','dgst','-sha256','-sign',os.environ['JH2_SIGNING_FILE'],'-out',str(q/'sig'),str(q/'payload')],check=True)
+              subprocess.run(['openssl','dgst','-sha256','-verify','JasonHome2NanoC6_IDF/main/ota_public.pem','-signature',str(q/'sig'),str(q/'payload')],check=True)
+              (p/'oracle-endpoint.json').write_text(json.dumps({'schema':1,'payload':payload,'signature':base64.b64encode((q/'sig').read_bytes()).decode()},indent=2)+'\n')
+          print('FIRMWARE_AND_CURRENT_ENDPOINT_SIGNATURES_VERIFIED')
+          PY
+          tag=jason-home-2-nanoc6-v2.0.22
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing overwrite"
+            exit 1
+          fi
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git config user.name 'github-actions[bot]'
+          test "$(git ls-remote origin "refs/tags/$tag" | cut -f1)" = "f7d4cf78fdf4869e76616d1d0ec2c912835c2b0b"
+          gh release create "$tag" signed-package/jh2-runtime-2.0.22.bin signed-package/latest.json signed-package/release.json signed-package/oracle-endpoint.json --verify-tag --repo "$GITHUB_REPOSITORY" --prerelease --title 'Jason Home 2 Nano C6 2.0.22 - Signed dynamic Oracle address' --notes 'Signed runtime-only A/B update; verified build and signature. Physical acceptance pending. Existing automatic firmware channel deliberately unchanged.'
+          mkdir "$RUNNER_TEMP/jh2-222-check"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/jh2-222-check"
+          for f in jh2-runtime-2.0.22.bin latest.json release.json oracle-endpoint.json; do cmp "signed-package/$f" "$RUNNER_TEMP/jh2-222-check/$f"; done
+          echo SIGNED_FIRMWARE_RELEASE_ASSETS_VERIFIED
+          # Publish only the independent address file, not the existing firmware channel.
+          git fetch origin refs/heads/jh2-nanoc6-ota
+          git worktree add --detach "$RUNNER_TEMP/jh2-222-channel" FETCH_HEAD
+          cp signed-package/oracle-endpoint.json "$RUNNER_TEMP/jh2-222-channel/oracle-endpoint.json"
+          cd "$RUNNER_TEMP/jh2-222-channel"
+          git add oracle-endpoint.json
+          git commit -m 'Publish signed Jason Home 2 current Oracle endpoint'
+          git push origin HEAD:refs/heads/jh2-nanoc6-ota
+          echo SIGNED_DYNAMIC_ENDPOINT_PUBLISHED
+      - name: Verify independent public address file and exact public runtime download
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 3 --max-time 90 "https://github.com/$GITHUB_REPOSITORY/releases/download/jason-home-2-nanoc6-v2.0.22/jh2-runtime-2.0.22.bin" -o "$RUNNER_TEMP/222-public.bin"
+          cmp "$RUNNER_TEMP/222-public.bin" signed-package/jh2-runtime-2.0.22.bin
+          for i in $(seq 1 15); do
+            if curl -fLsS --max-time 15 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/jh2-nanoc6-ota/oracle-endpoint.json?verify=$GITHUB_RUN_ID-$i" -o "$RUNNER_TEMP/222-public-endpoint.json" && cmp "$RUNNER_TEMP/222-public-endpoint.json" signed-package/oracle-endpoint.json; then
+              echo PUBLIC_RUNTIME_AND_SIGNED_ENDPOINT_VERIFIED
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JH2-2.0.22-SIGNED-VERIFIED-RUNTIME
+          path: signed-package/
+          if-no-files-found: error
+          retention-days: 45
