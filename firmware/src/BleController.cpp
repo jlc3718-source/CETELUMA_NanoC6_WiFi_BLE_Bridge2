@@ -1,4 +1,6 @@
 #include "BleController.h"
+#include "LightingProfile.h"
+#include "SurplifeProtocol.h"
 #include "AndersonDiagnostics.h"
 #include <algorithm>
 #include <math.h>
@@ -9,7 +11,7 @@ static constexpr uint32_t RELIABLE_RETRY_DELAY_MS=100UL;
 static constexpr uint32_t STATIC_REASSERT_INTERVAL_MS=120000UL;
 static constexpr uint32_t CONTROL_REASSERT_INTERVAL_MS=120000UL;
 #ifndef MOCK_BLE
-static bool andersonAllowedController(const String& address){return address.equalsIgnoreCase("be:68:5c:0f:ef:0f")||address.equalsIgnoreCase("be:68:b3:01:f0:19");}
+static bool andersonAllowedController(const String& address){return address.equalsIgnoreCase(lightingAddress(0))||address.equalsIgnoreCase(lightingAddress(1));}
 #endif
 static uint32_t failureRetryMs(uint8_t failures){uint8_t shift=failures>1?min((uint8_t)4,(uint8_t)(failures-1)):0;uint32_t wait=250UL<<shift;return min(wait,5000UL);}
 
@@ -18,7 +20,7 @@ void BleController::begin(AppSettings* settings){
 #ifdef MOCK_BLE
   slots[0].name="ELK-BLEDDM AB";slots[0].address="MOCK-A";slots[1].name="ELK-BLEDDM 06";slots[1].address="MOCK-B";
 #else
-  NimBLEDevice::init("AndersonHome-Bridge");NimBLEDevice::setPower(3);slots[0].address=cfg->bleAddress;slots[0].name=cfg->bleName;slots[1].address=cfg->bleAddress2;slots[1].name=cfg->bleName2;
+  NimBLEDevice::init("AndersonHome-Bridge");NimBLEDevice::setPower(3);if(newLighting())NimBLEDevice::setMTU(186);slots[0].address=cfg->bleAddress;slots[0].name=cfg->bleName;slots[1].address=cfg->bleAddress2;slots[1].name=cfg->bleName2;
   connectRequests=xQueueCreate(1,sizeof(ConnectRequest));connectResults=xQueueCreate(1,sizeof(ConnectResult));
   if(connectRequests&&connectResults&&xTaskCreate(connectionWorker,"anderson-ble",4096,this,1,&connectTask)!=pdPASS)connectTask=nullptr;
   if(!connectTask){if(connectRequests)vQueueDelete(connectRequests);if(connectResults)vQueueDelete(connectResults);connectRequests=nullptr;connectResults=nullptr;}
@@ -37,10 +39,10 @@ bool BleController::slotConnected(uint8_t i) const{if(i>1)return false;
 bool BleController::connected() const{return slotConnected(0)||slotConnected(1);} int BleController::connectedCount() const{return (slotConnected(0)?1:0)+(slotConnected(1)?1:0);}
 String BleController::name() const{if(slotConnected(0)&&slotConnected(1))return "2 controllers";if(slotConnected(0))return slots[0].name;if(slotConnected(1))return slots[1].name;return "";}
 String BleController::address() const{if(slotConnected(0)&&slotConnected(1))return "MULTI";if(slotConnected(0))return slotInfo(0).address;if(slotConnected(1))return slotInfo(1).address;return "";}
-String BleController::protocolName() const{return usesWled(0)||usesWled(1)?"WLED Wi-Fi / Lotus Bluetooth":"ELK-BLEDDM / Lotus Lantern";}
-bool BleController::usesWled(uint8_t i) const{return cfg&&i<2&&(i?cfg->wledEnabled2:cfg->wledEnabled);}
+String BleController::protocolName() const{return newLighting()?"Surplife RGBIC":(usesWled(0)||usesWled(1)?"WLED Wi-Fi / Lotus Bluetooth":"ELK-BLEDDM / Lotus Lantern");}
+bool BleController::usesWled(uint8_t i) const{return !newLighting()&&cfg&&i<2&&(i?cfg->wledEnabled2:cfg->wledEnabled);}
 void BleController::refreshTransport(uint8_t i){if(i>1||!cfg)return;disconnectSlot(i);++slots[i].generation;slots[i].nextConnectAt=millis();wled.configure(i,usesWled(i),i?cfg->wledHost2:cfg->wledHost);activeValid=false;}
-BleSlotInfo BleController::slotInfo(uint8_t i) const{BleSlotInfo x;if(i>1)return x;x.name=slots[i].name;x.address=slots[i].address;x.protocol="ELK-BLEDDM / Lotus Lantern";x.connected=slotConnected(i);if(usesWled(i)){auto wi=wled.slotInfo(i);x.address=wi.host;x.protocol="WLED Wi-Fi";x.attempts=wi.attempts;x.failures=wi.failures;x.lastFailure=wi.error;return x;}x.attempts=slots[i].connectionAttempts;x.failures=slots[i].connectionFailures;x.scanPerformed=lastScanAt!=0;x.seenInLastScan=slots[i].seenLastScan;x.lastFailure=slots[i].lastFailure==1?"BLE link failed":slots[i].lastFailure==2?"Light GATT service unavailable":String("");x.lastLinkError=slots[i].lastLinkError;x.lastServices=slots[i].lastServices;x.observedAddressType=slots[i].hasObservedAddressType?(int)slots[i].observedAddressType:-1;return x;}
+BleSlotInfo BleController::slotInfo(uint8_t i) const{BleSlotInfo x;if(i>1)return x;x.name=slots[i].name;x.address=slots[i].address;x.protocol=newLighting()?"Surplife RGBIC":"ELK-BLEDDM / Lotus Lantern";x.connected=slotConnected(i);if(usesWled(i)){auto wi=wled.slotInfo(i);x.address=wi.host;x.protocol="WLED Wi-Fi";x.attempts=wi.attempts;x.failures=wi.failures;x.lastFailure=wi.error;return x;}x.attempts=slots[i].connectionAttempts;x.failures=slots[i].connectionFailures;x.scanPerformed=lastScanAt!=0;x.seenInLastScan=slots[i].seenLastScan;x.lastFailure=slots[i].lastFailure==1?"BLE link failed":slots[i].lastFailure==2?"Light GATT service unavailable":String("");x.lastLinkError=slots[i].lastLinkError;x.lastServices=slots[i].lastServices;x.observedAddressType=slots[i].hasObservedAddressType?(int)slots[i].observedAddressType:-1;return x;}
 void BleController::clearPending(uint8_t i){if(i>1)return;slots[i].power=PendingFrame();slots[i].brightness=PendingFrame();slots[i].color=PendingFrame();++slots[i].commandGeneration;}
 void BleController::clearAllPending(){clearPending(0);clearPending(1);}
 void BleController::setTarget(uint8_t t){t=t<=2?t:0;if(target==t)return;target=t;clearAllPending();activeValid=false;}
@@ -51,7 +53,7 @@ std::vector<BleFound> BleController::scan(uint32_t ms){std::vector<BleFound> out
   out.push_back({"ELK-BLEDDM AB","MOCK-A",-42});out.push_back({"ELK-BLEDDM 06","MOCK-B",-47});return out;
 #else
   NimBLEScan* sc=NimBLEDevice::getScan();sc->setActiveScan(false);sc->setInterval(80);sc->setWindow(80);NimBLEScanResults results=sc->getResults(ms,false);
-  for(int i=0;i<results.getCount();i++){const NimBLEAdvertisedDevice* d=results.getDevice(i);String address=d->getAddress().toString().c_str();if(!andersonAllowedController(address))continue;String n=address.equalsIgnoreCase("be:68:5c:0f:ef:0f")?"ELK-BLEDDM 8F":"ELK-BLEDDM E3";out.push_back({n,address,d->getRSSI(),d->getAddress().getType(),d->isConnectable()});}
+  for(int i=0;i<results.getCount();i++){const NimBLEAdvertisedDevice* d=results.getDevice(i);String address=d->getAddress().toString().c_str();if(!andersonAllowedController(address))continue;String n=lightingControllerName(address.equalsIgnoreCase(lightingAddress(0))?0:1);out.push_back({n,address,d->getRSSI(),d->getAddress().getType(),d->isConnectable()});}
   std::sort(out.begin(),out.end(),[](const BleFound&a,const BleFound&b){return a.rssi>b.rssi;});return out;
 #endif
 }
@@ -85,9 +87,17 @@ void BleController::connectionWorker(void* context){auto* self=static_cast<BleCo
       auto* client=NimBLEDevice::createClient();if(!client)break;
       client->setConnectTimeout(5000);client->setConnectRetries(0);
       if(!client->connect(NimBLEAddress(std::string(request.address),type))){result.linkError=client->getLastError();NimBLEDevice::deleteClient(client);continue;}
-      NimBLERemoteService* svc=client->getService("FFF0");auto* chr=svc?svc->getCharacteristic("FFF3"):nullptr;
-      if(!chr){svc=client->getService("FFE0");if(svc)chr=svc->getCharacteristic("FFE1");}
-      if(!chr){svc=client->getService("FFE5");if(svc)chr=svc->getCharacteristic("FFE9");}
+      NimBLERemoteService* svc=nullptr;NimBLERemoteCharacteristic* chr=nullptr;
+      if(newLighting()){
+        svc=client->getService("FFFF");chr=svc?svc->getCharacteristic("FF01"):nullptr;
+        auto* notify=svc?svc->getCharacteristic("FF02"):nullptr;
+        if(!chr||!notify||client->getMTU()<98||!notify->subscribe(true,[](NimBLERemoteCharacteristic*,uint8_t*,size_t,bool){}))chr=nullptr;
+        if(chr){uint8_t q[12];size_t n=AndersonSurplife::query(q,sizeof(q),0);if(!chr->writeValue(q,n,!chr->canWriteNoResponse()))chr=nullptr;}
+      }else{
+        svc=client->getService("FFF0");chr=svc?svc->getCharacteristic("FFF3"):nullptr;
+        if(!chr){svc=client->getService("FFE0");if(svc)chr=svc->getCharacteristic("FFE1");}
+        if(!chr){svc=client->getService("FFE5");if(svc)chr=svc->getCharacteristic("FFE9");}
+      }
       if(chr&&client->isConnected()){result.client=client;result.chr=chr;result.failureReason=0;result.linkError=0;break;}
       result.failureReason=2;result.linkError=client->getLastError();
       String serviceList;
@@ -113,7 +123,7 @@ void BleController::connectionWorker(void* context){auto* self=static_cast<BleCo
     xQueueSend(self->connectResults,&result,portMAX_DELAY);
   }
 }
-bool BleController::requestConnection(uint8_t i){if(i>1||usesWled(i)||connectPending||asyncScanBusy||!connectTask||slots[i].address.length()!=17)return false;ConnectRequest request{};slots[i].address.toCharArray(request.address,sizeof(request.address));request.hasPreferredType=slots[i].hasObservedAddressType&&(slots[i].observedAddressType==BLE_ADDR_PUBLIC||slots[i].observedAddressType==BLE_ADDR_RANDOM);request.preferredType=slots[i].observedAddressType;disconnectSlot(i);pendingSlot=i;pendingGeneration=slots[i].generation;connectPending=xQueueSend(connectRequests,&request,0)==pdTRUE;if(connectPending){++slots[i].connectionAttempts;AndersonDiagnostics::record(4,(int8_t)i,(int32_t)slots[i].connectionAttempts,"ble-connect");}return connectPending;}
+bool BleController::requestConnection(uint8_t i){if(i>1||usesWled(i)||connectPending||asyncScanBusy||!connectTask||slots[i].address.length()!=17||!andersonAllowedController(slots[i].address))return false;ConnectRequest request{};slots[i].address.toCharArray(request.address,sizeof(request.address));request.hasPreferredType=slots[i].hasObservedAddressType&&(slots[i].observedAddressType==BLE_ADDR_PUBLIC||slots[i].observedAddressType==BLE_ADDR_RANDOM);request.preferredType=slots[i].observedAddressType;disconnectSlot(i);pendingSlot=i;pendingGeneration=slots[i].generation;connectPending=xQueueSend(connectRequests,&request,0)==pdTRUE;if(connectPending){++slots[i].connectionAttempts;AndersonDiagnostics::record(4,(int8_t)i,(int32_t)slots[i].connectionAttempts,"ble-connect");}return connectPending;}
 #endif
 
 bool BleController::selectAndConnect(const String& addr){
@@ -123,7 +133,7 @@ bool BleController::selectAndConnect(const String& addr){
   for(uint8_t i=0;i<2;i++)if(!usesWled(i)&&slots[i].address.equalsIgnoreCase(addr)&&slotConnected(i))return true;
   String advertisedName;
 #ifndef MOCK_BLE
-  advertisedName=addr.equalsIgnoreCase("be:68:5c:0f:ef:0f")?"ELK-BLEDDM 8F":"ELK-BLEDDM E3";
+  advertisedName=lightingControllerName(addr.equalsIgnoreCase(lightingAddress(0))?0:1);
 #else
   advertisedName=addr=="MOCK-B"?"ELK-BLEDDM 06":"ELK-BLEDDM AB";
 #endif
@@ -150,7 +160,19 @@ bool BleController::writeSlot(uint8_t i,const uint8_t* data,size_t len){if(!slot
 #ifdef MOCK_BLE
   (void)data;(void)len;return true;
 #else
-  auto* chr=slots[i].chr;if(!chr)return false;const bool canNoResponse=chr->canWriteNoResponse(),canResponse=chr->canWrite();if(!canNoResponse&&!canResponse)return false;const bool requestAck=!canNoResponse;return chr->writeValue(data,len,requestAck);
+  auto* chr=slots[i].chr;if(!chr)return false;const bool canNoResponse=chr->canWriteNoResponse(),canResponse=chr->canWrite();if(!canNoResponse&&!canResponse)return false;const bool requestAck=!canNoResponse;
+  if(newLighting()){
+    if(!newLightingAddress(slots[i].address))return false;
+    uint8_t frame[AndersonSurplife::MAX_FRAME]{};size_t n=0;uint8_t seq=++slots[i].sequence;
+    if(len>9&&len<=sizeof(frame)&&data[0]==0&&data[2]==0x80){memcpy(frame,data,len);frame[1]=seq;n=len;}
+    else if(len==9&&data[0]==0x7E){
+      if(data[2]==4)n=AndersonSurplife::power(frame,sizeof(frame),seq,data[3]!=0);
+      else if(data[2]==1)n=AndersonSurplife::brightness(frame,sizeof(frame),seq,data[3]);
+      else if(data[2]==5){uint32_t c=(uint32_t(data[4])<<16)|(uint32_t(data[5])<<8)|data[6];n=AndersonSurplife::segments(frame,sizeof(frame),seq,&c,1,activeBrightness);}
+    }
+    return n&&chr->writeValue(frame,n,requestAck);
+  }
+  if(len!=9)return false;return chr->writeValue(data,len,requestAck);
 #endif
 }
 void BleController::enqueueFrame(uint8_t i,PendingFrame& p,const uint8_t* data,size_t len,bool reliable){if(i>1||!data||!len||len>sizeof(p.data))return;memcpy(p.data,data,len);p.len=(uint8_t)len;p.sendsRemaining=reliable?2:1;p.failures=0;p.dueAt=millis();p.generation=++slots[i].commandGeneration;p.pending=true;}
@@ -167,6 +189,19 @@ void BleController::setBrightness(uint8_t B,bool reliable){B=constrain(B,0,100);
 
 void BleController::applyTheme(const Theme& t,uint8_t bright,uint8_t speedLevel,uint32_t nowMs,bool force){
   const Theme& syncTheme=t;
+  if(newLighting()){
+    bool changed=force||!activeValid||activeTheme.name!=t.name||activeTheme.effect!=t.effect||activeTheme.colorCount!=t.colorCount||activeBrightness!=bright||activeSpeed!=speedLevel;
+    for(uint8_t i=0;!changed&&i<t.colorCount&&i<8;++i)changed=activeTheme.colors[i]!=t.colors[i];
+    if(!changed)return;
+    activeTheme=t;activeBrightness=bright;activeSpeed=speedLevel;activeValid=true;setPower(true);setBrightness(bright,true);
+    uint8_t packed[24]{};size_t count=constrain((int)t.colorCount,1,8);
+    for(size_t i=0;i<count;++i)AndersonSurplife::hsv(t.colors[i],100,packed+3*i);
+    uint8_t mode=nativeMode?nativeMode:(t.effect==Effect::Solid?102:t.effect==Effect::Strobe?11:10);
+    const uint8_t rates[]={1,3,5,10,20};uint8_t rate=nativeMode?nativeSpeed:rates[constrain((int)speedLevel,1,5)-1];
+    uint8_t frame[AndersonSurplife::MAX_FRAME]{};size_t n=AndersonSurplife::scene(frame,sizeof(frame),0,mode,nativeVariant,nativeDirection,nativeDensity,rate,bright,packed,count);
+    if(n)enqueueToTargets(2,frame,n,true);
+    return;
+  }
   bool changed=!activeValid||activeTheme.name!=syncTheme.name||activeTheme.effect!=syncTheme.effect||activeTheme.colorCount!=syncTheme.colorCount||activeBrightness!=bright||activeSpeed!=speedLevel;if(!changed)for(uint8_t i=0;i<syncTheme.colorCount&&i<8;i++)if(activeTheme.colors[i]!=syncTheme.colors[i]){changed=true;break;}
   const bool starting=force||changed;if(starting){activeTheme=syncTheme;activeBrightness=bright;activeSpeed=speedLevel;activeValid=true;setPower(true);setBrightness(bright,true);lastEffect=0;lastStaticReassert=nowMs;lastControlReassert=nowMs;}
   uint8_t count=max((uint8_t)1,syncTheme.colorCount);uint32_t interval=softwareEffectIntervalMs(speedLevel);
