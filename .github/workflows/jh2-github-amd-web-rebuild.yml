@@ -301,6 +301,30 @@ jobs:
           echo REPLAY_STAGED_SOURCE_TESTS_PASS
           # Do not publish source or runner logs as public GitHub artifacts.
           # Production cutover requires later acceptance.
+      - name: Restore the original curtain transport runtime dependency and verify module resolution
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          P="$RUNNER_TEMP/jh2-candidate"
+          test -f "$P/curtain_channel.mjs"
+          grep -Fq './curtain_transport/node_modules/ws/wrapper.mjs' "$P/curtain_channel.mjs"
+          mkdir -p "$P/curtain_transport"
+          npm install --prefix "$P/curtain_transport" --ignore-scripts --no-audit --no-fund --save-exact 'ws@8'
+          node --input-type=module - "$P" <<'NODE'
+          import {readFileSync} from 'node:fs';
+          import {pathToFileURL} from 'node:url';
+          import assert from 'node:assert/strict';
+          const p=process.argv[2];
+          const m=JSON.parse(readFileSync(p+'/curtain_transport/node_modules/ws/package.json','utf8'));
+          assert.equal(m.name,'ws');assert.match(m.version,/^8[.]/);
+          const lock=JSON.parse(readFileSync(p+'/curtain_transport/package-lock.json','utf8'));
+          assert.equal(lock.packages['node_modules/ws'].version,m.version);
+          assert.match(lock.packages['node_modules/ws'].integrity,/^sha512-/);
+          const channel=await import(pathToFileURL(p+'/curtain_channel.mjs'));
+          assert.equal(typeof channel.attachCurtainChannel,'function');
+          console.log('CURTAIN_TRANSPORT_DEPENDENCY_PASS',m.version);
+          NODE
       - name: Save verified candidate privately and verify remote SHA256
         shell: bash
         env:
@@ -319,12 +343,17 @@ jobs:
           with tarfile.open(out,'w:gz') as tar:
               for p in sorted(root.rglob('*')):
                   rel=p.relative_to(root)
-                  if any(x in skip or x.startswith('.env') for x in rel.parts):continue
+                  # Only the specifically required, pinned WebSocket runtime is allowed.
+                  public_ws=rel.parts[:3]==('curtain_transport','node_modules','ws')
+                  if any((x in skip and not (x=='node_modules' and public_ws)) or x.startswith('.env') for x in rel.parts):continue
                   if p.is_symlink() or not p.is_file():continue
                   if p.suffix.lower() in {'.sqlite','.db','.pem','.key','.gpg','.aes'}:continue
                   tar.add(p,arcname=str(rel),recursive=False)
                   count+=1
           assert count>42
+          with tarfile.open(out,'r:gz') as tar:
+              assert 'curtain_transport/node_modules/ws/wrapper.mjs' in tar.getnames()
+              assert 'curtain_transport/package-lock.json' in tar.getnames()
           print('PRIVATE_CANDIDATE_PACKAGE_FILES',count)
           PY
           archive=candidate/jh2-github-candidate.tgz
@@ -399,7 +428,7 @@ jobs:
                   with archive.open("rb") as f:
                       for chunk in iter(lambda:f.read(1024*1024),b""):sha.update(chunk)
                   digest=sha.hexdigest()
-                  target="jh2-restore/github-web-candidate-nov09-verified-47561581269"
+                  target="jh2-restore/github-web-candidate-nov09-ws-restored"
                   subprocess.run(cmd+["umask 077; mkdir -p "+target],check=True,timeout=30)
                   scp=["scp",*cmd[1:-1],str(archive),"ubuntu@"+ip+":"+target+"/candidate.tgz"]
                   subprocess.run(scp,check=True,timeout=180)
@@ -407,7 +436,7 @@ jobs:
           import pathlib,hashlib,subprocess,tarfile,os,fcntl,urllib.request,json,shutil
           root=pathlib.Path.home()/'jh2-restore'
           lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          stage=root/'github-web-candidate-nov09-verified-47561581269'
+          stage=root/'github-web-candidate-nov09-ws-restored'
           a=stage/'candidate.tgz'
           with a.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==EXPECTED
           print('CANDIDATE_TRANSFER_SHA256_PASS',flush=True)
@@ -526,7 +555,7 @@ jobs:
           import pathlib,subprocess,sqlite3,os,fcntl,shutil,time,json,re
           root=pathlib.Path.home()/'jh2-restore'
           lock=open(root/'amd-dec04-cutover.lock','a');fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-          stage=root/'github-web-candidate-nov09-verified-47561581269'
+          stage=root/'github-web-candidate-nov09-ws-restored'
           candidate=stage/'files'
           assert (candidate/'core/server.js').is_file() and (candidate/'server.mjs').is_file()
           test=stage/('acceptance-'+str(time.time_ns()))
@@ -564,6 +593,13 @@ jobs:
           const start=path=>{
             const p=spawn(process.execPath,['--no-warnings=ExperimentalWarning',path],{env,stdio:['ignore','ignore','pipe']});
             p.stderr.on('data',v=>{const classes=String(v).match(/\b(?:SQLITE_[A-Z_]+|ERR_[A-Z_]+|ReferenceError|TypeError|SyntaxError|ENOENT|EACCES|ECONNREFUSED)\b/g)||[];if(classes.length)console.log('ISOLATED_ERROR_CLASSES',path,classes.join(','));if(String(v).includes('EUFY_EMAIL and EUFY_PASSWORD are required'))console.log('ISOLATED_CORE_REQUIRED_ENV_MISSING');});
+            p.stderr.on('data',v=>{
+              const s=String(v);
+              const match=s.match(/Cannot find (?:module|package) ['"]([a-zA-Z0-9_@./-]{1,240})['"]/);
+              if(match)console.log('ISOLATED_MISSING_DEPENDENCY',match[1]);
+              const symbol=s.match(/(?:ReferenceError: ([a-zA-Z0-9_$]+) is not defined|does not provide an export named ['"]([a-zA-Z0-9_$]+)['"])/);
+              if(symbol)console.log('ISOLATED_MISSING_SYMBOL',symbol[1]||symbol[2]);
+            });
             p.on('exit',(code,signal)=>console.log('ISOLATED_CHILD_EXIT',path,code,signal));children.push(p);return p;
           };
           const req=(port,path,opt={})=>fetch('http://127.0.0.1:'+port+path,{...opt,signal:AbortSignal.timeout(12000)});
