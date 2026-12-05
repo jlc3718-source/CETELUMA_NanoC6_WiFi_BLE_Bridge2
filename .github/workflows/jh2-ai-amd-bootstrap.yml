@@ -668,11 +668,16 @@ jobs:
                           log("AI_TUNNEL_PUBLIC_KEY_VALIDATION_FAILED")
                           raise SystemExit(1)
                       host_entries = []
-                      with open(known_hosts, "r", encoding="utf-8") as kh:
-                          for host_line in kh:
+                      lookup = subprocess.run(
+                          ["ssh-keygen", "-F", web_public, "-f", known_hosts],
+                          capture_output=True, text=True, check=False)
+                      if lookup.returncode == 0:
+                          for host_line in lookup.stdout.splitlines():
+                              if not host_line.strip() or host_line.lstrip().startswith("#"):
+                                  continue
                               fields = host_line.strip().split()
-                              if len(fields) >= 3 and web_public in fields[0].split(","):
-                                  fields[0] = fields[0].replace(web_public, web_private)
+                              if len(fields) >= 3:
+                                  fields[0] = web_private
                                   host_entries.append(" ".join(fields[:3]))
                       if not host_entries:
                           log("AI_TUNNEL_WEB_HOST_KEY_NOT_PINNED")
