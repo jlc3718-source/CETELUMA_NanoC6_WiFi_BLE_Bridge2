@@ -1,1 +1,1 @@
-Build and publish Anderson Home v3.1.112 — permanent Old Lighting A/B controller identities.
+Build and publish Anderson Home v3.1.113 — automatic sunset minus 15 minutes and sunrise plus 15 minutes.
