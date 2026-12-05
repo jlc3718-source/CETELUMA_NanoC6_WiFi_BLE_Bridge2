@@ -1,0 +1,82 @@
+name: Restore authenticated Nano bridge bootstrap on AMD gateway
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-amd-gateway-reconnect
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Restore missing authenticated bootstrap route without changing saved pairing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
+              if len(matches) != 1:
+                  raise RuntimeError("AMD target unavailable")
+              x=matches[0]
+              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
+              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
+                  result=subprocess.run(cmd+["python3 -"],input="import subprocess, tempfile, pathlib,time,urllib.request,urllib.error,hashlib,json\ndef docker(*args):return subprocess.check_output(['sudo','-n','docker',*args])\nname='jason-home-2-web'\noriginal=docker('exec',name,'cat','/app/server.mjs')\ntext=original.decode()\nanchor='    if(path===\"/api/curtain-bridge/sync\"&&method===\"POST\")'\nroute='    if(path===\"/api/curtain-bridge/bootstrap\"&&method===\"GET\")return send(res,200,{ok:true,bridgeId:curtainRelay.status().bridgeId,endpoint:\"https://141.148.12.165/jason-home-2\"});\\n'\nassert text.count(anchor)==1\nassert 'if(!credential)throw fail(401,\"Bridge authentication failed\");' in text\nif '/api/curtain-bridge/bootstrap' not in text:\n patched=text.replace(anchor,route+anchor,1)\n with tempfile.TemporaryDirectory() as t:\n  p=pathlib.Path(t)/'server.mjs';p.write_text(patched)\n  backup='/app/server.mjs.before-bootstrap-'+str(int(time.time()))\n  docker('exec',name,'cp','/app/server.mjs',backup)\n  docker('cp',str(p),name+':/app/server.bootstrap-stage.mjs')\n  docker('exec',name,'node','--check','/app/server.bootstrap-stage.mjs')\n  docker('exec',name,'mv','/app/server.bootstrap-stage.mjs','/app/server.mjs')\n  try:\n   docker('restart',name)\n   for _ in range(25):\n    try:\n     with urllib.request.urlopen('http://127.0.0.1:8081/api/health',timeout=3) as r:\n      if r.status==200:break\n    except Exception:pass\n    time.sleep(2)\n   else:raise RuntimeError('Backend unavailable')\n   try:\n    urllib.request.urlopen('http://127.0.0.1:8081/api/curtain-bridge/bootstrap',timeout=5)\n    raise RuntimeError('Anonymous request unexpectedly accepted')\n   except urllib.error.HTTPError as e:\n    assert e.code==401\n   print('BOOTSTRAP_ROUTE_RESTORED_AUTH_REQUIRED',flush=True)\n  except BaseException:\n   docker('exec',name,'cp',backup,'/app/server.mjs');docker('restart',name);raise\nelse: print('BOOTSTRAP_ROUTE_ALREADY_PRESENT',flush=True)\n",capture_output=True,text=True,timeout=180)
+                  log(result.stdout)
+                  if result.returncode:raise RuntimeError("Bootstrap repair did not verify")
+                  import urllib.request,urllib.error
+                  for path,expected in (("/jason-home-2/api/health",200),("/jason-home-2/api/curtain-bridge/bootstrap",401)):
+                      try:
+                          with urllib.request.urlopen("https://"+ip+path,timeout=15) as r:code=r.status
+                      except urllib.error.HTTPError as e:code=e.code
+                      if code!=expected:raise RuntimeError("Unexpected public response")
+                      log("PUBLIC_BOOTSTRAP_VERIFIED "+path+" "+str(code))
+          try:
+              main()
+          except Exception as e:
+              log("BOOTSTRAP_REPAIR_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
