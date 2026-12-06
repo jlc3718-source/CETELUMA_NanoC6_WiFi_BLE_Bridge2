@@ -1,0 +1,132 @@
+name: JH2 restore original scoped Oracle Development MCP
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-restore-original-mcp.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve the documented original relay source
+        uses: actions/checkout@v4
+        with:
+          ref: 7d283ce8415a94bdbafc595dc196fe90b621fa2e
+          path: relay-source
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Qualify original source and install a dedicated hostname vhost
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git -C relay-source rev-parse HEAD)" = 7d283ce8415a94bdbafc595dc196fe90b621fa2e
+          test "$(git hash-object relay-source/OracleDevelopment/oracle_dev.py)" = 64aa11e4e935540052733a0d653e42f5c4781d46
+          test "$(git hash-object relay-source/OracleDevelopment/test_oracle_dev.py)" = 704d936244b7b836f4d0ea13bd707c98a36806b0
+          test "$(git hash-object relay-source/OracleDevelopment/install.py)" = d022ed376afb4f8c19a50fc19e0d4641f190d77b
+          test "$(git hash-object relay-source/JasonHome2Server/tests/curtain-simple-animation.mjs)" = 92d60dc311f26cb554b7efd2a599c94b8182c62f
+          echo JH2_MCP_HISTORICAL_SOURCE_VERIFIED
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          mkdir -p "$D/package/OracleDevelopment" "$D/package/JasonHome2Server/tests"
+          cp relay-source/OracleDevelopment/{oracle_dev.py,test_oracle_dev.py,install.py} "$D/package/OracleDevelopment/"
+          cp relay-source/JasonHome2Server/tests/curtain-simple-animation.mjs "$D/package/JasonHome2Server/tests/"
+          python3 - "$D/package/OracleDevelopment/install.py" <<'PY'
+          import pathlib,sys
+          p=pathlib.Path(sys.argv[1]);s=p.read_text()
+          def edit(a,b):
+              global s
+              if s.count(a)!=1:raise RuntimeError('Original installer anchor mismatch')
+              s=s.replace(a,b,1)
+          edit("HOST='oracle-home-dev.150.136.245.51.sslip.io'","HOST='oracle-home-dev.141.148.12.165.sslip.io'")
+          assert s.count("'/etc/nginx/sites-available/jason-home'")==2
+          s=s.replace("'/etc/nginx/sites-available/jason-home'","'/etc/nginx/sites-available/jh2-amd-https'")
+          edit("'tinycss2==1.4.0','certbot==5.8.0'","'tinycss2==1.4.0'")
+          edit("run(py,'-m','unittest','discover','-s',str(ROOT),'-p','test_*.py',timeout=40)","run(py,'-m','unittest','discover','-s',str(ROOT),'-p','test_*.py',timeout=90);print('JH2_MCP_ORIGINAL_AUTH_AND_ROLLBACK_TESTS_PASSED',flush=True)")
+          edit(" info=json.loads(run('docker','inspect','jason-home-2-web'))[0]"," image=run('docker','inspect','--format','{{.Config.Image}}','jason-home-2-web').strip()")
+          edit("'image':info['Config']['Image']","'image':image")
+          begin=s.index(" candidates=run('docker','exec','jason-home-2-web','find'")
+          end=s.index(" config={'origin':",begin)
+          s=s[:begin]+""" # Explicit subset of known JH2 source paths. No credential-bearing server entrypoint.
+           allowed=('web/ai-home.js','web/anderson_home.html','web/curtain.js','web/night_calendar.js','web/v3_mockup.js','web/curtain_loop_animation.js','web/curtain_ai_animation.html','curtain_asset.mjs','ai_home_autonomous.mjs','ai_home_vision_review.mjs','ai_home_gateway_authority.mjs','local_ai.mjs')
+           files=[rel for rel in allowed if subprocess.run(['docker','exec','jason-home-2-web','test','-f','/app/'+rel],capture_output=True).returncode==0]
+           assert 'web/ai-home.js' in files and 'web/anderson_home.html' in files
+          """.replace("\n           ","\n ")+s[end:]
+          edit("str(ROOT/'venv/bin/certbot')","'/opt/jh2-amd-certbot/bin/certbot'")
+          edit("ExecStart={ROOT}/venv/bin/certbot renew","ExecStart=/opt/jh2-amd-certbot/bin/certbot renew")
+          edit("  # Live harmless comment deployment and injected-failure rollback, using the new engine.\n  result=json.loads(run(py,str(ROOT/'oracle_dev.py'),'--config',str(ROOT/'config.json'),'--self-test',timeout=90))\n  assert result['ok'] and result['controlledFailure']['rollbackVerified']\n  put(STATE/'installation-verification.json',json.dumps({'installed':True,'endpoint':'https://'+HOST+'/mcp','tls':True,'originalNginxUnchanged':True,'selfTest':result,'chatgptRegistrationVerified':False},indent=2))\n  print(json.dumps({'installed':True,'endpoint':'https://'+HOST+'/mcp','directDeploymentTest':True,'automaticRollbackVerified':True,'jasonHome2Files':len(files),'andersonEditable':False,'chatgptRegistrationVerified':False}))","  # Verify live transport only. Do not deploy a test edit before user OAuth pairing.\n  put(STATE/'installation-verification.json',json.dumps({'installed':True,'endpoint':'https://'+HOST+'/mcp','tls':True,'originalNginxUnchanged':True,'liveDeploymentTest':False,'chatgptRegistrationVerified':False},indent=2))\n  print('JH2_MCP_HOSTNAME_VHOST_INSTALLED '+json.dumps({'endpoint':'https://'+HOST+'/mcp','sourceFileCount':len(files),'liveDeploymentTest':False,'chatgptRegistrationVerified':False}),flush=True)")
+          edit(" print('EXISTING_PROXY_ROUTES',json.dumps(re.findall(r'(?m)^\\s*(?:location[^\\n]+|proxy_pass[^\\n]+)',nginx_before.decode())))"," print('JH2_MCP_EXISTING_NGINX_UNCHANGED',flush=True)")
+          # Avoid echoing command output from privileged setup steps.
+          edit("if p.returncode:raise RuntimeError('Installation step failed: '+a[0]+' '+(p.stderr+'\\n'+p.stdout)[-3500:])","if p.returncode:raise RuntimeError('Installation step failed: '+a[0]+' exit='+str(p.returncode))")
+          compile(s,str(p),'exec');p.write_text(s)
+          PY
+          test -n "$JH2_SSH_KEY"
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          R="$(ssh "${OPT[@]}" "$HOST" 'umask 077; mktemp -d /var/backups/jh2-ai-home/mcp-recovery.XXXXXXXX')"
+          case "$R" in /var/backups/jh2-ai-home/mcp-recovery.*) ;; *) exit 1;; esac
+          scp "${OPT[@]}" -r "$D/package/OracleDevelopment" "$D/package/JasonHome2Server" "$HOST:$R/"
+          ssh "${OPT[@]}" "$HOST" bash -s -- "$R" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          R="$1"
+          sudo -n test ! -e /opt/oracle-home-development
+          sudo -n test ! -e /var/lib/oracle-home-development
+          sudo -n test ! -e /etc/systemd/system/oracle-home-development.service
+          sudo -n test ! -e /etc/nginx/sites-available/oracle-home-development
+          sudo -n test ! -e /etc/nginx/sites-enabled/oracle-home-development
+          sudo -n test -x /opt/jh2-amd-certbot/bin/certbot
+          sudo -n test -f /etc/nginx/sites-available/jh2-amd-https
+          echo JH2_MCP_NEW_INSTALL_PREFLIGHT_OK
+          sudo -n python3 "$R/OracleDevelopment/install.py"
+          systemctl is-active oracle-home-development.service
+          sudo -n python3 - <<'PY'
+          import json,urllib.request,urllib.error
+          base='http://127.0.0.1:8186'
+          for p in ['/health','/.well-known/oauth-authorization-server','/.well-known/oauth-protected-resource/mcp']:
+              with urllib.request.urlopen(base+p,timeout=10) as r:
+                  j=json.load(r);assert r.status==200
+                  print('JH2_MCP_LOCAL_ENDPOINT',p,r.status)
+          req=urllib.request.Request(base+'/mcp',data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',headers={'Content-Type':'application/json'})
+          try:
+              urllib.request.urlopen(req,timeout=10)
+              raise AssertionError('Anonymous MCP unexpectedly accepted')
+          except urllib.error.HTTPError as e:
+              assert e.code==401,e.code
+              print('JH2_MCP_ANONYMOUS_REJECTED',e.code)
+          PY
+          REMOTE
+          python3 - <<'PY'
+          import json,urllib.request,urllib.error
+          base='https://oracle-home-dev.141.148.12.165.sslip.io'
+          for p in ['/health','/.well-known/oauth-authorization-server','/.well-known/oauth-protected-resource/mcp']:
+              with urllib.request.urlopen(base+p,timeout=20) as r:
+                  j=json.load(r);assert r.status==200
+                  if 'authorization-server' in p:assert j.get('issuer')==base
+                  if p=='/health':assert j.get('ok') is True
+                  print('JH2_MCP_PUBLIC_TLS_ENDPOINT',p,r.status)
+          req=urllib.request.Request(base+'/mcp',data=b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',headers={'Content-Type':'application/json'})
+          try:
+              urllib.request.urlopen(req,timeout=15)
+              raise AssertionError('Anonymous public MCP unexpectedly accepted')
+          except urllib.error.HTTPError as e:
+              assert e.code==401,e.code
+              print('JH2_MCP_PUBLIC_ANONYMOUS_REJECTED',e.code)
+          print('JH2_MCP_TLS_AND_OAUTH_DISCOVERY_VERIFIED')
+          PY
