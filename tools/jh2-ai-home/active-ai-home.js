@@ -151,7 +151,7 @@ function renderReview(v){
 }
 function render(s){
  state=s;setMaster(s);
- const model=by('ai2Model'),modelName=s.model||'SmolVLM2 256M',displayModel=modelName.startsWith('hf.co/ggml-org/SmolVLM2-256M')?'SmolVLM2 256M · Q4_K_M':modelName;put(model,(s.modelReady?'Online · ':'Unavailable · ')+displayModel);
+ const model=by('ai2Model'),modelName=s.model||'SmolVLM2 256M',displayModel=(modelName.includes('SmolVLM2-256M')||modelName.includes('smolvlm2-256m-video'))?'SmolVLM2 256M · Q8_0':modelName;put(model,(s.modelReady?'Online · ':'Unavailable · ')+displayModel);
  put(by('ai2Progress'),!s.authorityReady?'Waiting for original lighting scheduler':!s.authoritySynced?'Synchronizing AI control':s.lastError?'Retrying automatically · '+s.lastError:s.planning?'Preparing the next shows…':s.status||'Planning continues in the background');
  renderCurtain(s);renderExterior(s);renderPlans(s);renderReview(s.vision||{});
 }
