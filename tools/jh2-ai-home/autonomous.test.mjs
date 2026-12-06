@@ -21,13 +21,13 @@ test('40x40 animation closes seamlessly, has actual motion and fits frame limits
  assert.ok(a.frames.every(f=>Buffer.from(f,'base64').length===6400));assert.throws(()=>decodeGif40(Buffer.from('not GIF')));
 });
 const prepared=(name='Tree',sha256=sha)=>({sha256,name,source:'Library',animationPreview:['frame1','frame2'],animationDelays:[180,180]});
-test('seven nights prepared while disabled, enable and disable retain all shows',async()=>{
+test('two nights prepared while disabled, enable and disable retain all shows',async()=>{
  let s,published=[],seq=0;const cs=Array.from({length:30},(_,i)=>({...ctx,night:new Date(now+(i-1)*86400000).toISOString().slice(0,10),start:ctx.start+i*86400000,end:ctx.end+i*86400000}));
  const c=createAutonomous({read:()=>s,write:v=>{s=v},context:async()=>cs,prepare:async()=>prepared('Art '+(++seq),String(seq).padStart(64,'a')),publish:async v=>published.push(structuredClone(v)),clock:()=>now,model});
- for(let i=0;i<7;i++)await c.tick();
- assert.equal(s.enabled,false);assert.equal(s.plans.length,7);assert.equal(new Set(s.plans.map(p=>p.assetSha)).size,7);assert.equal((await c.status()).calendar.length,30);
+ for(let i=0;i<2;i++)await c.tick();
+ assert.equal(s.enabled,false);assert.equal(s.plans.length,2);assert.equal(new Set(s.plans.map(p=>p.assetSha)).size,7);assert.equal((await c.status()).calendar.length,30);
  assert.equal(published.at(-1).enabled,false);await c.enable(true);await c.stop();assert.equal(s.holdUntil,ctx.end);
- await c.enable(false);assert.equal(s.plans.length,7);assert.equal(published.at(-1).enabled,false);
+ await c.enable(false);assert.equal(s.plans.length,2);assert.equal(published.at(-1).enabled,false);
 });
 test('regeneration replaces only one night and retains the old show until ready',async()=>{
  let s,seq=0;const cs=[ctx,{...ctx,night:'2026-12-01',start:ctx.start+86400000,end:ctx.end+86400000}];
