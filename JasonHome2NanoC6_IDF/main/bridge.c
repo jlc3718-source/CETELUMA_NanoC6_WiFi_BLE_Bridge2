@@ -37,6 +37,9 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "esp_http_client.h"
+#include "esp_websocket_client.h"
+#include "esp_heap_caps.h"
+#include "freertos/queue.h"
 #include "nvs.h"
 #include "esp_littlefs.h"
 #include "cJSON.h"
@@ -119,7 +122,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.25"
+#define NATIVE_FW_VERSION "2.0.26"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -524,11 +527,11 @@ static bool wifi_setup(void){
 // HTTP clients. Holding one handle keeps TCP/TLS alive between 1.1 s syncs,
 // eliminating repeated handshakes. No binary asset/SmartDawn BLE changes.
 static uint32_t sync_latency_ms=0;
+static esp_http_client_handle_t sync_http=NULL;
+static http_output response={0};
+static char connected_url[MAX_ENDPOINT+80]={0};
 static cJSON *https_json_sync(const char *request_text){
     if(!request_text)return NULL;
-    static esp_http_client_handle_t sync_http=NULL;
-    static http_output response={0};
-    static char connected_url[MAX_ENDPOINT+80]={0};
     static uint32_t request_count=0;
     char url[MAX_ENDPOINT+80];
     char active[MAX_ENDPOINT]={0};effective_endpoint(active);
@@ -583,9 +586,117 @@ static cJSON *https_json_sync(const char *request_text){
     }
     return result;
 }
+
+// Persistent authenticated WSS; no TLS bypass, bounded receive memory, and
+// matching report IDs required before the existing ACK/notice commit path.
+#define JH2_WS_LIMIT 16384
+static esp_websocket_client_handle_t ws_client;
+static QueueHandle_t ws_inbox;
+static char *ws_partial;
+static int ws_partial_len;
+static volatile bool ws_fault;
+static int64_t ws_retry_at;
+static uint32_t ws_report_id,ws_fallbacks;
+static char ws_url[MAX_ENDPOINT+80],ws_headers[200];
+static uint64_t ws_endpoint_revision;
+static void ws_event(void *arg,esp_event_base_t event_base,int32_t event_id,void *event_data){
+    (void)arg;(void)event_base;
+    if(event_id==WEBSOCKET_EVENT_DISCONNECTED||event_id==WEBSOCKET_EVENT_ERROR||event_id==WEBSOCKET_EVENT_CLOSED){ws_fault=true;return;}
+    if(event_id!=WEBSOCKET_EVENT_DATA)return;
+    esp_websocket_event_data_t *d=event_data;
+    if(!d||d->op_code!=1)return;
+    if(d->payload_offset==0){
+        free(ws_partial);ws_partial=NULL;ws_partial_len=0;
+        if(d->payload_len<=0||d->payload_len>JH2_WS_LIMIT){ws_fault=true;return;}
+        ws_partial=malloc((size_t)d->payload_len+1);
+        if(!ws_partial){ws_fault=true;return;}
+        ws_partial_len=d->payload_len;
+    }
+    if(!ws_partial||d->data_len<0||d->payload_offset<0||d->payload_offset>ws_partial_len||d->data_len>ws_partial_len-d->payload_offset){ws_fault=true;return;}
+    memcpy(ws_partial+d->payload_offset,d->data_ptr,d->data_len);
+    if(d->payload_offset+d->data_len==ws_partial_len){
+        ws_partial[ws_partial_len]=0;
+        char *message=ws_partial;ws_partial=NULL;ws_partial_len=0;
+        if(xQueueSend(ws_inbox,&message,0)!=pdTRUE){free(message);ws_fault=true;}
+    }
+}
+static void ws_close(bool fallback){
+    if(ws_client){esp_websocket_client_destroy(ws_client);ws_client=NULL;}
+    free(ws_partial);ws_partial=NULL;ws_partial_len=0;
+    if(ws_inbox){char *p=NULL;while(xQueueReceive(ws_inbox,&p,0)==pdTRUE)free(p);}
+    ws_fault=false;
+    if(fallback){++ws_fallbacks;ws_retry_at=esp_timer_get_time()+60000000LL;}
+}
+static bool ws_ready(void){
+    if(ws_client&&ws_endpoint_revision!=jh2_endpoint_revision())ws_close(false);
+    if(ws_client&&(!esp_websocket_client_is_connected(ws_client)||ws_fault))ws_close(true);
+    if(ws_client)return true;
+    if(esp_timer_get_time()<ws_retry_at)return false;
+    if(jh2_asset_stream_active()||esp_get_free_heap_size()<75000||
+       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<22000){
+        ws_retry_at=esp_timer_get_time()+30000000LL;return false;
+    }
+    // Release the alternative TLS session before allocating another.
+    if(sync_http){esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;}
+    free(response.data);response=(http_output){0};
+    if(!ws_inbox)ws_inbox=xQueueCreate(4,sizeof(char *));
+    if(!ws_inbox){ws_retry_at=esp_timer_get_time()+60000000LL;return false;}
+    char active[MAX_ENDPOINT]={0};effective_endpoint(active);
+    if(strncmp(active,"https://",8)!=0)return false;
+    snprintf(ws_url,sizeof(ws_url),"wss://%s/api/curtain-bridge/channel",active+8);
+    snprintf(ws_headers,sizeof(ws_headers),"Authorization: Bearer %s\r\nX-JH2-Bridge-Token: %s\r\n",bridge_token,bridge_token);
+    ws_endpoint_revision=jh2_endpoint_revision();ws_fault=false;
+    esp_websocket_client_config_t config={
+        .uri=ws_url,.headers=ws_headers,.cert_pem=(const char*)tls_roots_pem_start,
+        .disable_auto_reconnect=true,.network_timeout_ms=4000,.buffer_size=2048,
+        .task_stack=6144,.ping_interval_sec=15,.pingpong_timeout_sec=15
+    };
+    ws_client=esp_websocket_client_init(&config);
+    if(!ws_client){ws_close(true);return false;}
+    if(esp_websocket_register_events(ws_client,WEBSOCKET_EVENT_ANY,ws_event,NULL)!=ESP_OK||
+       esp_websocket_client_start(ws_client)!=ESP_OK){ws_close(true);return false;}
+    int64_t deadline=esp_timer_get_time()+4500000LL;
+    while(!ws_fault&&!esp_websocket_client_is_connected(ws_client)&&esp_timer_get_time()<deadline)
+        vTaskDelay(pdMS_TO_TICKS(50));
+    if(ws_fault||!esp_websocket_client_is_connected(ws_client)){ws_close(true);return false;}
+    ESP_LOGI(TAG,"JH2_WSS_CONNECTED");
+    return true;
+}
+static cJSON *ws_sync(const char *data){
+    if(!data||!ws_ready())return NULL;
+    cJSON *body=cJSON_Parse(data);
+    if(!body){ws_close(true);return NULL;}
+    if(++ws_report_id==0)++ws_report_id;
+    cJSON_AddStringToObject(body,"type","state");
+    cJSON_AddNumberToObject(body,"reportId",ws_report_id);
+    char *wire=cJSON_PrintBuffered(body,4096,0);cJSON_Delete(body);
+    if(!wire){ws_close(true);return NULL;}
+    int n=(int)strlen(wire);
+    int64_t started=esp_timer_get_time();
+    int sent=n<=JH2_WS_LIMIT?esp_websocket_client_send_text(ws_client,wire,n,pdMS_TO_TICKS(4000)):-1;
+    free(wire);
+    if(sent==n){
+        while(!ws_fault&&esp_timer_get_time()-started<5000000LL){
+            char *p=NULL;
+            if(xQueueReceive(ws_inbox,&p,pdMS_TO_TICKS(100))!=pdTRUE)continue;
+            cJSON *reply=cJSON_Parse(p);free(p);
+            cJSON *id=cJSON_GetObjectItemCaseSensitive(reply,"reportId");
+            if(cJSON_IsNumber(id)&&id->valuedouble==ws_report_id){
+                sync_latency_ms=(uint32_t)((esp_timer_get_time()-started)/1000);
+                return reply;
+            }
+            cJSON_Delete(reply);
+        }
+    }
+    ws_close(true);return NULL;
+}
+static bool ws_live(void){return ws_client&&!ws_fault&&esp_websocket_client_is_connected(ws_client);}
+
 static cJSON *https_json(const char *path,const char *request_text){
-    if(strcmp(path,"/api/curtain-bridge/sync")==0)
-        return https_json_sync(request_text);
+    if(strcmp(path,"/api/curtain-bridge/sync")==0){
+        cJSON *reply=ws_sync(request_text);
+        return reply?reply:https_json_sync(request_text);
+    }
     char active[MAX_ENDPOINT]={0};effective_endpoint(active);
     const size_t endpoint_len=strlen(active),path_len=strlen(path);
     if(endpoint_len+path_len+1>MAX_ENDPOINT+256)return NULL;
@@ -1165,6 +1276,8 @@ static cJSON *sync_document(void){
     cJSON *status=cJSON_AddObjectToObject(body,"status");
     cJSON_AddStringToObject(status,"firmware",NATIVE_FW_VERSION);
     cJSON_AddNumberToObject(status,"syncLatencyMs",sync_latency_ms);
+    cJSON_AddStringToObject(status,"commandTransport",ws_live()?"websocket":"https");
+    cJSON_AddNumberToObject(status,"websocketFallbacks",ws_fallbacks);
     cJSON_AddNumberToObject(status,"bridgeStackFreeBytes",uxTaskGetStackHighWaterMark(NULL));
     radio_status(status);
     coex_status(status);
@@ -1273,7 +1386,7 @@ static void oracle_task(void *ctx){
         retry_ms=1000;
         oracle_link_verified=true;
         oracle_link_status="Authenticated Nano-to-server sync confirmed.";
-        (void)accept_rotated_credentials(cJSON_GetObjectItemCaseSensitive(reply,"credential"));
+        if(accept_rotated_credentials(cJSON_GetObjectItemCaseSensitive(reply,"credential"))){if(ws_client)ws_close(false);}
         clear_sent_ack_batch((size_t)sent);
         committed_notice_cursor=final_notice;
         jh2_ble_mark_delivered(final_notice);
@@ -1325,7 +1438,26 @@ static void oracle_task(void *ctx){
         // If Oracle delivered a command, return its BLE ACK promptly and
         // request the next queued action without the former 1.1 s idle wait.
         // Idle connections retain the proven conservative polling cadence.
-        vTaskDelay(pdMS_TO_TICKS(idle_commands?1100:150));
+        if(!ws_live())vTaskDelay(pdMS_TO_TICKS(idle_commands?1100:150));
+        else if(idle_commands){
+            // Push delivery wakes the task immediately; execute in the same
+            // ordered bridge task, then return its existing ACK in a report.
+            for(int i=0;i<40&&ws_live();i++){
+                xSemaphoreTake(ack_lock,portMAX_DELAY);
+                bool pending=ack_count>0;xSemaphoreGive(ack_lock);
+                if(pending)break;
+                char *p=NULL;
+                if(xQueueReceive(ws_inbox,&p,pdMS_TO_TICKS(100))==pdTRUE){
+                    cJSON *push=cJSON_Parse(p);free(p);
+                    cJSON *rows=cJSON_GetObjectItemCaseSensitive(push,"commands");
+                    if(!cJSON_GetObjectItemCaseSensitive(push,"reportId")&&cJSON_GetArraySize(rows)>0){
+                        handle_command(cJSON_GetArrayItem(rows,0),cJSON_GetObjectItemCaseSensitive(push,"assets"));
+                        cJSON_Delete(push);break;
+                    }
+                    cJSON_Delete(push);
+                }
+            }
+        }
     }
 }
 void jh2_bridge_start(void){

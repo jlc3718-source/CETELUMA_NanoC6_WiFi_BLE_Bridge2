@@ -164,6 +164,7 @@ static volatile uint16_t last_unexpected_notify_handle=0;
 static volatile uint16_t conn_interval_units=0,conn_latency=0;
 static volatile int conn_update_request_rc=-1,conn_update_status=-1;
 static volatile uint32_t conn_updates=0;
+static volatile bool fast_ble_disabled=false,fast_ble_interval_tried=false,fast_ble_phy_tried=false;
 static volatile int phy_2m_request_rc=-1;
 static volatile uint32_t phy_status_queries=0;
 static uint16_t heart=0,upload=0;
@@ -886,6 +887,7 @@ void jh2_ble_status(cJSON *out){
     cJSON_AddNumberToObject(out,"nativeCatalogFragments",catalog_fragments);
     cJSON_AddNumberToObject(out,"nativeCatalogQueueDepth",catalog_queue?uxQueueMessagesWaiting(catalog_queue):0);
     cJSON_AddNumberToObject(out,"nativeCatalogQueueCapacity",CATALOG_RX_QUEUE_DEPTH);
+    cJSON_AddBoolToObject(out,"fastBleDisabledAfterDisconnect",fast_ble_disabled);
     cJSON_AddNumberToObject(out,"nativeBLEConnInterval1250us",conn_interval_units);
     cJSON_AddNumberToObject(out,"nativeBLEConnLatency",conn_latency);
     cJSON_AddNumberToObject(out,"nativeBLEConnUpdateRequestRc",conn_update_request_rc);
@@ -1273,6 +1275,7 @@ static int gap_event(struct ble_gap_event *event,void *arg){
         ble_connect_pending=false;
         ble_failure_streak=0;ble_retry_delay_seconds=0;ble_next_retry_us=0;
         ble_connected_since_us=esp_timer_get_time();
+        fast_ble_interval_tried=false;fast_ble_phy_tried=false;
         ++ble_connection_successes;
         ESP_LOGI(TAG,"SMARTDAWN_CONNECTED conn=%u",connection);
         {
@@ -1314,6 +1317,7 @@ static int gap_event(struct ble_gap_event *event,void *arg){
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGW(TAG,"BLE_DISCONNECTED reason=%u",event->disconnect.reason);
         ble_last_disconnect_reason=event->disconnect.reason;
+        if(fast_ble_interval_tried||fast_ble_phy_tried)fast_ble_disabled=true;
         connection=BLE_HS_CONN_HANDLE_NONE;
         ble_connect_pending=false;
         ble_gap_connecting=false;
@@ -1487,6 +1491,21 @@ void app_main(void){
         failsafe_confirm_after_60s();
         start_ble_after_home_wifi();
         ble_service_tick();
+        // Negotiate one parameter at a time after a healthy link, never during a frame write.
+        if(!fast_ble_disabled&&connection!=BLE_HS_CONN_HANDLE_NONE&&finished&&!raw_write_pending&&!jh2_asset_stream_active()&&ble_connected_since_us){
+            int64_t age=esp_timer_get_time()-ble_connected_since_us;
+            if(!fast_ble_interval_tried&&age>=30000000LL){
+                fast_ble_interval_tried=true;
+                struct ble_gap_upd_params pacing={0};pacing.itvl_min=12;pacing.itvl_max=24;pacing.latency=0;pacing.supervision_timeout=400;
+                conn_update_request_rc=ble_gap_update_params(connection,&pacing);
+                ESP_LOGI(TAG,"JH2_BLE_INTERVAL_TRIAL rc=%d",conn_update_request_rc);
+            }
+            if(!fast_ble_phy_tried&&age>=60000000LL){
+                fast_ble_phy_tried=true;
+                phy_2m_request_rc=ble_gap_set_prefered_le_phy(connection,BLE_GAP_LE_PHY_2M_MASK,BLE_GAP_LE_PHY_2M_MASK,0);
+                ESP_LOGI(TAG,"JH2_BLE_PHY_TRIAL rc=%d",phy_2m_request_rc);
+            }
+        }
 
         start_oracle_after_home_wifi();
         if(requested && !finished && started_at &&
