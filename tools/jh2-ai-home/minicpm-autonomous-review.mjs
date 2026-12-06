@@ -5,7 +5,7 @@ import {request as httpRequest} from 'node:http';
 import {decodeGif40} from './ai_home_autonomous.mjs';
 import {encode40PNG} from './local_ai.mjs';
 
-const GEMMA='hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M';
+const GEMMA='ahmadwaqar/smolvlm2-256m-video:q8_0';
 const LEGACY_VISION_MODEL='minicpm-v4.6:1b';
 export function visionModel(){return GEMMA}
 export const preferredPlanningModel=()=>GEMMA;
