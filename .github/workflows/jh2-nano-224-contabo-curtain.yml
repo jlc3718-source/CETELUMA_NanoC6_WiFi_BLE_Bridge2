@@ -100,6 +100,8 @@ jobs:
           path: JasonHome2NanoC6_IDF
           command: idf.py build
       - name: Verify target endpoint and production bridge flags
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
@@ -116,9 +118,15 @@ jobs:
           assert 'https_json("/api/curtain-bridge/sync",data)' in bridge
           image = Path("JasonHome2NanoC6_IDF/build/jh2_native_ble_probe.bin").read_bytes()
           assert 0x100000 < len(image) <= 0x160000 and image[0] == 0xe9
-          manifest_url = "https://raw.githubusercontent.com/jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2/jh2-nanoc6-ota/oracle-endpoint.json"
-          with urllib.request.urlopen(manifest_url, timeout=20) as response:
-              manifest = json.load(response)
+          import base64, os, subprocess, tempfile
+          current = json.loads(subprocess.check_output(["gh", "api", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/contents/oracle-endpoint.json?ref=jh2-nanoc6-ota"]))
+          manifest = json.loads(base64.b64decode(current["content"]))
+          with tempfile.TemporaryDirectory() as tmp:
+              message = Path(tmp) / "payload"
+              signature = Path(tmp) / "signature"
+              message.write_bytes(manifest["payload"].encode())
+              signature.write_bytes(base64.b64decode(manifest["signature"], validate=True))
+              subprocess.run(["openssl", "dgst", "-sha256", "-verify", "JasonHome2NanoC6_IDF/main/ota_public.pem", "-signature", str(signature), str(message)], check=True)
           assert "endpoint=https://jasonhome.31.132.62.56.sslip.io/jason-home-2\n" in manifest["payload"]
           print("BRIDGE_CONFIG_AND_SIGNED_ENDPOINT_INPUTS_VERIFIED", len(image))
           PY
