@@ -49,19 +49,37 @@ jobs:
           F=/app/web/ai-home.js
           test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
           sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
-          const root='http://127.0.0.1:8081';
-          const pick=(x,keys)=>Object.fromEntries(keys.filter(k=>x&&k in x).map(k=>[k,x[k]]));
-          async function read(path,init={}){
-            try{const r=await fetch(root+path,{...init,signal:AbortSignal.timeout(12000)});const d=await r.json();
-            return {http:r.status,d};}catch(e){return {error:e.message};}
+          import fs from 'node:fs';
+          import {DatabaseSync} from 'node:sqlite';
+          const src=fs.readFileSync('/app/server.mjs','utf8').split('\n');
+          for(let i=0;i<src.length;i++){
+            const l=src[i];
+            if(/function (?:ownerPin|.*[Aa]uth|.*[Ss]ession)|\/api\/(?:owner|auth|login)|\/api\/ai-home|\/api\/system-health|JH2_UPSTREAM_TOKEN|JH2_.*PIN|access PIN required/.test(l)){
+              const safe=l.replace(/(["'])(?:[A-Za-z0-9_-]{24,})\1/g,'"[redacted]"');
+              if(!/=\s*["'][0-9]{4,}["']/.test(safe))console.log('JH2_AUTH_SOURCE '+(i+1)+' '+safe.slice(0,500));
+            }
           }
-          const a=await read('/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
-          const d=a.d||{};
-          console.log('JH2_AI_STATE '+JSON.stringify({http:a.http,error:a.error||d.error,enabled:d.enabled,model:d.model,ready:d.modelReady,plans:d.plans?.length,calendar:d.calendar?.length,vision:pick(d.vision,['total','scanned','visionAnalyzed','awaitingVision','confirmed','pending','busy','lastError']),curtain:pick(d.curtain,['online','connected','phase','commandState','bleTransmitted','physicalPlaybackConfirmed'])}));
-          const h=await read('/api/system-health');const x=h.d||{};
-          console.log('JH2_HEALTH '+JSON.stringify({http:h.http,error:h.error||x.error,nano:pick(x.curtainNano,['online','connected','firmware','heapFree','uptimeSeconds']),ai:pick(x.ai,['model','modelReady','busy','residentModels'])}));
-          try{const r=await fetch('http://10.0.0.49:11434/api/tags',{signal:AbortSignal.timeout(8000)});const j=await r.json();console.log('JH2_PRIVATE_MODEL '+JSON.stringify({http:r.status,present:j.models?.some(m=>m.name==='ahmadwaqar/smolvlm2-256m-video:q8_0')}));}catch(e){console.log('JH2_PRIVATE_MODEL_ERROR '+e.message)}
+          const paths=new Set(['/app/data/jason-home-2.sqlite']);
+          for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd')){try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}}}catch{}}
+          let found=false;
+          for(const p of paths){let db;try{
+            db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=3000; PRAGMA query_only=ON');
+            const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
+            if(!tables.has('ai_home_vision_v1')||!tables.has('meta'))continue;
+            const a=JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get('aiHomeAuthorityV2')?.value||'{}');
+            const counts=db.prepare("SELECT review,json_extract(analysis,'$.model') model,json_extract(analysis,'$.visualValid') valid,count(*) n,max(updated) latest FROM ai_home_vision_v1 WHERE json_valid(analysis) GROUP BY review,model,valid").all();
+            const recent=db.prepare("SELECT review,json_extract(analysis,'$.model') model,json_extract(analysis,'$.visualValid') valid,json_extract(analysis,'$.scanFailure') failed,updated FROM ai_home_vision_v1 WHERE json_valid(analysis) ORDER BY updated DESC LIMIT 5").all();
+            console.log('JH2_DATABASE '+JSON.stringify({enabled:a.enabled,plans:(a.plans||[]).length,calendar:(a.calendar||[]).length,counts,recent}));
+            if(tables.has('curtain_commands')){const cols=db.prepare('PRAGMA table_info(curtain_commands)').all().map(x=>x.name);console.log('JH2_COMMAND_SCHEMA '+JSON.stringify(cols));const keys=['action','source','state','created','updated','delivered','acknowledged'].filter(x=>cols.includes(x));if(keys.length)console.log('JH2_RECENT_COMMANDS '+JSON.stringify(db.prepare('SELECT '+keys.join(',')+' FROM curtain_commands ORDER BY rowid DESC LIMIT 6').all()));}
+            if(tables.has('curtain_meta')){const rows=db.prepare('SELECT key FROM curtain_meta').all().map(x=>x.key);console.log('JH2_CURTAIN_META_KEYS '+JSON.stringify(rows));for(const k of ['lastSeen','status']){try{const v=JSON.parse(db.prepare('SELECT value FROM curtain_meta WHERE key=?').get(k)?.value||'null');if(k==='lastSeen')console.log('JH2_NANO_LAST_SEEN '+JSON.stringify(v));else console.log('JH2_NANO_STATUS '+JSON.stringify({online:v?.online,connected:v?.connected,firmware:v?.firmwareVersion??v?.version,queued:v?.queued,curtainConnected:v?.curtain?.connected}));}catch{}}}
+            found=true;break;
+          }catch(e){console.log('JH2_DB_CANDIDATE_ERROR '+e.code);}finally{try{db?.close()}catch{}}}
+          if(!found)console.log('JH2_DB_NOT_FOUND');
+          const keys=Object.keys(process.env).filter(x=>/^JH2_/.test(x));console.log('JH2_ENV_NAMES '+JSON.stringify(keys));
           NODE
+          sudo -n docker logs --since 15m --tail 160 "$G" 2>&1 | grep -Ei 'AI-HOME|vision|sqlite|ECONN|ETIMEDOUT|out of memory|error' | sed -E 's/(token|password|secret|pin|api.key)([=: ]+)[^ ,;]+/\1\2[redacted]/Ig' | cut -c1-350 | tail -35 || true
+          echo JH2_READONLY_AUDIT_COMPLETE
+          exit 0
           current="$(sudo -n docker exec "$G" sha256sum "$F" | cut -d' ' -f1)"
           ROUTE="$(sudo -n docker exec -i -e CURRENT_JS="$current" "$G" node --input-type=module - <<'NODE'
           import {createHash} from 'node:crypto';
