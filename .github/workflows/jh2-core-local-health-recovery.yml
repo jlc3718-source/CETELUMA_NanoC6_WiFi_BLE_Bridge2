@@ -41,26 +41,17 @@ jobs:
           health(){
             sudo -n docker exec "$1" node -e 'const p=process.argv[1];fetch("http://127.0.0.1:"+p+"/api/health",{signal:AbortSignal.timeout(5000)}).then(r=>{console.log(r.status);if(!r.ok)process.exitCode=1}).catch(()=>{console.log("timeout");process.exitCode=1})' "$2"
           }
-          echo JH2_POST_RESTART_VALIDATION
-          sudo -n docker inspect --format 'JH2_CONTAINER {{.Name}} {{.State.Status}} restart={{.RestartCount}} oom={{.State.OOMKilled}}' "$C" "$G"
-          sudo -n docker stats --no-stream --format 'JH2_RESOURCE {{.Name}} CPU={{.CPUPerc}} MEM={{.MemUsage}}' "$C" "$G"
+          sudo -n docker inspect --format 'JH2_NETWORK {{.Name}} {{.HostConfig.NetworkMode}} pid={{.State.Pid}}' "$C" "$G"
+          for c in "$C" "$G"; do
+            sudo -n docker exec "$c" readlink /proc/self/ns/net
+            sudo -n docker exec "$c" node -e 'const now=Date.now();fetch("http://127.0.0.1:8080/api/health",{signal:AbortSignal.timeout(7000)}).then(r=>console.log("JH2_LOOPBACK_HEALTH",r.status,Date.now()-now)).catch(e=>console.log("JH2_LOOPBACK_HEALTH",e.message,e.cause?.code||"",Date.now()-now))'
+          done
           sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
+          const base=new URL(process.env.JH2_UPSTREAM_URL);
+          console.log('JH2_UPSTREAM_ROUTE '+JSON.stringify({protocol:base.protocol,loopback:['127.0.0.1','localhost','::1'].includes(base.hostname),port:base.port||'(default)',hasPath:base.pathname!=='/'}));
           const auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
-          const base='http://127.0.0.1:8081';
-          const upstream=process.env.JH2_UPSTREAM_URL;
-          async function check(name,url,opts={}){
-            const start=Date.now();try{
-              const r=await fetch(url,{...opts,headers:{...auth,...opts.headers},signal:AbortSignal.timeout(12000)});
-              const j=await r.json();
-              const x={name,http:r.status,ms:Date.now()-start,ok:j.ok,online:j.online,modelReady:j.modelReady,visionError:j.vision?.lastError,planCount:j.plans?.length,calendarCount:j.calendar?.days?.length??j.days?.length,keys:Object.keys(j).slice(0,12)};
-              console.log('JH2_POST_RESTART '+JSON.stringify(x));return r.ok;
-            }catch(e){console.log('JH2_POST_RESTART '+JSON.stringify({name,ms:Date.now()-start,error:e.message,cause:e.cause?.code}));return false}
-          }
-          const targets=[['direct health',new URL('/api/health',upstream)],['direct status',new URL('/api/status',upstream)],['direct calendar',new URL('/api/calendar',upstream)],['gateway health',base+'/api/health'],['gateway state',base+'/api/state'],['gateway calendar',base+'/api/night-calendar?year=2026&month=12'],['curtain',base+'/api/curtain/status'],['system health',base+'/api/system-health']];
-          const results=await Promise.all(targets.map(([name,url])=>check(name,url)));
-          await check('AI',base+'/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
-          console.log('JH2_POST_RESTART_SUMMARY '+JSON.stringify({passed:results.filter(Boolean).length,total:results.length}));
+          async function test(name,url){const t=Date.now();try{const r=await fetch(url,{headers:auth,signal:AbortSignal.timeout(8000)});const j=await r.json();console.log('JH2_NETWORK_PROBE '+JSON.stringify({name,http:r.status,ms:Date.now()-t,ok:j.ok}));}catch(e){console.log('JH2_NETWORK_PROBE '+JSON.stringify({name,ms:Date.now()-t,error:e.message,cause:e.cause?.code}));}}
+          await Promise.all([test('core configured health',new URL('/api/health',base)),test('core local health','http://127.0.0.1:8080/api/health'),test('core local status','http://127.0.0.1:8080/api/status'),test('core local calendar','http://127.0.0.1:8080/api/calendar')]);
           NODE
-          sudo -n docker logs --since 5m --tail 100 "$C" 2>&1 | grep -Ei 'out of memory|heap|SQLITE_BUSY|database is locked|event.loop|uncaught|EADDRINUSE|ENOMEM|fatal|scheduler.*(error|failed)' | grep -viE 'pin|token|secret|password|credential|authorization|api.key' | cut -c1-180 | tail -20 || true
-          echo JH2_POST_RESTART_CHECK_COMPLETE
+          echo JH2_NETWORK_PROBE_COMPLETE
           REMOTE
