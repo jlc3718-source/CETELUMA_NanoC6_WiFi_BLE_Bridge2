@@ -1,4 +1,4 @@
-name: JH2 final non-destructive UI and calendar acceptance
+name: JH2 post-optimization final acceptance
 on:
   push:
     branches: [integration/jh2-dedicated-ai-tunnel-20261205]
@@ -69,6 +69,7 @@ jobs:
           console.log('JH2_CALENDAR_NOOP '+JSON.stringify({http:noop.r.status,unchanged:noop.j.unchanged===true,revision:cfg.revision,preserved:true}));
           const ai=()=>get(base+'/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
           let ar=await ai();for(let i=0;i<3&&!ar.j.modelReady;i++){await new Promise(r=>setTimeout(r,3000));ar=await ai()}
+          assert.equal(ar.j.modelReady,true,'AI model not ready');assert.equal(ar.j.authoritySynced,true,'Authority not synchronized');assert.equal(ar.j.plans?.length,2,'Two-night planning not preserved');assert.equal(ar.j.vision?.lastError??null,null,'Vision error present');
           console.log('JH2_AI_FINAL '+JSON.stringify({http:ar.r.status,ready:ar.j.modelReady,authority:ar.j.enabled,plans:ar.j.plans?.length,calendarDays:ar.j.calendar?.length,visionError:ar.j.vision?.lastError,authoritySynced:ar.j.authoritySynced}));
           const response=await fetch(base+'/',{headers:auth,signal:AbortSignal.timeout(20000)});const html=await response.text();assert.ok(response.ok&&html.includes('jh2PreviewSelected'));
           const p=html.indexOf('let jh2PreviewSelected=false'),q=html.indexOf('async function manual(',p);
@@ -98,5 +99,5 @@ jobs:
           assert.equal(result.max,1);assert.equal(JSON.stringify(result.completed),'[1,2,3,4]');assert.equal(result.states[3],'fulfilled');
           console.log('JH2_SERIALIZATION_BEHAVIOR_PASS '+JSON.stringify(result));
           NODE
-          echo JH2_FINAL_ACCEPTANCE_COMPLETE
+          echo JH2_POST_OPTIMIZATION_ACCEPTANCE_COMPLETE
           REMOTE
