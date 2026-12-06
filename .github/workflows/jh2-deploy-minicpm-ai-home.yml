@@ -1,4 +1,4 @@
-name: Deploy JH2 MiniCPM AI Home
+name: Deploy JH2 SmolVLM2 AI Home
 on:
   push:
     branches: [integration/jh2-dedicated-ai-tunnel-20261205]
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: "Audit private network routing or deploy MiniCPM AI Home"
+        description: "Audit private network routing or deploy SmolVLM2 AI Home"
         required: true
         type: choice
         options:
@@ -50,7 +50,7 @@ jobs:
           ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$SSH_DIR/known_hosts" 2>/dev/null || true
           test -s "$SSH_DIR/known_hosts"
           echo "JH2_SSH_DIR=$SSH_DIR" >> "$GITHUB_ENV"
-      - name: Stage, back up and deploy MiniCPM AI Home
+      - name: Stage, back up and deploy SmolVLM2 AI Home
         shell: bash
         run: |
           set -euo pipefail
@@ -74,8 +74,7 @@ jobs:
           SRC="$R/src"
           B="$R/backup"
           S="$R/stage"
-          MODEL="minicpm-v4.6:1b"
-          DIGEST_PREFIX="e95583acac77"
+          MODEL="hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M"
           mkdir -p "$B" "$S"
           test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
           NETWORK="$(sudo -n docker inspect --format '{{.HostConfig.NetworkMode}}' "$G")"
@@ -111,8 +110,8 @@ jobs:
             ip neigh show 10.0.0.49 || true
             python3 -c 'import os,socket;s=socket.socket();s.settimeout(3);c=s.connect_ex(("10.0.0.49",22));print("AI_PRIVATE_TCP port=22 errno=%d error=%s"%(c,os.strerror(c)))'
             python3 -c 'import os,socket;s=socket.socket();s.settimeout(3);c=s.connect_ex(("10.0.0.49",11434));print("AI_PRIVATE_TCP port=11434 errno=%d error=%s"%(c,os.strerror(c)))'
-            if curl -fsS --connect-timeout 4 --max-time 8 "$AI_PRIVATE_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);print("AI_DEPLOY_JH2_HOST_PRIVATE_AI_OK model="+m["name"]+" digest="+m.get("digest","")[:12]) if m else print("AI_DEPLOY_JH2_HOST_PRIVATE_AI_WRONG_MODEL")'; then :; else echo "AI_DEPLOY_JH2_HOST_PRIVATE_AI_UNREACHABLE"; fi
-            sudo -n docker exec "$G" node -e 'void(async()=>{try{const r=await fetch("http://10.0.0.49:11434/api/tags",{signal:AbortSignal.timeout(7000)});if(!r.ok){console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_HTTP_FAIL code="+r.status);return;}const d=await r.json();const m=(d.models||[]).find(x=>x.name==="minicpm-v4.6:1b");if(m)console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_OK model="+m.name+" digest="+String(m.digest||"").slice(0,12));else console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_WRONG_MODEL")}catch(e){console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_UNREACHABLE code="+(e.cause?.code||"")+" error="+e.message)}})()' || true
+            if curl -fsS --connect-timeout 4 --max-time 8 "$AI_PRIVATE_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M"),None);print("AI_DEPLOY_JH2_HOST_PRIVATE_AI_OK model="+m["name"]+" digest="+m.get("digest","")[:12]) if m else print("AI_DEPLOY_JH2_HOST_PRIVATE_AI_WRONG_MODEL")'; then :; else echo "AI_DEPLOY_JH2_HOST_PRIVATE_AI_UNREACHABLE"; fi
+            sudo -n docker exec "$G" node -e 'void(async()=>{try{const r=await fetch("http://10.0.0.49:11434/api/tags",{signal:AbortSignal.timeout(7000)});if(!r.ok){console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_HTTP_FAIL code="+r.status);return;}const d=await r.json();const m=(d.models||[]).find(x=>x.name==="hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M");if(m)console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_OK model="+m.name+" digest="+String(m.digest||"").slice(0,12));else console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_WRONG_MODEL")}catch(e){console.log("AI_DEPLOY_JH2_APP_PRIVATE_AI_UNREACHABLE code="+(e.cause?.code||"")+" error="+e.message)}})()' || true
             if [ -n "$PARENT" ]; then
               sudo -n docker inspect --format 'AI_DEPLOY_NET_PARENT name={{.Name}} id={{.Id}} running={{.State.Running}} network={{.HostConfig.NetworkMode}} networks={{json .NetworkSettings.Networks}}' "$PARENT"
               sudo -n docker exec "$G" sh -c 'echo AI_DEPLOY_NET_ROUTES; ip -4 route; echo AI_DEPLOY_NET_ADDRS; ip -4 addr' || true
@@ -123,12 +122,55 @@ jobs:
               ip neigh show "$APP_IP"
             fi
             sudo -n docker exec "$G" node -e 'const fs=require("fs");const specs={"/app/server.mjs":["createGatewayAuthority","const localAI=","scheduleOffGuardTimer"],"/app/ai_home_gateway_authority.mjs":["const fallback=","const primary=","return {tick:"],"/app/ai_home_autonomous.mjs":["decodeGif40("],"/app/local_ai.mjs":["createLocalAI(","JH2_LOCAL_AI_URL"],"/app/ai_home_vision_review.mjs":["nativeGemma(","127.0.0.1"]};for(const [f,terms] of Object.entries(specs)){const lines=fs.readFileSync(f,"utf8").split("\n");for(const term of terms)for(const line of lines){const i=line.indexOf(term);if(i>=0)console.log("AI_DEPLOY_SOURCE "+f+" "+line.slice(Math.max(0,i-80),i+220));}}'
-            sudo -n docker exec "$G" node -e 'const fs=require("fs"),path=require("path"),root="/app";for(const d of [root,root+"/web"])try{console.log("AI_DEPLOY_DIR "+d+" "+fs.readdirSync(d).join(","))}catch(e){console.log("AI_DEPLOY_DIR_ERROR "+d+" "+e.code)}const html=fs.readFileSync(root+"/web/anderson_home.html","utf8");const refs=[];for(const m of html.matchAll(/<script[^>]*src="([^"]+)"/gi))refs.push(m[1]);console.log("AI_DEPLOY_PAGE_SCRIPTS "+JSON.stringify(refs));const found=[];function walk(d,n){if(n>4)return;for(const x of fs.readdirSync(d,{withFileTypes:true})){if(x.name==="node_modules")continue;const p=path.join(d,x.name);if(x.isDirectory())walk(p,n+1);else{const lower=x.name.toLowerCase();if(lower.endsWith(".js")&&(lower.includes("dashboard")||lower.includes("ai-home")))found.push(p)}}}walk(root,0);console.log("AI_DEPLOY_UI_JS_FILES "+found.join(","));console.log("AI_DEPLOY_AIHOME_SIZE "+fs.statSync(root+"/web/ai-home.js").size);console.log("AI_DEPLOY_AIHOME_SOURCE_BEGIN");console.log(fs.readFileSync(root+"/web/ai-home.js","utf8"));console.log("AI_DEPLOY_AIHOME_SOURCE_END");const ni=html.indexOf("Next seven nights");if(ni>=0)console.log("AI_DEPLOY_AIHOME_MARKUP_BEGIN\n"+html.slice(Math.max(0,ni-3500),ni+7000)+"\nAI_DEPLOY_AIHOME_MARKUP_END")'
+            sudo -n docker exec "$G" node -e 'const fs=require("fs"),path=require("path"),root="/app";for(const d of [root,root+"/web"])try{console.log("AI_DEPLOY_DIR "+d+" "+fs.readdirSync(d).join(","))}catch(e){console.log("AI_DEPLOY_DIR_ERROR "+d+" "+e.code)}const html=fs.readFileSync(root+"/web/anderson_home.html","utf8");const refs=[];for(const m of html.matchAll(/<script[^>]*src="([^"]+)"/gi))refs.push(m[1]);console.log("AI_DEPLOY_PAGE_SCRIPTS "+JSON.stringify(refs));const found=[];function walk(d,n){if(n>4)return;for(const x of fs.readdirSync(d,{withFileTypes:true})){if(x.name==="node_modules")continue;const p=path.join(d,x.name);if(x.isDirectory())walk(p,n+1);else{const lower=x.name.toLowerCase();if(lower.endsWith(".js")&&(lower.includes("dashboard")||lower.includes("ai-home")))found.push(p)}}}walk(root,0);console.log("AI_DEPLOY_UI_JS_FILES "+found.join(","));console.log("AI_DEPLOY_AIHOME_SIZE "+fs.statSync(root+"/web/ai-home.js").size);console.log("AI_DEPLOY_AIHOME_SOURCE_BEGIN");console.log(fs.readFileSync(root+"/web/ai-home.js","utf8"));console.log("AI_DEPLOY_AIHOME_SOURCE_END");const ni=html.indexOf("Next two nights");if(ni>=0)console.log("AI_DEPLOY_AIHOME_MARKUP_BEGIN\n"+html.slice(Math.max(0,ni-3500),ni+7000)+"\nAI_DEPLOY_AIHOME_MARKUP_END")'
           sudo -n docker exec "$G" node -e 'void (async()=>{try{const r=await fetch("http://127.0.0.1:8081/api/ai-home",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({op:"status",input:{}})});const d=await r.json();const pick=(x,keys)=>Object.fromEntries(keys.filter(k=>x&&k in x).map(k=>[k,x[k]]));const p=d.plans?.[0]||{};console.log("AI_DEPLOY_STATUS_SHAPE "+JSON.stringify({http:r.status,error:d.error,keys:Object.keys(d),enabled:d.enabled,model:d.model,modelReady:d.modelReady,curtain:pick(d.curtain,["active","phase","online","connected","commandState","bleTransmitted","physicalPlaybackConfirmed","night","sha256"]),core:pick(d.core,["active","online","enabled","name","effect","pattern","speed","brightness","commandState","colors","layout","targets","devices"]),plans:d.plans?.length,firstPlan:pick(p,["night","theme","effect","pattern","speed","artwork","artSource","colors","layout","targets","explanation"]),vision:pick(d.vision,["total","scanned","visionAnalyzed","awaitingVision","confirmed","automatic","deferred","pending","busy","lastError","model"]) }))}catch(e){console.log("AI_DEPLOY_STATUS_READ_FAILED "+e.message)}})()'
           echo AI_DEPLOY_AUDIT_COMPLETE
             exit 0
           fi
-          curl -fsS --max-time 12 "$AI_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77"),"dedicated MiniCPM tunnel/model not ready";print("AI_DEPLOY_MODEL_TUNNEL_OK minicpm-v4.6:1b")'
+          echo "AI_DEPLOY_PULL_SMALL_IMAGE_MODEL $MODEL"
+          PULL_BODY="$(python3 -c 'import json,sys;print(json.dumps({"name":sys.argv[1],"stream":False}))' "$MODEL")"
+          curl -fsS --connect-timeout 5 --max-time 1800 -H "Content-Type: application/json" -d "$PULL_BODY" "$AI_URL/api/pull" > "$R/model-pull.json"
+          python3 - "$R/model-pull.json" <<'PY'
+          import json,sys
+          result=json.load(open(sys.argv[1],encoding="utf-8"))
+          if result.get("error"): raise SystemExit("AI_DEPLOY_MODEL_PULL_FAILED "+str(result["error"])[:240])
+          print("AI_DEPLOY_MODEL_PULL_OK status="+str(result.get("status","unknown")))
+          PY
+          curl -fsS --max-time 30 "$AI_URL/api/tags" | python3 -c 'import json,sys;name=sys.argv[1];d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")==name),None);assert m,"small vision model missing after pull";print("AI_DEPLOY_MODEL_TUNNEL_OK model="+m["name"]+" size_bytes="+str(m.get("size","unknown")))' "$MODEL"
+          python3 - "$MODEL" <<'PY' | curl -fsS --connect-timeout 5 --max-time 180 -H "Content-Type: application/json" --data-binary @- "$AI_URL/api/generate" > "$R/image-smoke.json"
+          import base64,json,struct,zlib,sys
+          model=sys.argv[1]
+          w=h=32
+          rows=[]
+          for y in range(h):
+              row=bytearray([0])
+              for x in range(w):
+                  row.extend((255,220,0) if 8<=x<24 and 8<=y<24 else (20,40,80))
+              rows.append(bytes(row))
+          def chunk(kind,data):
+              return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data)&0xffffffff)
+          png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">2I5B",w,h,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(b"".join(rows)))+chunk(b"IEND",b"")
+          print(json.dumps({"model":model,"prompt":"Describe the main visible colors in this image in a few words.","images":[base64.b64encode(png).decode("ascii")],"stream":False,"keep_alive":0,"options":{"num_ctx":2048,"num_batch":64,"num_thread":1,"num_predict":32,"temperature":0}}))
+          PY
+          python3 - "$R/image-smoke.json" <<'PY'
+          import json,sys
+          result=json.load(open(sys.argv[1],encoding="utf-8"))
+          if result.get("error") or not str(result.get("response","")).strip(): raise SystemExit("AI_DEPLOY_IMAGE_SMOKE_FAILED "+str(result.get("error","empty model response"))[:240])
+          print("AI_DEPLOY_IMAGE_INFERENCE_OK response_chars="+str(len(result["response"].strip())))
+          PY
+          UNLOADED=0
+          for i in $(seq 1 10); do
+            if python3 - "$AI_URL" "$MODEL" <<'PY'
+          import json,sys,urllib.request
+          with urllib.request.urlopen(sys.argv[1]+"/api/ps",timeout=8) as r: data=json.load(r)
+          model=sys.argv[2]
+          raise SystemExit(1 if any(x.get("name")==model or x.get("model")==model for x in data.get("models",[])) else 0)
+          PY
+            then UNLOADED=1; break; fi
+            sleep 1
+          done
+          test "$UNLOADED" = 1
+          echo AI_DEPLOY_MODEL_UNLOADED_AFTER_IMAGE_CHECK
           files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/anderson_home.html web/ai-home.js)
           for f in "${files[@]}"; do
             mkdir -p "$B/$(dirname "$f")" "$S/$(dirname "$f")"
@@ -171,7 +213,7 @@ jobs:
           echo AI_DEPLOY_DIRECT_PRIVATE_ENDPOINT "$AI_URL"
           BRIDGE_OK=0
           for i in $(seq 1 30); do
-            if sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node -e 'fetch(process.env.JH2_AI_BRIDGE_URL+"/api/tags").then(async r=>{if(!r.ok)throw Error("bad status");const d=await r.json();const m=d.models?.find(x=>x.name==="minicpm-v4.6:1b");if(!m||!m.digest?.startsWith("e95583acac77"))throw Error("wrong model");console.log("AI_DEPLOY_APP_ROUTE_OK minicpm-v4.6:1b")}).catch(e=>{console.error("AI_DEPLOY_APP_ROUTE_FAILED",e.message,e.cause?.code||"",e.cause?.message||"");process.exit(1)})'; then BRIDGE_OK=1; break; fi
+            if sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node -e 'fetch(process.env.JH2_AI_BRIDGE_URL+"/api/tags").then(async r=>{if(!r.ok)throw Error("bad status");const d=await r.json();const m=d.models?.find(x=>x.name==="hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M");if(!m)throw Error("wrong model");console.log("AI_DEPLOY_APP_ROUTE_OK hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M")}).catch(e=>{console.error("AI_DEPLOY_APP_ROUTE_FAILED",e.message,e.cause?.code||"",e.cause?.message||"");process.exit(1)})'; then BRIDGE_OK=1; break; fi
             if [ "$i" -eq 1 ]; then
               sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node -e 'const u=new URL(process.env.JH2_AI_BRIDGE_URL),net=require("net"),s=net.connect({host:u.hostname,port:Number(u.port)});s.on("connect",()=>{console.log("AI_DEPLOY_TCP_CONNECT_OK");s.end()});s.on("error",e=>console.error("AI_DEPLOY_TCP_CONNECT_FAILED",e.code||"",e.message))' || true
             fi
@@ -181,11 +223,11 @@ jobs:
           cat > "$S/model-route-check.mjs" <<'NODEJS'
           import {createLocalAI} from '/stage/local_ai.mjs';
           import {gemmaRequest,visionModel,preferredPlanningModel} from '/stage/ai_home_vision_review.mjs';
-          const model=createLocalAI({url:process.env.JH2_AI_BRIDGE_URL,model:'minicpm-v4.6:1b',request:gemmaRequest});
-          if(visionModel()!=='minicpm-v4.6:1b'||preferredPlanningModel()!==visionModel()||model.model!==visionModel())throw Error('MiniCPM route mismatch');
+          const model=createLocalAI({url:process.env.JH2_AI_BRIDGE_URL,model:'hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M',request:gemmaRequest});
+          if(visionModel()!=='hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M'||preferredPlanningModel()!==visionModel()||model.model!==visionModel())throw Error('SmolVLM2 route mismatch');
           const status=await model.status();
-          if(!status.ok)throw Error('AI container cannot reach the dedicated MiniCPM model');
-          console.log('AI_DEPLOY_STAGED_MODEL_ROUTE_OK minicpm-v4.6:1b');
+          if(!status.ok)throw Error('AI container cannot reach the dedicated SmolVLM2 model');
+          console.log('AI_DEPLOY_STAGED_MODEL_ROUTE_OK hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M');
           NODEJS
           sudo -n docker run --rm --network "$NETWORK" --read-only --tmpfs /tmp:rw,nosuid,size=128m --user 0:0 --env "JH2_AI_BRIDGE_URL=$AI_URL" --entrypoint "$NODE" --mount "type=bind,source=$S,target=/stage,readonly" "$IMAGE" /stage/model-route-check.mjs
           echo AI_DEPLOY_LIGHTWEIGHT_LIBRARY_SNAPSHOT
@@ -322,9 +364,9 @@ jobs:
           for f in "${files[@]}"; do
             test "$(sudo -n docker exec "$G" sha256sum "/app/$f" | awk '{print $1}')" = "$(sha256sum "$S/$f" | awk '{print $1}')"
           done
-          sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel,gemmaRequest} from "/app/ai_home_vision_review.mjs";import {createLocalAI} from "/app/local_ai.mjs";const m=createLocalAI({url:process.env.JH2_AI_BRIDGE_URL,model:"minicpm-v4.6:1b",request:gemmaRequest});if(visionModel()!=="minicpm-v4.6:1b"||preferredPlanningModel()!==visionModel()||m.model!==visionModel()||!(await m.status()).ok)process.exit(1);console.log("AI_DEPLOY_RUNTIME_ROUTING_OK minicpm-v4.6:1b")'
-          curl -fsS --max-time 12 "$AI_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="minicpm-v4.6:1b"),None);assert m and m.get("digest","").startswith("e95583acac77");print("AI_DEPLOY_LIVE_TUNNEL_OK minicpm-v4.6:1b")'
-          sudo -n docker exec "$G" node -e 'const fs=require("fs");const h=fs.readFileSync("/app/web/anderson_home.html","utf8");const j=fs.readFileSync("/app/web/ai-home.js","utf8");for(const s of ["data-page=\"ai-home\"","aiHomeDashboard","Currently playing","Next seven nights","Animation library","System health"])if(!h.includes(s))throw Error("Missing AI Home panel "+s);for(const s of ["ai2Master","ai2Curtain","ai2Exterior","ai2Plans","ai2Review","ai2HealthCards","MiniCPM"])if(!j.includes(s))throw Error("Missing AI Home control "+s);if(h.includes("aihStop")||h.includes("aihToggle")||j.includes("aihStop")||j.includes("aihToggle"))throw Error("Old AI Home controls remain");console.log("AI_DEPLOY_UI_VERIFIED AI-only master weekly playback review health")'
+          sudo -n docker exec -e "JH2_AI_BRIDGE_URL=$AI_URL" "$G" node --input-type=module -e 'import {visionModel,preferredPlanningModel,gemmaRequest} from "/app/ai_home_vision_review.mjs";import {createLocalAI} from "/app/local_ai.mjs";const m=createLocalAI({url:process.env.JH2_AI_BRIDGE_URL,model:"hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M",request:gemmaRequest});if(visionModel()!=="hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M"||preferredPlanningModel()!==visionModel()||m.model!==visionModel()||!(await m.status()).ok)process.exit(1);console.log("AI_DEPLOY_RUNTIME_ROUTING_OK hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M")'
+          curl -fsS --max-time 12 "$AI_URL/api/tags" | python3 -c 'import json,sys;d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")=="hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M"),None);assert m;print("AI_DEPLOY_LIVE_TUNNEL_OK hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M")'
+          sudo -n docker exec "$G" node -e 'const fs=require("fs");const h=fs.readFileSync("/app/web/anderson_home.html","utf8");const j=fs.readFileSync("/app/web/ai-home.js","utf8");for(const s of ["data-page=\"ai-home\"","aiHomeDashboard","Currently playing","Next two nights","Animation library","System health"])if(!h.includes(s))throw Error("Missing AI Home panel "+s);for(const s of ["ai2Master","ai2Curtain","ai2Exterior","ai2Plans","ai2Review","ai2HealthCards","SmolVLM2"])if(!j.includes(s))throw Error("Missing AI Home control "+s);if(h.includes("aihStop")||h.includes("aihToggle")||j.includes("aihStop")||j.includes("aihToggle"))throw Error("Old AI Home controls remain");console.log("AI_DEPLOY_UI_VERIFIED AI-only master two-night plan playback review health")'
           sudo -n python3 "$R/library-snapshot.py" "$G" > "$B/library-after.jsonl"
           chmod 600 "$B/library-after.jsonl"
           python3 - "$B/library-before.jsonl" "$B/library-after.jsonl" <<'PY'
