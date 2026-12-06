@@ -22,6 +22,13 @@ new_guard="if(url.protocol!=='http:'||url.hostname!=='"+u.hostname+"'||url.port!
 v=replace(v,old_guard,new_guard,'MiniCPM bridge allowlist')
 v=replace(v,"new URL('http://127.0.0.1:11434/api/generate')","new URL('"+AI_URL+"/api/generate')",'MiniCPM image endpoint')
 save('ai_home_vision_review.mjs',v)
+# Limit nightly planning to two dates; the gateway task lock serializes planning and image review.
+n='ai_home_autonomous.mjs'; s=read(n)
+s=replace(s,'window=contexts.slice(0,7)','window=contexts.slice(0,2)',n+' plan horizon')
+s=replace(s,"status:'Seven-day shows ready'","status:'Two-day plan ready'",n+' status')
+s=replace(s,'cs.slice(0,7).some(c=>c.night===night)','cs.slice(0,2).some(c=>c.night===night)',n+' regeneration horizon')
+s=replace(s,'Select one of the upcoming seven nights','Select one of the upcoming two nights',n+' regeneration message')
+save(n,s)
 # Allow saved still images while retaining the existing animation decoder.
 n='ai_home_autonomous.mjs'; s=read(n)
 s=replace(s,'export function decodeGif40(input,maxFrames=12){','export function decodeGif40(input,maxFrames=12,allowStill=false){',n)
@@ -33,7 +40,10 @@ s=s.replace('gemma4:12b',MODEL)
 pat=r"const primary=\(\)=>createLocalAI\(\{url:process\.env\.JH2_LOCAL_AI_URL\|\|'[^']+',model:preferredPlanningModel\(\),request:gemmaRequest\}\);"
 replacement="const primary=()=>createLocalAI({url:'"+AI_URL+"',model:preferredPlanningModel(),request:gemmaRequest});"
 s=regex_replace(s,pat,replacement,n)
-s=replace(s,'return {tick:async()=>{','return {scan:()=>vision.tick(),tick:async()=>{',n)
+old_tick="return {tick:async()=>{const review=vision.tick().catch(e=>console.error('[AI-HOME-VISION-TICK]',e.message));if(ticking){await review;return;}ticking=true;try{await director.tick();}catch(e){console.error('[AI-HOME-DIRECTOR-TICK]',e.message);}finally{ticking=false;}await review;},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){"
+new_tick="return {scan:async()=>{if(ticking)return;ticking=true;try{await vision.tick()}catch(e){console.error('[AI-HOME-VISION-TICK]',e.message)}finally{ticking=false}},tick:async()=>{if(ticking)return;ticking=true;try{await director.tick()}catch(e){console.error('[AI-HOME-DIRECTOR-TICK]',e.message)}try{await vision.tick()}catch(e){console.error('[AI-HOME-VISION-TICK]',e.message)}finally{ticking=false}},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){"
+s=replace(s,old_tick,new_tick,n+' single-task gateway')
+
 save(n,s)
 n='local_ai.mjs'; s=read(n)
 s=regex_replace(s,r"url=process\.env\.JH2_LOCAL_AI_URL\|\|'[^']+'","url='"+AI_URL+"'",n+' URL')
@@ -59,6 +69,7 @@ i=page.index(start); j=page.index(end,i)
 if j<=i: raise RuntimeError('Invalid AI Home section boundaries')
 section=(repo/'active-ai-home-section.html').read_text().lstrip().rstrip()
 page=page[:i]+section+'\n'+page[j:]
+page=re.sub(r'(?m)^[ \\t]*[.#][^\\r\\n{}]*\\b(?:aihStop|aihToggle)\\b[^\\r\\n{}]*\\{[^{}\\r\\n]*\\}[ \\t]*\\r?\\n?', '', page)
 for token in ('aihStop','aihToggle'):
     at=page.find(token)
     if at>=0:
