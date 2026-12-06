@@ -52,8 +52,10 @@ save(n,s)
 n='local_ai.mjs'; s=read(n)
 if "url='"+AI_URL+"'" not in s:
     s=regex_replace(s,r"url=process\.env\.JH2_LOCAL_AI_URL\|\|'[^']+'","url='"+AI_URL+"'",n+' URL')
-if "model='"+MODEL+"'" not in s:
-    s=regex_replace(s,r"model=process\.env\.JH2_LOCAL_AI_MODEL\|\|'[^']+'","model='"+MODEL+"'",n+' model')
+if "model='"+MODEL+"'" not in s and 'model:"'+MODEL+'"' not in s:
+    pat=r"(model\s*[:=]\s*)(?:process\.env\.JH2_LOCAL_AI_MODEL\s*\|\|\s*)?(['\"])[^'\"\r\n]+\2"
+    s,count=re.subn(pat,lambda m:m.group(1)+m.group(2)+MODEL+m.group(2),s,count=1)
+    if count!=1: raise RuntimeError(n+' model: expected one model default; found '+str(count))
 save(n,s)
 n='server.mjs'; s=read(n)
 if 'import {gemmaRequest as jh2PrimaryInference}' not in s:
