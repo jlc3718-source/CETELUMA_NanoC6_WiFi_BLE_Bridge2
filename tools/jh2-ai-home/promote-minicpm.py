@@ -1,7 +1,7 @@
 import os,pathlib,re,sys
 from urllib.parse import urlsplit
 root=pathlib.Path(sys.argv[1]); repo=pathlib.Path(sys.argv[2])
-MODEL='hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M'
+MODEL='ahmadwaqar/smolvlm2-256m-video:q8_0'
 AI_URL=os.environ.get('JH2_AI_BRIDGE_URL','')
 u=urlsplit(AI_URL)
 if u.scheme!='http' or not u.hostname or not u.port or u.path or u.query or u.fragment:
