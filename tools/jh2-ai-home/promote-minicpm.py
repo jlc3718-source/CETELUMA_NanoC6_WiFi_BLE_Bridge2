@@ -62,11 +62,12 @@ if 'import {gemmaRequest as jh2PrimaryInference}' not in s:
 server_line='const localAI=createLocalAI({url:"'+AI_URL+'",model:"'+MODEL+'",request:jh2PrimaryInference});'
 s=regex_replace(s,r'^const localAI=createLocalAI\([^\n]+\);$',server_line,n)
 # The health panel must query MiniCPM on the private AI host, not web-container loopback.
-old_ps="fetch('http://127.0.0.1:11434/api/ps'"
-new_ps="fetch('"+AI_URL+"/api/ps'"
-if old_ps in s:
+old_ps_urls=('http://127.0.0.1:11434/api/ps','http://localhost:11434/api/ps')
+old_ps=next((x for x in old_ps_urls if x in s),None)
+new_ps=AI_URL+'/api/ps'
+if old_ps:
     s=replace(s,old_ps,new_ps,n+' system-health model process endpoint')
-elif 'path==="/api/system-health"' in s and new_ps not in s:
+elif new_ps not in s and 'path==="/api/system-health"' in s:
     raise RuntimeError('System-health model process probe did not match the deployed source')
 if 'miniCPMLibraryScan' not in s:
     s=replace(s,'scheduleOffGuardTimer.unref?.();',
