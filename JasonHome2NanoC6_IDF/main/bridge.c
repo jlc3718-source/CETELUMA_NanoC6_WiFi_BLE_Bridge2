@@ -121,7 +121,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.22"
+#define NATIVE_FW_VERSION "2.0.23"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -464,8 +464,15 @@ static bool accept_rotated_credentials(const cJSON *credential){
         return false;
     }
     char active[MAX_ENDPOINT]={0};
-    if(jh2_endpoint_get(active,sizeof(active))&&strcmp(active,next_endpoint)){
-        ESP_LOGW(TAG,"Credential rotation endpoint differs from signed discovery; preserving current pairing");
+    if(jh2_endpoint_get(active,sizeof(active))){
+        if(strcmp(active,next_endpoint)){
+            // The signed endpoint file is authoritative. Older server builds
+            // may still return their previous public URL during token rotation.
+            ESP_LOGW(TAG,"Credential rotation returned a stale endpoint; retaining signed discovery");
+            snprintf(next_endpoint,sizeof(next_endpoint),"%s",active);
+        }
+    }else if(strcmp(endpoint,next_endpoint)){
+        ESP_LOGW(TAG,"Credential rotation differs from the saved endpoint before signed discovery; preserving current pairing");
         return false;
     }
     cJSON *secrets=load_json("/littlefs/secrets.json");
@@ -1340,11 +1347,15 @@ static void oracle_task(void *ctx){
             cJSON_Delete(reply);reply=NULL;
         }
         if(!reply){
+            oracle_link_verified=false;
+            oracle_link_status="Oracle sync failed; queued acknowledgments are being retained and retried.";
             vTaskDelay(pdMS_TO_TICKS(retry_ms));
             if(retry_ms<8000)retry_ms*=2;
             continue;
         }
         retry_ms=1000;
+        oracle_link_verified=true;
+        oracle_link_status="Authenticated Nano-to-Oracle sync confirmed.";
         (void)accept_rotated_credentials(cJSON_GetObjectItemCaseSensitive(reply,"credential"));
         clear_sent_ack_batch((size_t)sent);
         committed_notice_cursor=final_notice;
@@ -1423,24 +1434,11 @@ static void oracle_link_task(void *ctx){
     }else if(!load_saved_settings()){
         oracle_link_status="No valid bridge token saved. Use the signed-in Oracle pairing page.";
     }else{
-        oracle_link_status="Verifying bridge ID and token with Oracle...";
-        char active[MAX_ENDPOINT]={0};effective_endpoint(active);
-        cJSON *bootstrap=https_json("/api/curtain-bridge/bootstrap",NULL);
-        const cJSON *valid=bootstrap?cJSON_GetObjectItemCaseSensitive(bootstrap,"ok"):NULL;
-        const cJSON *identity=bootstrap?cJSON_GetObjectItemCaseSensitive(bootstrap,"bridgeId"):NULL;
-        const cJSON *address=bootstrap?cJSON_GetObjectItemCaseSensitive(bootstrap,"endpoint"):NULL;
-        if(cJSON_IsTrue(valid)&&cJSON_IsString(identity)&&identity->valuestring&&
-           strcmp(identity->valuestring,bridge_id)==0&&
-           cJSON_IsString(address)&&address->valuestring&&
-           strcmp(address->valuestring,active)==0){
-            oracle_link_verified=true;
-            oracle_link_status="Bridge verified. Starting Oracle synchronization.";
-            jh2_bridge_start();
-            success=true;
-        }else{
-            oracle_link_status="Oracle authentication failed or bridge identity mismatch. Re-pair through Oracle.";
-        }
-        cJSON_Delete(bootstrap);
+        oracle_link_status="Starting authenticated sync against the signed Oracle endpoint...";
+        jh2_bridge_start();
+        success=bridge_active||bridge_start_requested;
+        if(!success)
+            oracle_link_status="Oracle sync task could not start; check Nano status.";
     }
     if(!success)oracle_link_verified=false;
     oracle_link_busy=false;
