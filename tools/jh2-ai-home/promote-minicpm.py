@@ -69,7 +69,7 @@ i=page.index(start); j=page.index(end,i)
 if j<=i: raise RuntimeError('Invalid AI Home section boundaries')
 section=(repo/'active-ai-home-section.html').read_text().lstrip().rstrip()
 page=page[:i]+section+'\n'+page[j:]
-page=re.sub(r'(?m)^[ \\t]*[.#][^\\r\\n{}]*\\b(?:aihStop|aihToggle)\\b[^\\r\\n{}]*\\{[^{}\\r\\n]*\\}[ \\t]*\\r?\\n?', '', page)
+page=re.sub(r'(?m)^[ \t]*[.#][^\r\n{}]*\b(?:aihStop|aihToggle)\b[^\r\n{}]*\{[^{}\r\n]*\}[ \t]*\r?\n?', '', page)
 for token in ('aihStop','aihToggle'):
     at=page.find(token)
     if at>=0:
