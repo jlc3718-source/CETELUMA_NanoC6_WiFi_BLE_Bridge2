@@ -1,4 +1,4 @@
-name: Inspect public rendered Jason Home 2 website in Chromium
+name: Inspect JH2 system-health handler read-only
 on:
   workflow_dispatch:
 permissions:
@@ -15,12 +15,11 @@ jobs:
       OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
       OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
     steps:
-      - name: Read-only browser inspection of public web UI
+      - name: Read-only deployed health-handler inspection
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install --quiet 'oci==2.191.0' playwright
-          python -m playwright install --with-deps chromium
           python - <<'PY'
           import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time, re
           from cryptography.hazmat.primitives import serialization
@@ -77,6 +76,7 @@ jobs:
                       for line in inspect.stdout.splitlines(): log(line)
                   else:
                       log("SERVER_HEALTH_SOURCE_UNAVAILABLE")
+                  return
                   with sync_playwright() as p:
                       browser=p.chromium.launch(headless=True)
                       context=browser.new_context(ignore_https_errors=True,viewport={"width":412,"height":850},is_mobile=True,has_touch=True)
