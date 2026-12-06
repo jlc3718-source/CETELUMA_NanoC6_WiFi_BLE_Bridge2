@@ -1,11 +1,10 @@
 /*
- * Jason Home 2 native ESP-IDF diagnostic: Bluetooth-only, READ-ONLY.
- * One dedicated ESP32-C6 NimBLE central, no Wi-Fi/Oracle/Eufy/flash changes.
+ * Jason Home 2 native ESP-IDF NanoC6 runtime candidate.
+ * Includes Wi-Fi recovery, native BLE and authenticated Oracle sync.
  * Manufacturer-observed request sequence: 205, 167, 2904.
  *
- * This image is an engineering probe, NOT a drop-in replacement for the
- * working Jason Home 2 runtime. Never install on the production Nano
- * until the Oracle transport has been migrated and accepted.
+ * Keep this build prerelease until physical command ACK and playback
+ * acceptance are complete on the production Nano.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -135,7 +134,7 @@ static void failsafe_confirm_after_60s(void){
         persistent_crash_streak=0;
     }
     failsafe_confirmed=true;
-    ESP_LOGW(TAG,"2.0.22 runtime health confirmed after 60 seconds; A/B recovery retained");
+    ESP_LOGW(TAG,"2.0.23 runtime health confirmed after 60 seconds; A/B recovery retained");
 }
 
 static const char TARGET[]="DN5E58";
