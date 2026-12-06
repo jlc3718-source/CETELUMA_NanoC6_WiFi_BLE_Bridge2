@@ -89,7 +89,7 @@ function renderExterior(s){
 }
 function renderPlans(s){
  const host=by('ai2Plans');if(!host)return;
- const days=(s.calendar||[]).slice(0,7),planNights=new Set(days.slice(0,2).map(x=>x.night)),plans=(s.plans||[]).filter(x=>planNights.has(x.night));
+ const days=(s.calendar||[]).slice(0,2),planNights=new Set(days.slice(0,2).map(x=>x.night)),plans=(s.plans||[]).filter(x=>planNights.has(x.night));
  const key=JSON.stringify([days,plans.map(p=>[p.night,p.theme,p.effect,p.pattern,p.speed,p.artwork,p.artSource,p.colors,p.layout,p.animationPreview?.length,p.visionLabels]),s.regenerate]);
  if(key===lastPlans&&host.childNodes.length)return;
  lastPlans=key;host.replaceChildren();
@@ -125,7 +125,7 @@ function renderReview(v){
  const items=v.items||[],key=JSON.stringify(items.map(a=>[a.sha,a.label,a.holiday,a.confidence,a.reanalyzing,a.preview?.length,a.source,a.originalName]));
  if(key===lastReview&&host.childNodes.length)return;
  lastReview=key;host.replaceChildren();
- if(!items.length){host.append(make('p','ai2Sub','No animation labels are waiting for review. MiniCPM continues processing the library automatically.'));return}
+ if(!items.length){host.append(make('p','ai2Sub','No animation labels are waiting for review. SmolVLM2 256M processes one image at a time.'));return}
  let cardBusy=false;
  for(const a of items){
   const card=make('article','ai2ReviewCard'),top=make('div','ai2MediaRow'),copy=make('div','ai2Copy');
@@ -151,7 +151,7 @@ function renderReview(v){
 }
 function render(s){
  state=s;setMaster(s);
- const model=by('ai2Model');put(model,(s.modelReady?'Online · ':'Unavailable · ')+(s.model||'MiniCPM'));
+ const model=by('ai2Model'),modelName=s.model||'SmolVLM2 256M',displayModel=modelName.startsWith('hf.co/ggml-org/SmolVLM2-256M')?'SmolVLM2 256M · Q4_K_M':modelName;put(model,(s.modelReady?'Online · ':'Unavailable · ')+displayModel);
  put(by('ai2Progress'),!s.authorityReady?'Waiting for original lighting scheduler':!s.authoritySynced?'Synchronizing AI control':s.lastError?'Retrying automatically · '+s.lastError:s.planning?'Preparing the next shows…':s.status||'Planning continues in the background');
  renderCurtain(s);renderExterior(s);renderPlans(s);renderReview(s.vision||{});
 }
@@ -211,7 +211,7 @@ async function refreshHealth(){
  }catch(e){host.replaceChildren(make('p','ai2Sub','Status refresh failed · '+e.message));put(updated,'Last successful update · '+(healthData?.at?new Date(healthData.at).toLocaleTimeString():'none'))}
  finally{healthBusy=false;if(button)button.disabled=false}
 }
-function safelyModel(){return state?.model||'MiniCPM'}
+function safelyModel(){return state?.model||'SmolVLM2 256M'}
 function init(){
  const root=by('aiHomeDashboard');if(!root||!by('ai2Master'))return;
  by('ai2Master').addEventListener('click',()=>{if(typeof state?.enabled==='boolean')void perform('enable',{enabled:!state.enabled})});
