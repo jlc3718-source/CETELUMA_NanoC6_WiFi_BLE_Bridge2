@@ -31,6 +31,8 @@ CONFIG_LOG_MAXIMUM_LEVEL_WARN=y
 # Feature parity: power/brightness/effects/streams/sequence commands active.
 # Destructive 2909 and file upload remain separately guarded.
 CONFIG_JH2_NATIVE_READONLY_ACCEPTANCE=n
+CONFIG_JH2_NATIVE_ENABLE_ORACLE=y
+CONFIG_JH2_NATIVE_BROWSER_OTA_COMPAT=y
 
 # Bootloader rejects unconfirmed updates and selects previous valid runtime.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
