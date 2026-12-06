@@ -106,7 +106,7 @@ jobs:
            }catch{try{db?.close()}catch{}}
           }
           if(!found)console.log('JH2_STATE_READONLY '+JSON.stringify({error:'matching database not found',candidateCount:paths.size}));
-'''
+                  '''
                   audit=subprocess.run(cmd+["sudo -n docker exec -i jason-home-2-web node --input-type=module"],input=db_code,capture_output=True,text=True,timeout=45)
                   if audit.returncode:
                       log("JH2_STATE_READONLY_FAILED "+str(audit.returncode))
