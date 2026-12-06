@@ -1,10 +1,24 @@
-# Jason Home 2 — native ESP-IDF migration (ESP32-C6)
+# Jason Home 2 NanoC6 — native ESP-IDF candidate
 
-## Phase 1: controller-inventory acceptance probe
+## 2.0.23 bridge-recovery candidate
 
-This folder is a **new, isolated native Espressif ESP-IDF 5.5.1 project**.
-It is intentionally not integrated into the existing Arduino + Oracle runtime and
-**must not replace firmware 1.1.27 on the production NanoC6 yet**.
+This branch rebuilds the Nano runtime with the authenticated Oracle bridge enabled.
+The signed endpoint manifest selects the canonical server base
+`https://141.148.12.165/jason-home-2`.
+
+The Nano starts its authenticated `POST /api/curtain-bridge/sync` loop after home
+Wi-Fi and saved bridge credentials are available. It does not call
+`/api/curtain-bridge/bootstrap`; that route is absent from the current Jason
+Home 2 server source. The status changes to verified only after the sync route
+returns valid JSON, and queued acknowledgments remain queued when sync fails.
+A stale endpoint returned during credential rotation is replaced by the signed
+endpoint from discovery.
+
+This is a prerelease candidate. Its build does not change the OTA channel and
+does not flash a Nano. Physical command-acknowledgment and playback acceptance
+are still required before activating it on the production device.
+
+## BLE behavior retained from the native migration
 
 The user-proven reference is the phone's original Bluetooth HCI capture:
 DN5E58, MTU 512, SmartDawn custom service
@@ -12,69 +26,24 @@ DN5E58, MTU 512, SmartDawn custom service
 `01020074-1972-1925-3022-077119514e44`, notification
 `01010074-1972-1925-3022-077119514e44`; read requests
 `205 → 167 → 2904`; five native effect-list replies with
-`20+20+20+20+8 = 88` entries. Earlier Nano releases
-1.1.24/1.1.26 lost replies 34 and 35; 1.1.27 saw only the final
-eight entries in the controlled physical test. These results were
-observed on different reads and cannot be taken as permanent
-controller loss.
+`20+20+20+20+8 = 88` entries.
 
-### Implemented
+The runtime preserves existing NVS and LittleFS credentials and does not erase
+or format saved data. Wi-Fi recovery remains available even if BLE or Oracle
+transport fails. Signed A/B firmware updates remain manually activated.
 
-- Bare ESP-IDF 5.5.1 C NimBLE GATT central, no Arduino dependency.
-- Active scan for DN5E58, negotiate ATT MTU 517 (accept peer's actual
-  negotiated value), discover service/characteristic/CCCD, subscribe.
-- Read-only exact native 205, 167, 2904 request sequence, with
-  GATT write acknowledgments and all raw notification lengths logged.
-- Allocation-free, bounded EffectList field parser, including effect
-  ID 0 and duplicate handling.
-- Five-batch host test (all 88 effects) and ESP32-C6 build-only CI.
-- Configured 544-byte host MSYS-2 receive blocks, while the HCI
-  transport fragments stay managed by the ESP-IDF stack.
-- No controller erase (2909), file transfer (2930), or playback commands.
-- Does **not** erase NVS even on initialization failure.
-- No Wi-Fi or Oracle credential handling in this diagnostic.
-- No automatic OTA, firmware deployment, or production source changes.
+## Acceptance before OTA activation
 
-### Acceptance gates (before any replacement on the production board)
+1. Confirm stable BLE connection and all 88 distinct catalog IDs on the Nano.
+2. Confirm an authenticated sync reaches the server and an applied GATT command
+   returns to the server as an acknowledgment.
+3. Confirm curtain animation streaming and playback behavior on the physical
+   ESP32-C6.
+4. Preserve the current verified restore path until those checks pass.
 
-1. ESP32-C6 native build and parser tests succeed.
-2. On a separate test NanoC6 or during a clearly controlled
-   maintenance window with restoration available, observe five complete
-   native 2904 notifications, **88 distinct IDs from 0 to 87**, and
-   stable BLE link. Repeat at least three reads after cold reconnect.
-3. Add the authenticated Oracle outbound bridge and credential migration,
-   Wi-Fi connectivity, live animation streaming, command ACK queue, manual
-   firmware recovery, and Eufy/scheduler isolation. All must pass regression
-   tests before production installation.
-4. Retain firmware 1.1.27 and its verified full restore path until the
-   IDF-based runtime is functionally equivalent.
+## Build
 
-### Build
-
-Through the repository GitHub Actions workflow
-`.github/workflows/jh2-idf-native-ble-probe.yml`. For local developers
-with ESP-IDF 5.5.1 installed:
-
-```bash
-cd JasonHome2NanoC6_IDF
-idf.py set-target esp32c6
-idf.py build
-```
-
-The artifact `jh2_native_ble_probe.bin` is a **build-only laboratory
-probe**, not an OTA image to install on the user's active Jason Home 2.
-It has no Oracle communication or scheduling, so flashing it onto the
-production Nano would intentionally interrupt current services.
-
-### Migration design
-
-Keep unchanged: existing Android APK, Oracle Node.js application,
-event scheduling, Eufy authentication, image/GIF processing and
-controller factory effects.
-
-Replace incrementally: Arduino/NimBLE client → native ESP-IDF BLE
-central → measured native notification capture → authenticated outbound
-Oracle command relay → verified update/recovery mechanism. Preserve
-the current 4 MB flash layout and saved settings in the final
-runtime migration. The probe uses a separate build configuration and
-**does not assert compatibility with the old Arduino updater**.
+The candidate is built by
+`.github/workflows/jh2-nano-223-build-bridge-recovery.yml` with ESP-IDF 5.5.1
+for ESP32-C6. The workflow creates a signed prerelease package only; it leaves
+`jh2-nanoc6-ota/latest.json` unchanged.
