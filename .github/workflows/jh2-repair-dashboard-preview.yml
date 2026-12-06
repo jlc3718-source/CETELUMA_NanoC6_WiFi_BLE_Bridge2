@@ -1,0 +1,79 @@
+name: JH2 guarded dashboard preview preservation
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-repair-dashboard-preview.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Preserve selected dashboard preview during status polling
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          R="$(ssh "${OPT[@]}" "$HOST" 'umask 077; mktemp -d /var/backups/jh2-ai-home/preview-repair.XXXXXXXX')"
+          case "$R" in /var/backups/jh2-ai-home/preview-repair.*) ;; *) exit 1;; esac
+          ssh "${OPT[@]}" "$HOST" bash -s -- "$R" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          R="$1"; G=jason-home-2-web; F=/app/web/anderson_home.html
+          sudo -n docker cp "$G:$F" "$R/backup.html"
+          sudo -n chown "$(id -u):$(id -g)" "$R/backup.html"
+          OLD="$(sha256sum "$R/backup.html" | cut -d' ' -f1)"
+          test "$OLD" = "$(sudo -n docker exec "$G" sha256sum "$F" | cut -d' ' -f1)"
+          python3 - "$R" <<'PY'
+          import pathlib,sys,re
+          r=pathlib.Path(sys.argv[1]);s=(r/'backup.html').read_text()
+          def edit(a,b):
+              global s
+              if s.count(a)!=1:raise RuntimeError('Unexpected dashboard source anchor')
+              s=s.replace(a,b,1)
+          edit('function setRunning(e,t,n,p=null){running=', 'let jh2PreviewSelected=false,jh2ApplyingLiveState=false;\nfunction setRunning(e,t,n,p=null){running=')
+          edit('running={name:e,colors:[...t],effect:n,pattern:p||null},preview={name:e,colors:[...t],effect:n,pattern:p||null};window.craumerPreviewColors=running.colors.map(namedHouseColor)', 'running={name:e,colors:[...t],effect:n,pattern:p||null};if(!jh2ApplyingLiveState)jh2PreviewSelected=false;if(!jh2PreviewSelected)preview={name:e,colors:[...t],effect:n,pattern:p||null};window.craumerPreviewColors=(jh2PreviewSelected?preview:running).colors.map(namedHouseColor)')
+          edit('function setPreview(e,t,n,p=null){preview={name:e,colors:[...t],effect:n,pattern:p||null};kickAnimation()}', 'function setPreview(e,t,n,p=null){jh2PreviewSelected=true;preview={name:e,colors:[...t],effect:n,pattern:p||null};window.craumerPreviewColors=preview.colors.map(namedHouseColor).filter(c=>/^#[0-9a-f]{6}$/i.test(c));window.dispatchEvent(new Event("craumer-preview-colors"));kickAnimation()}')
+          edit('function applyState(e){if(!e)return;', 'function applyState(e){if(!e)return;const previous=jh2ApplyingLiveState;jh2ApplyingLiveState=true;try{return jh2ApplyState(e)}finally{jh2ApplyingLiveState=previous}}function jh2ApplyState(e){if(!e)return;')
+          # Explicit resume returns the preview to the current live scene; no new device action.
+          edit('post("/api/resume",{}).then(e=>{applyState(e),status("Automatic schedule resumed.")}', 'post("/api/resume",{}).then(e=>{jh2PreviewSelected=false;applyState(e),status("Automatic schedule resumed.")}')
+          (r/'staged.html').write_text(s)
+          scripts=re.findall(r'<script\b[^>]*>(.*?)</script\s*>',s,re.S|re.I)
+          for i,script in enumerate(scripts):
+              if script.strip():(r/f'inline-{i}.js').write_text(script)
+          print('JH2_PREVIEW_PATCH_STAGED')
+          PY
+          for p in "$R"/inline-*.js; do sudo -n docker exec -i "$G" node --check < "$p"; done
+          NEW="$(sha256sum "$R/staged.html" | cut -d' ' -f1)"
+          test "$OLD" = "$(sudo -n docker exec "$G" sha256sum "$F" | cut -d' ' -f1)"
+          success=0
+          rollback(){ if [ "$success" = 0 ]; then sudo -n docker cp "$R/backup.html" "$G:$F"; sudo -n docker exec -u 0 "$G" chmod 644 "$F"; echo JH2_PREVIEW_ROLLED_BACK; fi; }
+          trap rollback EXIT
+          sudo -n docker cp "$R/staged.html" "$G:$F"
+          sudo -n docker exec -u 0 "$G" chmod 644 "$F"
+          test "$NEW" = "$(sudo -n docker exec "$G" sha256sum "$F" | cut -d' ' -f1)"
+          sudo -n docker exec "$G" node -e 'fetch("http://127.0.0.1:8081/",{headers:{authorization:"Bearer "+process.env.JH2_UPSTREAM_TOKEN},signal:AbortSignal.timeout(15000)}).then(async r=>{const t=await r.text();if(!r.ok||!t.includes("jh2PreviewSelected")||!t.includes("jh2ApplyState"))throw Error("Dashboard repair not served");console.log("JH2_PREVIEW_SERVED_OK")}).catch(e=>{console.error(e.message);process.exit(1)})'
+          success=1
+          trap - EXIT
+          echo "JH2_PREVIEW_DEPLOYED $R"
+          REMOTE
