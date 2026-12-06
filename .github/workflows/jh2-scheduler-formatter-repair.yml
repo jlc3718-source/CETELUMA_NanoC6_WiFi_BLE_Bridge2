@@ -12,7 +12,7 @@ concurrency:
 jobs:
   repair:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 15
     env:
       JH2_WEB_HOST: "141.148.12.165"
       JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
@@ -64,6 +64,7 @@ jobs:
               sudo -n docker cp "$R/original.js" "$C:$F"
               sudo -n docker exec -u 0 "$C" chmod 644 "$F"
               sudo -n docker restart -t 15 "$C" >/dev/null
+              sudo -n docker restart -t 15 "$G" >/dev/null
               echo JH2_SCHEDULER_CACHE_ROLLED_BACK
             fi
             sudo -n docker exec "$C" rm -rf -- "$T"
@@ -98,6 +99,22 @@ jobs:
           test "$NEW" = "$(sudo -n docker exec "$C" sha256sum "$F" | cut -d' ' -f1)"
           sudo -n docker restart -t 15 "$C" >/dev/null
           echo JH2_CORE_RESTARTED_WITH_CACHE
+          sudo -n docker exec -i "$C" node --input-type=module - <<'OWN'
+          for(let i=0;i<14;i++){
+            const t=Date.now();
+            try{const r=await fetch('http://127.0.0.1:8080/api/health',{signal:AbortSignal.timeout(5000)});const j=await r.json();console.log('JH2_CORE_OWN_HEALTH '+JSON.stringify({attempt:i+1,http:r.status,ms:Date.now()-t,ok:j.ok}));if(r.ok)process.exit(0)}
+            catch(e){console.log('JH2_CORE_OWN_HEALTH '+JSON.stringify({attempt:i+1,ms:Date.now()-t,error:e.cause?.code||e.message}))}
+            await new Promise(r=>setTimeout(r,2500));
+          }
+          process.exit(1)
+          OWN
+          CORE_NS="$(sudo -n docker exec "$C" readlink /proc/self/ns/net)"
+          GATEWAY_NS="$(sudo -n docker exec "$G" readlink /proc/self/ns/net)"
+          if [ "$CORE_NS" != "$GATEWAY_NS" ] || ! sudo -n docker exec "$G" node -e 'fetch("http://127.0.0.1:8080/api/health",{signal:AbortSignal.timeout(5000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))'; then
+            sudo -n docker restart -t 15 "$G" >/dev/null
+            echo JH2_GATEWAY_REATTACHED_AFTER_CORE_RESTART
+          fi
+          test "$(sudo -n docker exec "$C" readlink /proc/self/ns/net)" = "$(sudo -n docker exec "$G" readlink /proc/self/ns/net)"
           sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
           const base='http://127.0.0.1:8080',gateway='http://127.0.0.1:8081',auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
           const sleep=ms=>new Promise(r=>setTimeout(r,ms));
