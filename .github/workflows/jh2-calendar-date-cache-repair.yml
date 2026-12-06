@@ -171,7 +171,13 @@ jobs:
           let healthy=false;for(let i=0;i<5&&!healthy;i++){healthy=await probe('core health',base+'/api/health');if(!healthy)await sleep(2000)}
           if(!healthy)throw Error('Core HTTP health remained unavailable');
           for(const [name,path] of [['core status','/api/status'],['core calendar','/api/calendar']])if(!await probe(name,base+path))throw Error(name+' failed');
-          for(const [name,path] of [['dashboard state','/api/state'],['night calendar','/api/night-calendar?year=2026&month=12'],['curtain','/api/curtain/status']])if(!await probe(name,gateway+path))throw Error(name+' failed');
+          let gatewayReady=false;
+          for(let i=0;i<12&&!gatewayReady;i++){gatewayReady=await probe('gateway readiness',gateway+'/api/health');if(!gatewayReady)await sleep(2500);}
+          if(!gatewayReady)throw Error('Gateway did not become healthy after restart');
+          for(const [name,path] of [['dashboard state','/api/state'],['night calendar','/api/night-calendar?year=2026&month=12'],['curtain','/api/curtain/status']]){
+            let ok=false;for(let i=0;i<3&&!ok;i++){ok=await probe(name,gateway+path);if(!ok)await sleep(2500);}
+            if(!ok)throw Error(name+' failed after gateway warm-up');
+          }
           await probe('AI status',gateway+'/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
           NODE
           success=1
