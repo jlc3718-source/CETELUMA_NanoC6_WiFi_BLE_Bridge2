@@ -4,7 +4,7 @@ const by=id=>document.getElementById(id);
 const put=(el,value)=>{if(el)el.textContent=String(value??'')};
 const make=(tag,cls,value)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(value!==undefined)put(n,value);return n};
 const page=()=>document.querySelector('.page[data-page="ai-home"]');
-let state=null,busy=false,loading=false,lastCurtain='',lastExterior='',lastPlans='',lastReview='',healthBusy=false,healthData=null;
+let state=null,busy=false,loading=false,lastCurtain='',lastExterior='',lastPlans='',lastReview='',healthBusy=false,healthData=null,mutationEpoch=0,reviewEditing=false;
 async function api(op,input={}){
  const r=await fetch('./api/ai-home',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',cache:'no-store',body:JSON.stringify({op,input})});
  const j=await r.json();if(!r.ok||j.error)throw Error(j.error||'AI Home is unavailable');return j;
@@ -119,7 +119,7 @@ function renderPlans(s){
  if(!days.length)host.append(make('p','ai2Sub','Loading the next two scheduled nights…'));
 }
 function renderReview(v){
- const host=by('ai2Review'),stats=by('ai2VisionStats');if(!host||!v)return;
+ const host=by('ai2Review'),stats=by('ai2VisionStats');if(!host||!v||reviewEditing)return;
  const scanned=v.scanned??v.analyzed??0,total=v.total??0,visual=v.visionAnalyzed??v.gemmaAnalyzed??0,waiting=v.awaitingVision??Math.max(0,total-scanned);
  put(stats,'Library scan · '+scanned+' / '+total+' processed · '+visual+' visually analyzed · '+waiting+' awaiting AI · '+(v.automatic||0)+' automatic · '+(v.confirmed||0)+' confirmed · '+(v.pending||0)+' need review'+(v.busy?' · analyzing an animation':'')+(v.lastError?' · '+v.lastError:''));
  const items=v.items||[],key=JSON.stringify(items.map(a=>[a.sha,a.label,a.holiday,a.confidence,a.reanalyzing,a.preview?.length,a.source,a.originalName]));
@@ -141,9 +141,10 @@ function renderReview(v){
   const actions=make('div','ai2Actions');
   const buttons=[];
   const button=(title,fn)=>{const b=make('button','ai2Button',title);b.type='button';b.addEventListener('click',fn);buttons.push(b);actions.append(b);return b};
-  const send=async(action,extra={})=>{if(cardBusy)return;cardBusy=true;for(const b of buttons)b.disabled=true;try{render(await api('vision-review',{sha:a.sha,action,...extra}))}catch(e){put(stats,e.message);for(const b of buttons)b.disabled=false}finally{cardBusy=false}};
+  const send=async(action,extra={})=>{if(cardBusy||busy)return;cardBusy=true;busy=true;mutationEpoch++;for(const b of buttons)b.disabled=true;try{const fresh=await api('vision-review',{sha:a.sha,action,...extra});reviewEditing=false;lastReview='';render(fresh)}catch(e){put(stats,e.message);for(const b of buttons)b.disabled=false}finally{cardBusy=false;busy=false;if(state)setMaster(state);void refresh()}};
   button('Confirm',()=>send('confirm'));
-  const edit=button('Correct',()=>{if(fields.hidden){fields.hidden=false;edit.textContent='Save correction';label.focus();return}void send('correct',{label:label.value,holiday:holiday.value})});
+  const edit=button('Correct',()=>{if(fields.hidden){if(reviewEditing)return;reviewEditing=true;fields.hidden=false;edit.textContent='Save correction';label.focus();return}void send('correct',{label:label.value,holiday:holiday.value})});
+  button('Cancel correction',()=>{if(!fields.hidden&&!cardBusy){reviewEditing=false;fields.hidden=true;edit.textContent='Correct';lastReview='';if(state)renderReview(state.vision||{});void refresh()}});
   button(a.reanalyzing?'Reanalysis queued':'Reanalyze',()=>send('reanalyze')).disabled=!!a.reanalyzing;
   button('Reject',()=>send('reject'));
   card.append(actions);host.append(card);
@@ -157,13 +158,13 @@ function render(s){
 }
 async function refresh(){
  if(loading||busy||!page()?.classList.contains('active'))return;
- loading=true;try{const s=await api('status');if(!busy)render(s)}catch(e){put(by('ai2Progress'),e.message)}finally{loading=false}
+ const epoch=mutationEpoch;loading=true;try{const s=await api('status');if(!busy&&epoch===mutationEpoch)render(s)}catch(e){if(!busy&&epoch===mutationEpoch)put(by('ai2Progress'),e.message)}finally{loading=false;if(epoch!==mutationEpoch&&!busy)void refresh()}
 }
 async function perform(op,input){
- if(busy)return;busy=true;setMaster(state);
+ if(busy)return;busy=true;mutationEpoch++;setMaster(state);
  put(by('ai2Progress'),op==='regenerate'?'Asking AI to replace the plan for '+input.night+'…':input?.enabled?'Enabling exclusive AI control…':'Restoring original Jason Home 2 control…');
  try{render(await api(op,input))}catch(e){put(by('ai2Progress'),e.message)}
- finally{busy=false;if(state)render(state);void refresh()}
+ finally{busy=false;if(state)setMaster(state);void refresh()}
 }
 const bytes=v=>Number.isFinite(Number(v))?(Number(v)>=1073741824?(Number(v)/1073741824).toFixed(2)+' GiB':Number(v)>=1048576?(Number(v)/1048576).toFixed(1)+' MiB':(Number(v)/1024).toFixed(1)+' KiB'):'Not reported';
 const duration=v=>{if(!Number.isFinite(Number(v)))return 'Not reported';let n=Math.max(0,Math.floor(Number(v)));return Math.floor(n/86400)+'d '+Math.floor(n%86400/3600)+'h '+Math.floor(n%3600/60)+'m'};
