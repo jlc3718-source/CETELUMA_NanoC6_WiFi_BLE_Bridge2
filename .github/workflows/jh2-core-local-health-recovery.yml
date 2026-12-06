@@ -38,20 +38,26 @@ jobs:
           set -euo pipefail
           G=jason-home-2-web
           C=jason-home
-          health(){
-            sudo -n docker exec "$1" node -e 'const p=process.argv[1];fetch("http://127.0.0.1:"+p+"/api/health",{signal:AbortSignal.timeout(5000)}).then(r=>{console.log(r.status);if(!r.ok)process.exitCode=1}).catch(()=>{console.log("timeout");process.exitCode=1})' "$2"
+          sudo -n docker exec -i "$C" node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          import net from 'node:net';
+          for(const f of ['/proc/net/tcp','/proc/net/tcp6']){
+            const rows=fs.readFileSync(f,'utf8').trim().split('\n').slice(1).map(l=>l.trim().split(/\s+/)).filter(v=>v[3]==='0A');
+            console.log('JH2_LISTEN '+JSON.stringify({file:f,ports:rows.map(v=>({port:parseInt(v[1].split(':').pop(),16),local:v[1].split(':')[0],queue:v[4]}))}));
           }
-          sudo -n docker inspect --format 'JH2_NETWORK {{.Name}} {{.HostConfig.NetworkMode}} pid={{.State.Pid}}' "$C" "$G"
-          for c in "$C" "$G"; do
-            sudo -n docker exec "$c" readlink /proc/self/ns/net
-            sudo -n docker exec "$c" node -e 'const now=Date.now();fetch("http://127.0.0.1:8080/api/health",{signal:AbortSignal.timeout(7000)}).then(r=>console.log("JH2_LOOPBACK_HEALTH",r.status,Date.now()-now)).catch(e=>console.log("JH2_LOOPBACK_HEALTH",e.message,e.cause?.code||"",Date.now()-now))'
-          done
-          sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
-          const base=new URL(process.env.JH2_UPSTREAM_URL);
-          console.log('JH2_UPSTREAM_ROUTE '+JSON.stringify({protocol:base.protocol,loopback:['127.0.0.1','localhost','::1'].includes(base.hostname),port:base.port||'(default)',hasPath:base.pathname!=='/'}));
-          const auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
-          async function test(name,url){const t=Date.now();try{const r=await fetch(url,{headers:auth,signal:AbortSignal.timeout(8000)});const j=await r.json();console.log('JH2_NETWORK_PROBE '+JSON.stringify({name,http:r.status,ms:Date.now()-t,ok:j.ok}));}catch(e){console.log('JH2_NETWORK_PROBE '+JSON.stringify({name,ms:Date.now()-t,error:e.message,cause:e.cause?.code}));}}
-          await Promise.all([test('core configured health',new URL('/api/health',base)),test('core local health','http://127.0.0.1:8080/api/health'),test('core local status','http://127.0.0.1:8080/api/status'),test('core local calendar','http://127.0.0.1:8080/api/calendar')]);
+          for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
+            try{const name=fs.readFileSync('/proc/'+pid+'/comm','utf8').trim();if(!/node|npm|sh|tini/i.test(name))continue;const status=fs.readFileSync('/proc/'+pid+'/status','utf8').split('\n').filter(x=>/^(?:State|Threads|VmRSS):/.test(x));console.log('JH2_PROCESS '+JSON.stringify({pid,name,status}));}catch{}
+          }
+          const hosts=['127.0.0.1','::1'];
+          for(const host of hosts){
+            await new Promise(resolve=>{const start=Date.now();const socket=net.createConnection({host,port:8080});let connected=false;const finish=(out)=>{console.log('JH2_TCP '+JSON.stringify({host,connected,ms:Date.now()-start,...out}));socket.destroy();resolve()};socket.setTimeout(5000);socket.once('connect',()=>{connected=true;socket.write('GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n')});socket.once('data',b=>finish({statusLine:b.toString().split('\r\n')[0]}));socket.once('timeout',()=>finish({timeout:true}));socket.once('error',e=>finish({error:e.code}));});
+          }
           NODE
-          echo JH2_NETWORK_PROBE_COMPLETE
+          sudo -n docker logs --since 12m "$C" 2>&1 | python3 -c 'import sys,collections,re; c=collections.Counter();lines=0
+          for s in sys.stdin:
+              lines+=1
+              for k,p in {"sqlite_locked":r"SQLITE_(BUSY|LOCKED)|database is locked","oom":r"out of memory|heap limit","bind_error":r"EADDRINUSE|EADDRNOTAVAIL","network_error":r"ETIMEDOUT|ECONNREFUSED|ENETUNREACH","login_error":r"100028|login failed","uncaught":r"uncaught|unhandled","listening":r"listening|server started","scheduler":r"reconcile|scheduler","exception":r"Error:|Exception"}.items():
+                  if re.search(p,s,re.I):c[k]+=1
+          print("JH2_CORE_LOG_COUNTS",lines,dict(c))'
+          echo JH2_CORE_LISTENER_DIAGNOSTICS_COMPLETE
           REMOTE
