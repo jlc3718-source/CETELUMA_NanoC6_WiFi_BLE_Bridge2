@@ -13,7 +13,7 @@
 #include "esp_bt.h"
 #include "nvs.h"
 #include "native_ble.h"
-#include "eufy_ble.h"
+
 #include "native_slot_guard.h"
 #include "signed_ota.h"
 #include "asset_stream.h"
@@ -56,6 +56,7 @@ static volatile bool firmware_auto_update_loaded=false;
 // Read the persisted NVS value even before Oracle is linked; the local
 // settings page must not show a false default and clear a saved checkbox.
 bool jh2_bridge_auto_update_enabled(void){
+    if(firmware_auto_update_loaded)return firmware_auto_update;
     nvs_handle_t n;
     uint8_t enabled=firmware_auto_update?1:0;
     if(nvs_open("jh2-fwcfg",NVS_READONLY,&n)==ESP_OK){
@@ -118,7 +119,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.24"
+#define NATIVE_FW_VERSION "2.0.25"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -522,6 +523,7 @@ static bool wifi_setup(void){
 // task uses this handle; all firmware/recovery/bootstrap calls retain independent
 // HTTP clients. Holding one handle keeps TCP/TLS alive between 1.1 s syncs,
 // eliminating repeated handshakes. No binary asset/SmartDawn BLE changes.
+static uint32_t sync_latency_ms=0;
 static cJSON *https_json_sync(const char *request_text){
     if(!request_text)return NULL;
     static esp_http_client_handle_t sync_http=NULL;
@@ -560,6 +562,7 @@ static cJSON *https_json_sync(const char *request_text){
     esp_http_client_set_post_field(sync_http,request_text,(int)strlen(request_text));
     const int64_t start_us=esp_timer_get_time();
     esp_err_t rc=esp_http_client_perform(sync_http);
+    sync_latency_ms=(uint32_t)((esp_timer_get_time()-start_us)/1000);
     int code=esp_http_client_get_status_code(sync_http);
     cJSON *result=NULL;
     if(rc==ESP_OK&&code==200&&!response.exceeded&&response.data&&response.len)
@@ -957,98 +960,8 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         append_ack(current,good?"applied":"failed",good?
             "Controller completed continuous native RAM upload; catalog verification required":
             (error?error:"Native RAM upload failed"),good);
-    }else if(strcmp(action->valuestring,"eufyBleScan")==0){
-        char message[110]={0};
-        const bool complete=jh2_eufy_ble_rescan(message,sizeof(message));
-        append_ack(current,complete?"applied":"failed",message,false);
-    }else if(strcmp(action->valuestring,"eufyBle")==0){
-        /* The Wi-Fi-first Oracle router delivers credentials only in the
-         * authenticated Nano poll. Never print or return identity or frames.
-         * The Nano now requires actual encrypted Eufy state readback. */
-        const cJSON *name=cJSON_GetObjectItemCaseSensitive(payload,"name");
-        const cJSON *mac=cJSON_GetObjectItemCaseSensitive(payload,"mac");
-        const cJSON *serial=cJSON_GetObjectItemCaseSensitive(payload,"serial");
-        const cJSON *account=cJSON_GetObjectItemCaseSensitive(payload,"accountId");
-        const cJSON *operation=cJSON_GetObjectItemCaseSensitive(payload,"operation");
-        const cJSON *on=cJSON_GetObjectItemCaseSensitive(payload,"on");
-        const cJSON *value=cJSON_GetObjectItemCaseSensitive(payload,"value");
-        const cJSON *rgb=cJSON_GetObjectItemCaseSensitive(payload,"rgb");
-        const cJSON *effect=cJSON_GetObjectItemCaseSensitive(payload,"effectId");
-        const cJSON *speed=cJSON_GetObjectItemCaseSensitive(payload,"speed");
-        const cJSON *tail=cJSON_GetObjectItemCaseSensitive(payload,"tailHex");
-        const cJSON *cloud=cJSON_GetObjectItemCaseSensitive(payload,"lightId");
-        const bool valid=cJSON_IsString(name)&&cJSON_IsString(mac)&&
-            cJSON_IsString(serial)&&cJSON_IsString(account)&&
-            cJSON_IsString(operation)&&name->valuestring&&mac->valuestring&&
-            serial->valuestring&&account->valuestring&&operation->valuestring;
-        eufy_ble_request request={0};
-        uint8_t preset_bytes[191]={0};
-        if(valid){
-            request.name=name->valuestring;request.mac=mac->valuestring;
-            request.serial=serial->valuestring;request.account_id=account->valuestring;
-            if(!strcmp(operation->valuestring,"probe")){
-                request.operation=EUFY_BLE_PROBE;
-            }else if(!strcmp(operation->valuestring,"power")&&cJSON_IsBool(on)){
-                request.operation=EUFY_BLE_POWER;request.on=cJSON_IsTrue(on);
-            }else if(!strcmp(operation->valuestring,"brightness")&&cJSON_IsNumber(value)&&
-                     value->valueint>=0&&value->valueint<=100){
-                request.operation=EUFY_BLE_BRIGHTNESS;
-                request.brightness=(uint8_t)value->valueint;
-            }else if((!strcmp(operation->valuestring,"color")||
-                      !strcmp(operation->valuestring,"dynamic"))&&
-                     cJSON_IsNumber(rgb)&&
-                     rgb->valuedouble>=0&&rgb->valuedouble<=16777215&&
-                     rgb->valuedouble==(double)rgb->valueint){
-                const uint32_t color=(uint32_t)rgb->valuedouble;
-                request.red=(uint8_t)(color>>16);request.green=(uint8_t)(color>>8);
-                request.blue=(uint8_t)color;
-                if(!strcmp(operation->valuestring,"color"))request.operation=EUFY_BLE_COLOR;
-                else if(cJSON_IsNumber(effect)&&cJSON_IsNumber(speed)&&
-                        effect->valuedouble>=20000&&effect->valuedouble<=20006&&
-                        effect->valuedouble==(double)effect->valueint&&
-                        speed->valuedouble>=1&&speed->valuedouble<=10&&
-                        speed->valuedouble==(double)speed->valueint){
-                    request.operation=EUFY_BLE_DYNAMIC;
-                    request.effect_id=(uint16_t)effect->valueint;
-                    request.speed=(uint8_t)speed->valueint;
-                }
-            }else if(!strcmp(operation->valuestring,"preset")&&
-                     (!strcmp(name->valuestring,"Garage")||!strcmp(name->valuestring,"Shed"))&&
-                     cJSON_IsString(tail)&&tail->valuestring&&
-                     cJSON_IsNumber(cloud)&&cloud->valuedouble>=1&&
-                     cloud->valuedouble<=16777215&&
-                     cloud->valuedouble==(double)cloud->valueint){
-                const size_t n=strlen(tail->valuestring);
-                if(n>=32&&n<=382&&!(n&1)){
-                    bool ok=true;
-                    for(size_t i=0;i<n;i+=2){
-                        const char hi=tail->valuestring[i],lo=tail->valuestring[i+1];
-                        const int x=isxdigit((unsigned char)hi)?
-                          (hi<='9'?hi-'0':(tolower((unsigned char)hi)-'a'+10)):-1;
-                        const int y=isxdigit((unsigned char)lo)?
-                          (lo<='9'?lo-'0':(tolower((unsigned char)lo)-'a'+10)):-1;
-                        if(x<0||y<0){ok=false;break;}
-                        preset_bytes[i/2]=(uint8_t)((x<<4)|y);
-                    }
-                    const uint32_t embedded=(uint32_t)preset_bytes[2]|
-                      ((uint32_t)preset_bytes[3]<<8)|
-                      ((uint32_t)preset_bytes[4]<<16)|
-                      ((uint32_t)preset_bytes[5]<<24);
-                    if(ok&&preset_bytes[0]==0xA3&&preset_bytes[1]==4&&
-                       embedded==(uint32_t)cloud->valueint){
-                        request.operation=EUFY_BLE_PRESET;
-                        request.preset_tail=preset_bytes;
-                        request.preset_tail_len=n/2;
-                        request.preset_cloud_id=embedded;
-                    }
-                }
-            }
-        }
-        char result[110]="Invalid or unsupported Eufy BLE fallback command";
-        const bool applied=valid&&request.operation&&
-                          jh2_eufy_ble_execute(&request,result,sizeof(result));
-        const bool is_probe=valid&&request.operation==EUFY_BLE_PROBE;
-        append_ack(current,applied?"applied":"failed",result,applied&&!is_probe);
+    }else if(strcmp(action->valuestring,"eufyBleScan")==0||strcmp(action->valuestring,"eufyBle")==0){
+        append_ack(current,"failed","Nano curtain-only firmware: Eufy BLE unavailable",false);
     }else if(strcmp(action->valuestring,"status")==0||strcmp(action->valuestring,"nanoInfo")==0){
         append_ack(current,"applied","Native ESP-IDF connected to Oracle",false);
     }else if(strcmp(action->valuestring,"nanoEnterRecovery")==0){
@@ -1251,6 +1164,8 @@ static cJSON *sync_document(void){
     cJSON_AddStringToObject(body,"bootId",boot_id);
     cJSON *status=cJSON_AddObjectToObject(body,"status");
     cJSON_AddStringToObject(status,"firmware",NATIVE_FW_VERSION);
+    cJSON_AddNumberToObject(status,"syncLatencyMs",sync_latency_ms);
+    cJSON_AddNumberToObject(status,"bridgeStackFreeBytes",uxTaskGetStackHighWaterMark(NULL));
     radio_status(status);
     coex_status(status);
     cJSON_AddNumberToObject(status,"uptimeSeconds",(double)(esp_timer_get_time()/1000000));
@@ -1272,7 +1187,8 @@ static cJSON *sync_document(void){
     cJSON_AddNumberToObject(status,"nanoAnimationSpeedPercent",jh2_asset_stream_get_speed());
     cJSON *curtain=cJSON_AddObjectToObject(status,"curtain");
     jh2_ble_status(curtain);
-    jh2_eufy_ble_status(status);
+    cJSON *external=cJSON_AddObjectToObject(status,"eufyLocalBle");
+    cJSON_AddBoolToObject(external,"supported",false);
     cJSON_AddBoolToObject(curtain,"sequenceRunning",jh2_native_sequence_running());
     // Forward the Nano's own read-only power + playback decoder result to
     // Oracle alongside native GATT notices, so the APK can compare both.
@@ -1356,6 +1272,7 @@ static void oracle_task(void *ctx){
         (void)accept_rotated_credentials(cJSON_GetObjectItemCaseSensitive(reply,"credential"));
         clear_sent_ack_batch((size_t)sent);
         committed_notice_cursor=final_notice;
+        jh2_ble_mark_delivered(final_notice);
         if(restart_ack_included){
             ESP_LOGW(TAG,"Firmware maintenance acknowledged by Oracle");
             vTaskDelay(pdMS_TO_TICKS(300));
