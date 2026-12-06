@@ -1,13 +1,10 @@
 /*
- * Jason Home 2 native Oracle bridge — staging implementation.
+ * Jason Home 2 native Oracle bridge — signed-endpoint recovery candidate.
  *
- * Uses the existing /storage LittleFS partition and NVS recovery credentials
- * without erasing or formatting either partition. HTTPS is validated against
- * the same seven CA certificates trusted by the prior Arduino runtime.
- *
- * This module is intentionally NOT started by app_main while the independent
- * native BLE lab firmware is under acceptance testing. It compiles in CI and
- * enables functional migration without replacing the production Nano.
+ * Uses existing LittleFS/NVS credentials and the signed HTTPS endpoint file;
+ * it never erases or formats existing user data.
+ * Start after home Wi-Fi is available. Keep this build prerelease until
+ * physical command ACK and playback acceptance are complete.
  */
 #include "bridge.h"
 #include "oracle_endpoint.h"
