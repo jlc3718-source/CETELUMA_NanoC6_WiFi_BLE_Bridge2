@@ -72,7 +72,7 @@ jobs:
                   if probe.returncode or not probe.stdout.strip():raise RuntimeError("Existing app credential unavailable")
                   token=probe.stdout.strip()
                   # Read the exact deployed health-probe source without exposing any app credentials.
-                  inspect=subprocess.run(cmd+["sudo -n docker exec jason-home-2-web sh -c 'grep -nE \"system-health|api/ps|11434/api/ps\" /app/server.mjs'"],capture_output=True,text=True,timeout=30)
+                  inspect=subprocess.run(cmd+["sudo -n docker exec jason-home-2-web node -e 'const s=require(\"fs\").readFileSync(\"/app/server.mjs\",\"utf8\").split(\"\\n\"),i=s.findIndex(x=>x.includes(\"/api/system-health\"));for(const l of s.slice(i,i+45))if(/resident|model|11434|fetch\\(|api\\/|ai\\.|status|return send/i.test(l))console.log(\"SERVER_HEALTH \"+l.replace(/(password|token|secret|api.?key)[^,;)]*/ig,\"[redacted]\"))'"],capture_output=True,text=True,timeout=30)
                   if inspect.returncode==0:
                       for line in inspect.stdout.splitlines(): log(line)
                   else:
