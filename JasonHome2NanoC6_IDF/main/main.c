@@ -18,6 +18,7 @@
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_system.h"
+#include "esp_heap_caps.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
@@ -27,7 +28,7 @@
 #include "freertos/task.h"
 #include "effectlist.h"
 #include "native_ble.h"
-#include "eufy_ble.h"
+
 #include "asset_stream.h"
 #include "native_slot_guard.h"
 #include "bridge.h"
@@ -47,7 +48,8 @@ extern const char jh2_native_runtime_marker[];
 #error "NimBLE's actual host receive mbuf must fit a complete large native EffectList notification."
 #endif
 
-extern void jh2_hci_acl_diag(cJSON *out);
+static bool ota_local_ready(void);
+static bool ota_online_confirmed=false;
 static const char *TAG="JH2_IDF_BLE";
 
 /* Hardware-independent firmware recovery state machine.
@@ -68,6 +70,10 @@ void jh2_runtime_boot_diagnostics(cJSON *out){
     cJSON_AddNumberToObject(out,"consecutiveCrashResets",persistent_crash_streak);
     cJSON_AddNumberToObject(out,"runtimeUptimeSeconds",(double)(esp_timer_get_time()/1000000ULL));
     cJSON_AddBoolToObject(out,"runtimeHealthy60s",failsafe_confirmed);
+    cJSON_AddBoolToObject(out,"runtimeOnlineConfirmed",ota_online_confirmed);
+    cJSON_AddNumberToObject(out,"freeHeapBytes",esp_get_free_heap_size());
+    cJSON_AddNumberToObject(out,"minimumFreeHeapBytes",esp_get_minimum_free_heap_size());
+    cJSON_AddNumberToObject(out,"largestFreeHeapBlockBytes",heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 }
 
 static void failsafe_boot_failed(void){
@@ -121,6 +127,10 @@ static void failsafe_confirm_after_60s(void){
     esp_ota_img_states_t state;
     if(esp_ota_get_state_partition(running,&state)==ESP_OK&&
        state==ESP_OTA_IMG_PENDING_VERIFY){
+        const int64_t age=esp_timer_get_time()-failsafe_boot_us;
+        const bool online=ota_local_ready() && jh2_bridge_autolink_verified();
+        if(!online && age<180000000LL)return;
+        ota_online_confirmed=online;
         if(esp_ota_mark_app_valid_cancel_rollback()!=ESP_OK){
             ESP_LOGE(TAG,"Cannot confirm OTA candidate; requesting safe rollback");
             failsafe_boot_failed();return;
@@ -134,7 +144,7 @@ static void failsafe_confirm_after_60s(void){
         persistent_crash_streak=0;
     }
     failsafe_confirmed=true;
-    ESP_LOGW(TAG,"2.0.24 runtime health confirmed after 60 seconds; A/B recovery retained");
+    ESP_LOGW(TAG,"Runtime health confirmed; A/B recovery retained");
 }
 
 static const char TARGET[]="DN5E58";
@@ -199,6 +209,7 @@ static SemaphoreHandle_t notice_lock=NULL,raw_write_lock=NULL,raw_write_event=NU
 static volatile int last_write_status=-1;
 static volatile bool raw_write_pending=false,raw_write_fault=false;
 static uint32_t notice_number=0,notice_drops=0;
+static uint32_t notice_server_cursor=0,notice_delivered_overwrites=0;
 static const ble_uuid128_t HEART_UUID=BLE_UUID128_INIT(
   0x44,0x4e,0x51,0x19,0x71,0x07,0x22,0x30,0x25,0x19,0x72,0x19,0x74,0x00,0x02,0x02);
 static const ble_uuid128_t UPLOAD_UUID=BLE_UUID128_INIT(
@@ -398,13 +409,23 @@ static void record_notice(const uint8_t *raw,size_t len){
     }
     if(!notice_lock || xSemaphoreTake(notice_lock,0)!=pdTRUE){++notice_drops;return;}
     size_t idx=(notice_head+notice_count)%NOTICE_RING_SIZE;
-    if(notice_count==NOTICE_RING_SIZE){notice_head=(notice_head+1)%NOTICE_RING_SIZE;++notice_drops;}
+    if(notice_count==NOTICE_RING_SIZE){
+        if(notices[notice_head].id<=notice_server_cursor)++notice_delivered_overwrites;
+        else ++notice_drops;
+        notice_head=(notice_head+1)%NOTICE_RING_SIZE;
+    }
     else ++notice_count;
     notices[idx].id=++notice_number;
     notices[idx].len=(uint16_t)len;
     notices[idx].received_ms=(uint32_t)(esp_timer_get_time()/1000);
     memcpy(notices[idx].b,raw,len);
     xSemaphoreGive(notice_lock);
+}
+void jh2_ble_mark_delivered(uint32_t cursor){
+    if(notice_lock&&xSemaphoreTake(notice_lock,portMAX_DELAY)==pdTRUE){
+        if(cursor>notice_server_cursor)notice_server_cursor=cursor;
+        xSemaphoreGive(notice_lock);
+    }
 }
 uint32_t jh2_ble_collect_notices(cJSON *array,uint32_t after){
     if(!cJSON_IsArray(array)||!notice_lock)return after;
@@ -738,14 +759,21 @@ bool jh2_ble_upload_reply(uint32_t *cursor,uint16_t opcode,uint8_t session,
     }
     return false;
 }
+static unsigned catalog_factory_count(void){
+    unsigned n=0;for(unsigned id=0;id<JH2_FACTORY_EFFECTS;id++)if(catalog_seen[id])++n;
+    return n;
+}
+static bool catalog_factory_complete(void){return catalog_factory_count()==JH2_FACTORY_EFFECTS;}
+static bool ota_local_ready(void){return ble_host_ready&&connection!=BLE_HS_CONN_HANDLE_NONE;}
 void jh2_ble_status(cJSON *out){
     if(!cJSON_IsObject(out))return;
     cJSON_AddBoolToObject(out,"ok",true);
     cJSON_AddBoolToObject(out,"connected",connection!=BLE_HS_CONN_HANDLE_NONE);
     cJSON_AddBoolToObject(out,"nativeReconnectPaused",hold_disconnect);
     cJSON_AddBoolToObject(out,"nanoLocalCacheSupported",true);
-    cJSON_AddNumberToObject(out,"nanoLocalCacheMaxBytes",jh2_asset_local_available_bytes());
-    cJSON_AddNumberToObject(out,"nanoLocalCacheAvailableBytes",jh2_asset_local_available_bytes());
+    const uint32_t cache_bytes=jh2_asset_local_available_bytes();
+    cJSON_AddNumberToObject(out,"nanoLocalCacheMaxBytes",cache_bytes);
+    cJSON_AddNumberToObject(out,"nanoLocalCacheAvailableBytes",cache_bytes);
     cJSON_AddNumberToObject(out,"mtu",connection==BLE_HS_CONN_HANDLE_NONE?23:ble_att_mtu(connection));
     cJSON_AddNumberToObject(out,"nativeCatalogPackets",catalog_packets);
     cJSON_AddNumberToObject(out,"nativeCatalogUnique",catalog_unique);
@@ -793,7 +821,20 @@ void jh2_ble_status(cJSON *out){
         }
         xSemaphoreGive(discovered_lock);
     }
-    cJSON_AddBoolToObject(out,"nativeCatalogComplete88",catalog_unique==JH2_FACTORY_EFFECTS);
+    const unsigned factory_count=catalog_factory_count();
+    cJSON_AddBoolToObject(out,"nativeCatalogComplete88",factory_count==JH2_FACTORY_EFFECTS);
+    cJSON_AddNumberToObject(out,"nativeCatalogFactoryEntries",factory_count);
+    cJSON_AddNumberToObject(out,"nativeCatalogAdditionalEntries",catalog_unique>=factory_count?catalog_unique-factory_count:0);
+    cJSON_AddNumberToObject(out,"nativeCatalogTotalEntries",catalog_unique);
+    cJSON *extra=cJSON_AddArrayToObject(out,"nativeCatalogAdditional");
+    for(unsigned id=JH2_FACTORY_EFFECTS;id<JH2_EFFECT_CAPACITY;id++)if(catalog_seen[id]){
+        cJSON *row=cJSON_CreateObject();if(!row)break;
+        cJSON_AddNumberToObject(row,"effectId",id);
+        cJSON_AddNumberToObject(row,"cid",(double)catalog_cid[id]);
+        cJSON_AddNumberToObject(row,"slot",catalog_slot[id]);
+        cJSON_AddNumberToObject(row,"type",catalog_type[id]);
+        cJSON_AddItemToArray(extra,row);
+    }
     // A single received final catalog reply identifies 83928 without reading
     // all 88 entries. Historical E87/E88 both referenced this CID, so expose
     // every matching (effect ID, slot, type) rather than assuming uniqueness.
@@ -819,14 +860,14 @@ void jh2_ble_status(cJSON *out){
     cJSON *next_target=cJSON_AddArrayToObject(out,"nativeTarget83929");
     unsigned fresh_matches=0;
     for(unsigned id=0;id<JH2_EFFECT_CAPACITY;id++){
-        if(!catalog_seen[id] || catalog_cid[id]!=JH2_TEST_CID)continue;
+        if(!catalog_seen[id] || catalog_cid[id]!=83929U)continue;
         ++fresh_matches;
         cJSON *item=cJSON_CreateObject();
         if(!item)continue;
         cJSON_AddNumberToObject(item,"effectId",id);
         cJSON_AddNumberToObject(item,"slot",catalog_slot[id]);
         cJSON_AddNumberToObject(item,"type",catalog_type[id]);
-        cJSON_AddNumberToObject(item,"cid",JH2_TEST_CID);
+        cJSON_AddNumberToObject(item,"cid",83929U);
         cJSON_AddItemToArray(next_target,item);
     }
     cJSON_AddNumberToObject(out,"nativeTarget83929Count",fresh_matches);
@@ -837,6 +878,7 @@ void jh2_ble_status(cJSON *out){
     cJSON_AddNumberToObject(out,"nativeRawPower2105Seen",raw_rx_2105);
     cJSON_AddNumberToObject(out,"nativeRawPlayback2630Seen",raw_rx_2630);
     cJSON_AddNumberToObject(out,"nativeNoticeDrops",notice_drops);
+    cJSON_AddNumberToObject(out,"nativeDeliveredNoticeOverwrites",notice_delivered_overwrites);
     cJSON_AddNumberToObject(out,"nativeCatalogEnqueued",catalog_enqueued);
     cJSON_AddNumberToObject(out,"nativeCatalogParsed",catalog_parsed);
     cJSON_AddNumberToObject(out,"nativeCatalogParseErrors",catalog_parse_errors);
@@ -855,15 +897,19 @@ void jh2_ble_status(cJSON *out){
     cJSON_AddNumberToObject(out,"nativeHostMsys2Count",CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT);
     cJSON_AddNumberToObject(out,"nativeHostAclBytes",CONFIG_BT_NIMBLE_TRANSPORT_ACL_SIZE);
     cJSON_AddNumberToObject(out,"nativeHostAclCount",CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT);
-    uint8_t phy_tx=0,phy_rx=0;
-    int phy_rc=connection==BLE_HS_CONN_HANDLE_NONE?-1:ble_gap_read_le_phy(connection,&phy_tx,&phy_rx);
-    ++phy_status_queries;
+    static uint8_t phy_tx=0,phy_rx=0;
+    static int phy_rc=-1;static int64_t phy_at=0;
+    static uint16_t phy_connection=BLE_HS_CONN_HANDLE_NONE;
+    if(connection!=phy_connection||!phy_at||now_us-phy_at>=60000000LL){
+        phy_connection=connection;phy_at=now_us;phy_tx=phy_rx=0;
+        phy_rc=connection==BLE_HS_CONN_HANDLE_NONE?-1:ble_gap_read_le_phy(connection,&phy_tx,&phy_rx);
+        ++phy_status_queries;
+    }
     cJSON_AddNumberToObject(out,"nativeBLEPhyRequestRc",phy_2m_request_rc);
     cJSON_AddNumberToObject(out,"nativeBLEPhyQueryRc",phy_rc);
     cJSON_AddNumberToObject(out,"nativeBLEPhyTX",phy_tx);
     cJSON_AddNumberToObject(out,"nativeBLEPhyRX",phy_rx);
-    jh2_hci_acl_diag(out);
-    cJSON_AddStringToObject(out,"nativeRxExperiment","rx16-targeted-cid83928-feature-restoration");
+
 }
 bool jh2_ble_asset_packet(uint8_t channel,const uint8_t *bytes,size_t len){
     if(!bytes||!len||len>508||connection==BLE_HS_CONN_HANDLE_NONE)return false;
@@ -955,7 +1001,7 @@ static void begin_scan(void){
 }
 // Called periodically by the normal main loop, never reentered from GAP.
 static void ble_service_tick(void){
-    if(!ble_host_ready||hold_disconnect||ble_scan_only||jh2_eufy_ble_active()||
+    if(!ble_host_ready||hold_disconnect||ble_scan_only||
        connection!=BLE_HS_CONN_HANDLE_NONE)return;
     const int64_t now=esp_timer_get_time();
     // ESP NimBLE may complete ble_gap_disc_cancel() without delivering a
@@ -1146,7 +1192,7 @@ static void catalog_worker(void *unused){
         ESP_LOGI(TAG,"CATALOG_REPLY id=%u gatt_bytes=%u effects=%u first=%u last=%u unique=%u",
                  item.b[0],item.len,(unsigned)batch.count,batch.first,batch.last,
                  (unsigned)catalog_unique);
-        if(!finished && catalog_unique==JH2_FACTORY_EFFECTS){
+        if(!finished && catalog_factory_complete()){
             finished=true;
             ESP_LOGI(TAG,"SUCCESS_NATIVE_CATALOG_88_OF_88 reply_packets=%u notifications=%u",
                      (unsigned)catalog_packets,(unsigned)notification_count);
@@ -1321,7 +1367,7 @@ static void on_sync(void){
     int rc=ble_hs_util_ensure_addr(0);
     if(rc){fail("ensure_address",rc);return;}
     ble_host_ready=true;
-    jh2_eufy_ble_host_ready(true);
+
     ble_next_retry_us=esp_timer_get_time()+5000000LL;
     ESP_LOGI(TAG,"NIMBLE_NATIVE_READY msys2=%d no_wifi diagnostics_only",
              CONFIG_BT_NIMBLE_MSYS_2_BLOCK_SIZE);
@@ -1329,7 +1375,7 @@ static void on_sync(void){
 }
 static void on_reset(int reason){
     ble_host_ready=false;
-    jh2_eufy_ble_host_ready(false);
+
     ble_scan_only=false;
     ble_connect_pending=false;
     ble_gap_connecting=false;
@@ -1363,7 +1409,7 @@ static void start_ble_after_home_wifi(void){
     EventGroupHandle_t group=jh2_web_wifi_group();
     if(!group || !(xEventGroupGetBits(group)&BIT0))return;
     ble_start_attempted=true;
-    ESP_LOGW(TAG,"2.0.6 home Wi-Fi online; BLE startup permitted");
+    ESP_LOGW(TAG,"Home Wi-Fi online; BLE startup permitted");
     esp_err_t rc=ESP_OK;
     // Wi-Fi and web recovery are mission critical; BLE is independent.
     // Bluetooth initialization failure must NOT discard a fully provisioned
@@ -1395,7 +1441,7 @@ static void start_ble_after_home_wifi(void){
         ble_att_set_preferred_mtu(517);
         nimble_port_freertos_init(host_task);
     }
-    ESP_LOGW(TAG,"2.0.6 BLE startup attempt finished; setup AP retained");
+    ESP_LOGW(TAG,"BLE startup attempt finished; setup AP retained");
 }
 
 /* Radio TX control reads the existing connection handle; never reconnects BLE. */
@@ -1418,10 +1464,10 @@ void app_main(void){
     // 2.0.6: open setup Wi-Fi and HTTP are now up. Neither home Wi-Fi,
     // BLE, filesystem nor Oracle is allowed to gate the setup AP.
     // Configure Oracle later with Settings > Oracle > Connect Automatically.
-    ESP_LOGW(TAG,"2.0.6 setup AP ready; proceeding with independent BLE startup");
+    ESP_LOGW(TAG,"Setup AP ready; proceeding with independent BLE startup");
     // Initial provisioning: BLE stays OFF to avoid simultaneous 2.4 GHz
     // radio arbitration while the phone associates with JH2-Nano-Fresh.
-    ESP_LOGW(TAG,"2.0.6 Bluetooth deferred until home Wi-Fi connects");
+    ESP_LOGW(TAG,"Bluetooth deferred until home Wi-Fi connects");
 #if CONFIG_JH2_NATIVE_BROWSER_OTA_COMPAT
     // Retain the product marker in the signed application image. The
     // original factory browser updater validates it and the final size;
@@ -1441,7 +1487,7 @@ void app_main(void){
         failsafe_confirm_after_60s();
         start_ble_after_home_wifi();
         ble_service_tick();
-        jh2_eufy_ble_tick();
+
         start_oracle_after_home_wifi();
         if(requested && !finished && started_at &&
            esp_timer_get_time()-started_at>20000000LL){
