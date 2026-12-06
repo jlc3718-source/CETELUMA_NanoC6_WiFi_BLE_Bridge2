@@ -1,0 +1,88 @@
+name: JH2 core service health and connectivity recovery
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-core-local-health-recovery.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check core locally and restart only if confirmed unhealthy
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          ssh "${OPT[@]}" "$HOST" bash -s <<'REMOTE'
+          set -euo pipefail
+          G=jason-home-2-web
+          C=jason-home
+          health(){
+            sudo -n docker exec "$1" node -e 'const p=process.argv[1];fetch("http://127.0.0.1:"+p+"/api/health",{signal:AbortSignal.timeout(5000)}).then(r=>{console.log(r.status);if(!r.ok)process.exitCode=1}).catch(()=>{console.log("timeout");process.exitCode=1})' "$2"
+          }
+          core_ok=0
+          for i in 1 2; do
+            if health "$C" 8080; then core_ok=1; break; fi
+          done
+          if [ "$core_ok" = 0 ]; then
+            echo JH2_CORE_LOCAL_HEALTH_FAILED_TWICE
+            sudo -n docker restart -t 20 "$C" >/dev/null
+            echo JH2_CORE_RESTARTED
+            for i in $(seq 1 10); do
+              if health "$C" 8080; then core_ok=1; break; fi
+              sleep 2
+            done
+          fi
+          test "$core_ok" = 1
+          echo JH2_CORE_LOCAL_HEALTH_OK
+          direct(){
+            sudo -n docker exec "$G" node -e 'const u=new URL("/api/health",process.env.JH2_UPSTREAM_URL);fetch(u,{headers:{authorization:"Bearer "+process.env.JH2_UPSTREAM_TOKEN},signal:AbortSignal.timeout(7000)}).then(r=>{console.log(r.status);if(!r.ok)process.exitCode=1}).catch(()=>{console.log("timeout");process.exitCode=1})'
+          }
+          if ! direct; then
+            if ! direct; then
+              echo JH2_GATEWAY_UPSTREAM_HEALTH_FAILED_TWICE
+              sudo -n docker restart -t 20 "$G" >/dev/null
+              echo JH2_GATEWAY_RESTARTED
+            fi
+          fi
+          sudo -n docker inspect --format 'JH2_CONTAINER {{.Name}} {{.State.Status}} {{.HostConfig.NetworkMode}}' "$C" "$G"
+          ready=0
+          for i in $(seq 1 10); do
+            if direct; then ready=1;break;fi
+            sleep 2
+          done
+          test "$ready" = 1
+          sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
+          const auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
+          const base='http://127.0.0.1:8081';
+          let failed=false;
+          for(const path of ['/api/status','/api/state','/api/night-calendar?year=2026&month=12','/api/curtain/status','/api/system-health']){
+            const start=Date.now();
+            try{const r=await fetch(base+path,{headers:auth,signal:AbortSignal.timeout(15000)});const j=await r.json();console.log('JH2_RECOVERY_CHECK '+JSON.stringify({path,http:r.status,ms:Date.now()-start,ok:j.ok,online:j.online}));if(!r.ok)failed=true;}
+            catch(e){console.log('JH2_RECOVERY_CHECK '+JSON.stringify({path,ms:Date.now()-start,error:e.message}));failed=true;}
+          }
+          if(failed)process.exitCode=1;
+          NODE
+          echo JH2_CORE_RECOVERY_VERIFIED
+          REMOTE
