@@ -1,0 +1,48 @@
+name: Publish verified Nano 2.0.25 GitHub release
+on:
+  push:
+    branches:
+      - codex/jh2-nano-2.0.25-optimization-20261206
+    paths:
+      - ".github/workflows/jh2-nano-225-publish.yml"
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download exact signed build and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 47703195890 --name JH2-2.0.25-SIGNED-OPTIMIZATION-CANDIDATE --dir signed-package
+          python3 - <<'PY'
+          import pathlib,json,base64,hashlib,subprocess
+          p=pathlib.Path('signed-package')
+          b=(p/'jh2-runtime-2.0.25.bin').read_bytes()
+          m=json.loads((p/'latest.json').read_text())
+          r=json.loads((p/'release.json').read_text())
+          f=dict(x.split('=',1) for x in m['payload'].splitlines())
+          assert f['version']==r['version']=='2.0.25'
+          assert f['commit']==r['commit']=='085102b327cff3de7f9a90401b091ed18d0e2f59'
+          assert len(b)==1398480 and hashlib.sha256(b).hexdigest()==f['sha256']=='af2a0e76b7e3074a231978f2cab2cf29c41a9c0c4986e5521e09ef7a6acdd327'
+          pathlib.Path('/tmp/manifest-payload').write_text(m['payload'])
+          pathlib.Path('/tmp/manifest-signature').write_bytes(base64.b64decode(m['signature'],validate=True))
+          subprocess.run(['openssl','dgst','-sha256','-verify','JasonHome2NanoC6_IDF/main/ota_public.pem','-signature','/tmp/manifest-signature','/tmp/manifest-payload'],check=True)
+          PY
+      - name: Publish exact signed package to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=jason-home-2-nanoc6-v2.0.25
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite"
+            exit 1
+          fi
+          gh release create "$tag" signed-package/jh2-runtime-2.0.25.bin signed-package/latest.json signed-package/release.json --target 085102b327cff3de7f9a90401b091ed18d0e2f59 --prerelease --latest=false --title "Jason Home 2 NanoC6 2.0.25 | Curtain Optimization" --notes "Exact verified signed candidate from run 47703195890. Contabo OTA approved. Previous signed 2.0.24 preserved. See OPTIMIZATION_2.0.25.md for reversal. Physical device verification pending."
+          gh release view "$tag" --json url,assets
