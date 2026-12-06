@@ -1,0 +1,117 @@
+name: JH2 bounded timezone formatter cache qualification and repair
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-scheduler-formatter-repair.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify equivalent timezone scheduling, deploy and check core responses
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          R="$(ssh "${OPT[@]}" "$HOST" 'umask 077; mktemp -d /var/backups/jh2-ai-home/scheduler-cache.XXXXXXXX')"
+          case "$R" in /var/backups/jh2-ai-home/scheduler-cache.*) ;; *) exit 1;; esac
+          ssh "${OPT[@]}" "$HOST" bash -s -- "$R" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          R="$1"; C=jason-home; G=jason-home-2-web; F=/app/dist/shared/scheduler.js
+          sudo -n docker cp "$C:$F" "$R/original.js"
+          sudo -n chown "$(id -u):$(id -g)" "$R/original.js"
+          OLD="$(sha256sum "$R/original.js" | cut -d' ' -f1)"
+          test "$OLD" = "$(sudo -n docker exec "$C" sha256sum "$F" | cut -d' ' -f1)"
+          python3 - "$R" <<'PY'
+          import pathlib,sys
+          r=pathlib.Path(sys.argv[1]);s=(r/'original.js').read_text()
+          anchor='new Intl.DateTimeFormat("en-US", {'
+          assert s.count(anchor)==3 and 'jh2CachedDateTimeFormat' not in s,'Unexpected scheduler source'
+          helper='''\n// JH2: immutable formatter reuse; no change to timezone or calendar arithmetic.\nconst jh2Formatters = new Map();\nfunction jh2CachedDateTimeFormat(locale, options) {\n    const key = JSON.stringify([locale, options]);\n    let f = jh2Formatters.get(key);\n    if (!f) {\n        f = new Intl.DateTimeFormat(locale, options);\n        if (jh2Formatters.size >= 32) jh2Formatters.delete(jh2Formatters.keys().next().value);\n        jh2Formatters.set(key, f);\n    }\n    return f;\n}\n'''
+          s=s.replace(anchor,'jh2CachedDateTimeFormat("en-US", {')
+          (r/'staged.js').write_text(helper+s)
+          print('JH2_FORMATTER_PATCH_STAGED')
+          PY
+          sudo -n docker exec -i "$C" node --input-type=module --check < "$R/staged.js"
+          T="$(sudo -n docker exec "$C" mktemp -d /tmp/jh2-scheduler-cache.XXXXXXXX)"
+          case "$T" in /tmp/jh2-scheduler-cache.*) ;; *) exit 1;; esac
+          changed=0; success=0
+          rollback(){
+            set +e
+            if [ "$changed" = 1 ] && [ "$success" = 0 ]; then
+              sudo -n docker cp "$R/original.js" "$C:$F"
+              sudo -n docker exec -u 0 "$C" chmod 644 "$F"
+              sudo -n docker restart -t 15 "$C" >/dev/null
+              echo JH2_SCHEDULER_CACHE_ROLLED_BACK
+            fi
+            sudo -n docker exec "$C" rm -rf -- "$T"
+          }
+          trap rollback EXIT
+          sudo -n docker exec "$C" cp -a /app/dist/shared "$T/shared"
+          sudo -n docker exec "$C" sh -c 'printf "{\"type\":\"module\"}\n" > "$1/package.json"' sh "$T"
+          sudo -n docker cp "$R/staged.js" "$C:$T/shared/scheduler.js"
+          sudo -n docker exec -u 0 "$C" chmod 644 "$T/shared/scheduler.js"
+          sudo -n docker exec -i "$C" node --input-type=module - "$T" <<'NODE'
+          import assert from 'node:assert/strict';
+          import {performance} from 'node:perf_hooks';
+          const baseline=await import('file:///app/dist/shared/scheduler.js'),patched=await import('file://'+process.argv[2]+'/shared/scheduler.js');
+          const cases=['2026-03-07T23:00:00Z','2026-03-08T07:05:00Z','2026-07-04T23:40:00Z','2026-10-31T23:50:00Z','2026-11-01T06:05:00Z','2026-12-06T13:00:00Z'];
+          const tz='America/New_York',lat=42.1507,lon=-78.9452;
+          const rows=[{name:'synthetic dusk',enabled:1,days:'*',start_kind:'dusk',start_value:'0',end_kind:'clock',end_value:'23:00',priority:1},{name:'synthetic dawn',enabled:1,days:'Mon,Tue,Wed,Thu,Fri',start_kind:'clock',start_value:'06:00',end_kind:'dawn',end_value:'0',priority:1}];
+          function evaluate(mod){
+            const t=performance.now(),data=cases.map(s=>{const d=new Date(s);return{astronomy:mod.astronomy(d,lat,lon,tz),local:mod.localToUtcMs(d.getUTCFullYear(),d.getUTCMonth()+1,d.getUTCDate(),18,30,tz),occurrences:mod.scheduleOccurrences(rows,d,lat,lon,tz,1,2)}});
+            return{ms:Math.round(performance.now()-t),data};
+          }
+          const a=evaluate(baseline),b=evaluate(patched);
+          assert.deepEqual(b.data,a.data);
+          for(const tz of ['UTC','America/New_York','America/Chicago','America/Los_Angeles'])for(const date of cases){const d=new Date(date);assert.deepEqual(patched.astronomy(d,lat,lon,tz),baseline.astronomy(d,lat,lon,tz));}
+          console.log('JH2_SCHEDULER_EQUIVALENCE '+JSON.stringify({cases:cases.length*4,occurrenceSets:cases.length,baselineMs:a.ms,patchedMs:b.ms}));
+          assert.ok(b.ms<a.ms,'No measured improvement');
+          NODE
+          NEW="$(sha256sum "$R/staged.js" | cut -d' ' -f1)"
+          test "$OLD" = "$(sudo -n docker exec "$C" sha256sum "$F" | cut -d' ' -f1)"
+          changed=1
+          sudo -n docker cp "$R/staged.js" "$C:$F"
+          sudo -n docker exec -u 0 "$C" chmod 644 "$F"
+          test "$NEW" = "$(sudo -n docker exec "$C" sha256sum "$F" | cut -d' ' -f1)"
+          sudo -n docker restart -t 15 "$C" >/dev/null
+          echo JH2_CORE_RESTARTED_WITH_CACHE
+          sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
+          const base='http://127.0.0.1:8080',gateway='http://127.0.0.1:8081',auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function probe(name,url,options={}){
+            const t=Date.now();
+            try{const r=await fetch(url,{...options,headers:{...auth,...options.headers},signal:AbortSignal.timeout(8000)});const j=await r.json();console.log('JH2_CACHE_PROBE '+JSON.stringify({name,http:r.status,ms:Date.now()-t,ok:j.ok,modelReady:j.modelReady,online:j.online,enabled:j.enabled,planCount:j.plans?.length,revision:j.revision}));return r.ok;}
+            catch(e){console.log('JH2_CACHE_PROBE '+JSON.stringify({name,ms:Date.now()-t,error:e.message}));return false;}
+          }
+          let healthy=false;for(let i=0;i<5&&!healthy;i++){healthy=await probe('core health',base+'/api/health');if(!healthy)await sleep(2000)}
+          if(!healthy)throw Error('Core HTTP health remained unavailable');
+          for(const [name,path] of [['core status','/api/status'],['core calendar','/api/calendar']])if(!await probe(name,base+path))throw Error(name+' failed');
+          for(const [name,path] of [['dashboard state','/api/state'],['night calendar','/api/night-calendar?year=2026&month=12'],['curtain','/api/curtain/status']])if(!await probe(name,gateway+path))throw Error(name+' failed');
+          await probe('AI status',gateway+'/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
+          NODE
+          success=1
+          echo "JH2_SCHEDULER_CACHE_DEPLOYED $R"
+          REMOTE
