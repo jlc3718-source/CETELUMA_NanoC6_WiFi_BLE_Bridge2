@@ -35,7 +35,7 @@ function setMaster(s){
  b.setAttribute('aria-checked',String(on));b.setAttribute('aria-busy',String(busy));
  b.title=on?'AI exclusively controls scheduled lighting and curtain shows. Tap to restore Jason Home 2 control.':'Jason Home 2 control is active. Tap to enable exclusive AI control.';
  const badge=by('ai2Badge');if(badge){put(badge,on?'AI CONTROL ON':'AI CONTROL OFF');badge.classList.toggle('isOn',on);badge.classList.toggle('isOff',known&&!on)}
- put(by('ai2ControlDescription'),on?'AI has exclusive control. Switching OFF returns control to the original Jason Home 2 scheduler immediately.':'The original Jason Home 2 scheduler controls devices. AI keeps preparing the seven-night plan.');
+ put(by('ai2ControlDescription'),on?'AI has exclusive control. Switching OFF returns control to the original Jason Home 2 scheduler immediately.':'The original Jason Home 2 scheduler controls devices. AI keeps preparing the two-night plan.');
 }
 function dateForNow(s){
  const now=Date.now(),calendar=s.calendar||[];
@@ -89,7 +89,7 @@ function renderExterior(s){
 }
 function renderPlans(s){
  const host=by('ai2Plans');if(!host)return;
- const days=(s.calendar||[]).slice(0,7),plans=s.plans||[];
+ const days=(s.calendar||[]).slice(0,2),plans=s.plans||[];
  const key=JSON.stringify([days,plans.map(p=>[p.night,p.theme,p.effect,p.pattern,p.speed,p.artwork,p.artSource,p.colors,p.layout,p.animationPreview?.length,p.visionLabels]),s.regenerate]);
  if(key===lastPlans&&host.childNodes.length)return;
  lastPlans=key;host.replaceChildren();
@@ -116,7 +116,7 @@ function renderPlans(s){
   card.append(make('p','ai2Footnote',time(d.start)+' – '+time(d.end)+' · uses Jason Home 2 schedule'));
   host.append(card);
  }
- if(!days.length)host.append(make('p','ai2Sub','Loading the next seven scheduled nights…'));
+ if(!days.length)host.append(make('p','ai2Sub','Loading the next two scheduled nights…'));
 }
 function renderReview(v){
  const host=by('ai2Review'),stats=by('ai2VisionStats');if(!host||!v)return;
