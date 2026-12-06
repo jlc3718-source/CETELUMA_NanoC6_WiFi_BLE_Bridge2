@@ -20,6 +20,7 @@ v=(repo/'minicpm-autonomous-review.mjs').read_text()
 old_guard="if(url.protocol!=='http:'||url.hostname!=='172.18.0.1'||url.port!=='11434')throw Error('MiniCPM endpoint must use the private JH2 bridge');"
 new_guard="if(url.protocol!=='http:'||url.hostname!=='"+u.hostname+"'||url.port!=='"+str(u.port)+"')throw Error('MiniCPM endpoint must use the private JH2 bridge');"
 v=replace(v,old_guard,new_guard,'MiniCPM bridge allowlist')
+v=replace(v,"new URL('http://127.0.0.1:11434/api/generate')","new URL('"+AI_URL+"/api/generate')",'MiniCPM image endpoint')
 save('ai_home_vision_review.mjs',v)
 # Allow saved still images while retaining the existing animation decoder.
 n='ai_home_autonomous.mjs'; s=read(n)
@@ -58,6 +59,12 @@ i=page.index(start); j=page.index(end,i)
 if j<=i: raise RuntimeError('Invalid AI Home section boundaries')
 section=(repo/'active-ai-home-section.html').read_text().lstrip().rstrip()
 page=page[:i]+section+'\n'+page[j:]
+for token in ('aihStop','aihToggle'):
+    at=page.find(token)
+    if at>=0:
+        line=page.count('\n',0,at)+1
+        excerpt=page.splitlines()[line-1].strip()
+        raise RuntimeError(f'Old AI Home control remains after replacement: {token} at HTML line {line}: {excerpt}')
 save(n,page)
 for n in ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','local_ai.mjs']:
     if 'gemma4:12b' in read(n): raise RuntimeError('Old model remains selected in '+n)
