@@ -1386,7 +1386,8 @@ static void oracle_task(void *ctx){
         retry_ms=1000;
         oracle_link_verified=true;
         oracle_link_status="Authenticated Nano-to-server sync confirmed.";
-        if(accept_rotated_credentials(cJSON_GetObjectItemCaseSensitive(reply,"credential"))){if(ws_client)ws_close(false);}
+        const cJSON *rotation=cJSON_GetObjectItemCaseSensitive(reply,"credential");
+        if(cJSON_IsObject(rotation)&&accept_rotated_credentials(rotation)&&ws_client)ws_close(false);
         clear_sent_ack_batch((size_t)sent);
         committed_notice_cursor=final_notice;
         jh2_ble_mark_delivered(final_notice);
