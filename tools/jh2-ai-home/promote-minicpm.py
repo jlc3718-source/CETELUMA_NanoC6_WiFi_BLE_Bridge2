@@ -59,6 +59,7 @@ n='server.mjs'; s=read(n)
 if 'import {gemmaRequest as jh2PrimaryInference}' not in s:
     s=replace(s,'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";',
               'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";\nimport {gemmaRequest as jh2PrimaryInference} from "./ai_home_vision_review.mjs";',n)
+server_line='const localAI=createLocalAI({url:"'+AI_URL+'",model:"'+MODEL+'",request:jh2PrimaryInference});'
 s=regex_replace(s,r'^const localAI=createLocalAI\([^\n]+\);$',server_line,n)
 # The health panel must query MiniCPM on the private AI host, not web-container loopback.
 old_ps="fetch('http://127.0.0.1:11434/api/ps'"
