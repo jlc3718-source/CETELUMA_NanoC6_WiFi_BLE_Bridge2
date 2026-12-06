@@ -1,0 +1,110 @@
+name: JH2 Nano 2.0.23 Bridge Recovery Candidate
+
+on:
+  push:
+    branches:
+      - codex/jh2-nano-2.0.23-bridge-sync-restore-20261206
+    paths:
+      - "JasonHome2NanoC6_IDF/**"
+      - "JasonHome2NanoC6/tools/sign_manifest.py"
+      - ".github/workflows/jh2-nano-223-build-bridge-recovery.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jh2-nano-223-bridge-recovery-candidate
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and sign prerelease candidate only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Build ESP32-C6 runtime with authenticated Oracle bridge
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.1
+          target: esp32c6
+          path: JasonHome2NanoC6_IDF
+          command: idf.py build
+      - name: Verify target endpoint and production bridge flags
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, urllib.request
+          from pathlib import Path
+          sdk = Path("JasonHome2NanoC6_IDF/build/config/sdkconfig.h").read_text()
+          assert "#define CONFIG_JH2_NATIVE_ENABLE_ORACLE 1" in sdk
+          assert "#define CONFIG_JH2_NATIVE_BROWSER_OTA_COMPAT 1" in sdk
+          marker = Path("JasonHome2NanoC6_IDF/main/web_recovery.c").read_text()
+          bridge = Path("JasonHome2NanoC6_IDF/main/bridge.c").read_text()
+          assert '2.0.23-native-oracle-sync' in marker
+          assert 'https_json("/api/curtain-bridge/bootstrap"' not in bridge
+          assert 'https_json("/api/curtain-bridge/sync",data)' in bridge
+          image = Path("JasonHome2NanoC6_IDF/build/jh2_native_ble_probe.bin").read_bytes()
+          assert 0x100000 < len(image) <= 0x160000 and image[0] == 0xe9
+          manifest_url = "https://raw.githubusercontent.com/jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2/jh2-nanoc6-ota/oracle-endpoint.json"
+          with urllib.request.urlopen(manifest_url, timeout=20) as response:
+              manifest = json.load(response)
+          assert "endpoint=https://141.148.12.165/jason-home-2\n" in manifest["payload"]
+          print("BRIDGE_CONFIG_AND_SIGNED_ENDPOINT_INPUTS_VERIFIED", len(image))
+          PY
+      - name: Prepare signed firmware package
+        env:
+          OTA_SIGNING_KEY_B64: ${{ secrets.ANDERSON_OTA_SIGNING_KEY_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$OTA_SIGNING_KEY_B64"
+          mkdir -p signed-package
+          cp JasonHome2NanoC6_IDF/build/jh2_native_ble_probe.bin signed-package/jh2-runtime-2.0.23.bin
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          image = Path("signed-package/jh2-runtime-2.0.23.bin").read_bytes()
+          release = {
+              "product": "jason-home-2-nanoc6",
+              "version": "2.0.23",
+              "commit": os.environ["GITHUB_SHA"],
+              "files": {
+                  "jh2-runtime-2.0.23.bin": {
+                      "bytes": len(image),
+                      "sha256": hashlib.sha256(image).hexdigest()
+                  }
+              }
+          }
+          Path("signed-package/release.json").write_text(json.dumps(release, indent=2) + "\n")
+          PY
+          key="$RUNNER_TEMP/jh2-ota-signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$OTA_SIGNING_KEY_B64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          python3 JasonHome2NanoC6/tools/sign_manifest.py --key "$key" --release signed-package/release.json --output signed-package/latest.json
+      - name: Publish immutable prerelease without activating OTA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=jason-home-2-nanoc6-v2.0.23
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Refusing to replace an existing signed firmware release"
+            exit 1
+          fi
+          gh release create "$tag" signed-package/jh2-runtime-2.0.23.bin signed-package/latest.json signed-package/release.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Jason Home 2 NanoC6 2.0.23 | Bridge Recovery Candidate" \
+            --notes "Signed prerelease candidate. Enables the authenticated Oracle sync bridge and uses the signed 141.148.12.165 endpoint manifest. It does not update jh2-nanoc6-ota/latest.json and is not installed on a device. Physical command-acknowledgment and playback acceptance are still required."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JH2-2.0.23-SIGNED-BRIDGE-RECOVERY-CANDIDATE
+          path: signed-package/
+          if-no-files-found: error
+          retention-days: 14
