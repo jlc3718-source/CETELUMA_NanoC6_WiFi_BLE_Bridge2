@@ -205,7 +205,7 @@ export function createAutonomous({read,write,context,prepare,publish,planAllowed
       await serial(quarantine);
       const s=state();
       if(s.revision>0&&s.publishedRevision!==s.revision)await serial(()=>deliver(state()));
-      const contexts=await contextsFor(),window=contexts.slice(0,7);
+      const contexts=await contextsFor(),window=contexts.slice(0,2);
       const current=state();const calendar=calendarFor(contexts);
       if(JSON.stringify(current.calendar)!==JSON.stringify(calendar))update({calendar});
       const pending=state().regenerate||{};
@@ -213,7 +213,7 @@ export function createAutonomous({read,write,context,prepare,publish,planAllowed
       const seen=new Set(),duplicates=new Set();
       for(const c of window){const p=state().plans.find(p=>same(p,c));if(!p)continue;if(seen.has(p.assetSha)||!pertinentPalette(p,p.colors)||p.catalogVersion!==4)duplicates.add(c.night);seen.add(p.assetSha);}
       const ctx=window.find(c=>pending[c.night]&&(retry.get(c.night)||0)<=clock())||window.find(c=>duplicates.has(c.night)&&(retry.get(c.night)||0)<=clock())||window.find(c=>!state().plans.some(p=>same(p,c))&&(retry.get(c.night)||0)<=clock());
-      if(!ctx){const ready=window.every(c=>state().plans.some(p=>same(p,c))&&!pending[c.night]&&!duplicates.has(c.night));if(ready)update({status:'Seven-day shows ready',lastError:null});return}
+      if(!ctx){const ready=window.every(c=>state().plans.some(p=>same(p,c))&&!pending[c.night]&&!duplicates.has(c.night));if(ready)update({status:'Two-day plan ready',lastError:null});return}
       const generation=pending[ctx.night]||0,old=state().plans.find(p=>p.night===ctx.night),replacing=!!generation||duplicates.has(ctx.night);
       const otherPlans=state().plans.filter(p=>p.night!==ctx.night&&p.end>clock());
       const excluded=[...otherPlans,...(replacing&&old?[old]:[])];
@@ -257,7 +257,7 @@ export function createAutonomous({read,write,context,prepare,publish,planAllowed
       return publicState();
     },
     async regenerate(night){
-      const cs=await contextsFor();if(!cs.slice(0,7).some(c=>c.night===night))throw fail('Select one of the upcoming seven nights',400);
+      const cs=await contextsFor();if(!cs.slice(0,2).some(c=>c.night===night))throw fail('Select one of the upcoming two nights',400);
       await serial(async()=>{const s=state();if(!s.plans.some(p=>p.night===night))throw fail('This show is still being prepared',409);if(s.regenerate?.[night])return;update({regenerate:{...s.regenerate,[night]:Math.max(1,clock())},status:'Regenerating '+night});retry.delete(night)});
       void tick();return publicState();
     },
