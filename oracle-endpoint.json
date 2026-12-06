@@ -1,5 +1,5 @@
 {
   "schema": 1,
-  "payload": "product=jason-home-2-oracle-endpoint\nrevision=1796480808\nendpoint=https://141.148.12.165/jason-home-2\n",
-  "signature": "MEUCIQCFBzXauj5Rw235dCR2FgvxQYcrjjhFPcVQp0sYMPXfUAIgJqoDgeZSO28vaTX5ewTV2snCAt3ObZCqkS3hUpczjdQ="
+  "payload": "product=jason-home-2-oracle-endpoint\nrevision=1796584236\nendpoint=https://jasonhome.31.132.62.56.sslip.io/jason-home-2\n",
+  "signature": "MEYCIQCDp07A8aDpw3zWIvasjL8z4/ASpa59AXBgipv4kDreqwIhAKPxpSe1AQJoRAeMlpFEtoDhq97YHxT1NO/9gdWe1AbV"
 }
