@@ -112,6 +112,12 @@ for(const p of paths){
 }
 if(!found)console.log('JH2_STATE_READONLY '+JSON.stringify({error:'matching database not found',candidateCount:paths.size}));
 '''
+                  audit=subprocess.run(cmd+["sudo -n docker exec -i jason-home-2-web node --input-type=module"],input=db_code,capture_output=True,text=True,timeout=45)
+                  if audit.returncode:
+                      log("JH2_STATE_READONLY_FAILED "+str(audit.returncode))
+                      for line in audit.stderr.splitlines()[-4:]: log("JH2_STATE_READONLY_ERR "+line[:180])
+                  else:
+                      for line in audit.stdout.splitlines(): log(line[:4000])
                   return
                   with sync_playwright() as p:
                       browser=p.chromium.launch(headless=True)
