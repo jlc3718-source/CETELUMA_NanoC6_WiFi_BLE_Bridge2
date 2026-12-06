@@ -183,6 +183,7 @@ jobs:
           done
           test "$UNLOADED" = 1
           echo AI_DEPLOY_MODEL_UNLOADED_AFTER_IMAGE_CHECK
+          echo "AI_DEPLOY_MODEL_SMOKE_PASSED text_and_image model=$MODEL"
           files=(server.mjs local_ai.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs ai_home_vision_review.mjs web/anderson_home.html web/ai-home.js)
           for f in "${files[@]}"; do
             mkdir -p "$B/$(dirname "$f")" "$S/$(dirname "$f")"
