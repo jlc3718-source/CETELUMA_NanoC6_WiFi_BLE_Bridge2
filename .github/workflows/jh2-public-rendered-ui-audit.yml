@@ -71,6 +71,12 @@ jobs:
                   probe=subprocess.run(cmd+["sudo -n docker exec jason-home-2-web node -e 'process.stdout.write(process.env.JH2_UPSTREAM_TOKEN||\"\")'"],capture_output=True,text=True,timeout=30)
                   if probe.returncode or not probe.stdout.strip():raise RuntimeError("Existing app credential unavailable")
                   token=probe.stdout.strip()
+                  # Read the exact deployed health-probe source without exposing any app credentials.
+                  inspect=subprocess.run(cmd+["sudo -n docker exec jason-home-2-web sh -c 'grep -nE \"system-health|api/ps|11434/api/ps\" /app/server.mjs'"],capture_output=True,text=True,timeout=30)
+                  if inspect.returncode==0:
+                      for line in inspect.stdout.splitlines(): log(line)
+                  else:
+                      log("SERVER_HEALTH_SOURCE_UNAVAILABLE")
                   with sync_playwright() as p:
                       browser=p.chromium.launch(headless=True)
                       context=browser.new_context(ignore_https_errors=True,viewport={"width":412,"height":850},is_mobile=True,has_touch=True)
