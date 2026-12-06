@@ -1,185 +1,48 @@
-name: Inspect JH2 system-health handler read-only
+name: JH2 public HTTPS and authentication smoke test
 on:
   workflow_dispatch:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-public-rendered-ui-audit.yml]
 permissions:
   contents: read
-  actions: read
 concurrency:
-  group: jh2-amd-web-cutover-preflight
+  group: jh2-ai-home-production
   cancel-in-progress: false
 jobs:
-  repair:
+  public-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
-    env:
-      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
-      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    timeout-minutes: 5
     steps:
-      - name: Read-only deployed health-handler inspection
+      - name: Verify real public HTTPS, health and anonymous rejection
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --quiet 'oci==2.191.0' playwright
-          python - <<'PY'
-          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time, re, shlex
-          from cryptography.hazmat.primitives import serialization
-          import oci
-          from oci.pagination import list_call_get_all_results as all_pages
-          from oci.exceptions import ServiceError
-
-          NAMES = ("Jason-Home-2-AMD-Temporary",)
-          SHAPE = "VM.Standard.E2.1.Micro"
-          REGION = "us-ashburn-1"
-          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
-          def log(msg):
-              print(msg, flush=True)
-          def safe_call(fn, *args, **kwargs):
-              return fn(*args, **kwargs)
-          def main():
-              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
-              conf["region"] = REGION
-              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
-              # Reconstruct the identifier when the original Cloud Shell command left it blank.
-              if not conf.get("fingerprint"):
-                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
-                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
-                  del private_key
-              oci.config.validate_config(conf)
-              compartment = conf["tenancy"]
-              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
-              compute = oci.core.ComputeClient(conf, **options)
-              block = oci.core.BlockstorageClient(conf, **options)
-              network = oci.core.VirtualNetworkClient(conf, **options)
-              identity = oci.identity.IdentityClient(conf, **options)
-              limits = oci.limits.LimitsClient(conf, **options)
-              matches = [x for x in all_pages(compute.list_instances, compartment).data if x.display_name == "Jason-Home-2-AMD-Temporary" and x.lifecycle_state == "RUNNING" and x.shape == SHAPE]
-              if len(matches) != 1:
-                  raise RuntimeError("AMD target unavailable")
-              x=matches[0]
-              vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
-              ip=next((v.public_ip for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary and v.public_ip),None)
-              if ip != "141.148.12.165": raise RuntimeError("AMD target address mismatch")
-              with tempfile.TemporaryDirectory() as tmp:
-                  key=os.path.join(tmp,"key")
-                  with open(key,"w") as f: f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
-                  os.chmod(key,0o600)
-                  cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+ip]
-                  from playwright.sync_api import sync_playwright
-                  # The existing application credential stays in process memory, never logs or artifacts.
-                  probe=subprocess.run(cmd+["sudo -n docker exec jason-home-2-web node -e 'process.stdout.write(process.env.JH2_UPSTREAM_TOKEN||\"\")'"],capture_output=True,text=True,timeout=30)
-                  if probe.returncode or not probe.stdout.strip():raise RuntimeError("Existing app credential unavailable")
-                  token=probe.stdout.strip()
-                  # Read the exact deployed health-probe source without exposing any app credentials.
-                  inspect=subprocess.run(cmd+["sudo -n docker exec jason-home-2-web node -e 'const s=require(\"fs\").readFileSync(\"/app/server.mjs\",\"utf8\").split(\"\\n\"),i=s.findIndex(x=>x.includes(\"/api/system-health\"));for(const l of s.slice(i,i+45))if(/resident|model|11434|fetch\\(|api\\/|ai\\.|status|return send/i.test(l))console.log(\"SERVER_HEALTH \"+l.replace(/(password|token|secret|api.?key)[^,;)]*/ig,\"[redacted]\"))'"],capture_output=True,text=True,timeout=30)
-                  if inspect.returncode==0:
-                      for line in inspect.stdout.splitlines(): log(line)
-                  else:
-                      log("SERVER_HEALTH_SOURCE_UNAVAILABLE")
-                  db_code = r'''import fs from 'node:fs';
-import {DatabaseSync} from 'node:sqlite';
-const paths=new Set();
-for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
- try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd')){
-  try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}
- }}catch{}
-}
-let found=false;
-for(const p of paths){
- let db;
- try{
-  db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=3000; PRAGMA query_only=ON');
-  const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
-  if(!tables.has('ai_home_vision_v1')||!tables.has('meta'))continue;
-  const rows=db.prepare('SELECT review,analysis,updated FROM ai_home_vision_v1').all();
-  const byReview={},byModel={},versions={};let visualValid=0,scanFailures=0,lastUpdated=0;
-  for(const row of rows){
-   byReview[row.review]=(byReview[row.review]||0)+1;lastUpdated=Math.max(lastUpdated,Number(row.updated)||0);
-   try{const a=JSON.parse(row.analysis||'{}');if(a.visualValid===true)visualValid++;if(a.scanFailure===true)scanFailures++;if(a.model)byModel[a.model]=(byModel[a.model]||0)+1;if(a.analysisVersion)versions[a.analysisVersion]=(versions[a.analysisVersion]||0)+1}catch{}
-  }
-  let authority={};try{authority=JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get('aiHomeAuthorityV2')?.value||'{}')}catch{}
-  let curtain={};
-  if(tables.has('curtain_meta')){
-   const get=k=>{try{return JSON.parse(db.prepare('SELECT value FROM curtain_meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
-   const seen=get('lastSeen'),st=get('status');
-   curtain={lastSeenAgeSeconds:typeof seen==='number'?Math.max(0,Math.round((Date.now()-seen)/1000)):null,connected:st?.curtain?.connected??st?.connected??null,firmware:st?.firmwareVersion??st?.version??null,queued:st?.queued??null};
-  }
-  let commands=[];
-  if(tables.has('curtain_commands'))commands=db.prepare("SELECT action,source,state FROM curtain_commands ORDER BY id DESC LIMIT 5").all();
-  console.log('JH2_STATE_READONLY '+JSON.stringify({visionRows:rows.length,byReview,visualValid,scanFailures,byModel,versions,lastUpdatedAgeSeconds:lastUpdated?Math.max(0,Math.round((Date.now()-lastUpdated)/1000)):null,masterEnabled:authority.enabled===true,revision:authority.revision,publishedRevision:authority.publishedRevision,calendarDays:Array.isArray(authority.calendar)?authority.calendar.length:null,planNights:(authority.plans||[]).map(x=>x.night),curtain,recentCommands:commands}));
-  found=true;db.close();break;
- }catch{try{db?.close()}catch{}}
-}
-if(!found)console.log('JH2_STATE_READONLY '+JSON.stringify({error:'matching database not found',candidateCount:paths.size}));
-'''
-                  audit=subprocess.run(cmd+["sudo -n docker exec -i jason-home-2-web node --input-type=module"],input=db_code,capture_output=True,text=True,timeout=45)
-                  if audit.returncode:
-                      log("JH2_STATE_READONLY_FAILED "+str(audit.returncode))
-                      for line in audit.stderr.splitlines()[-4:]: log("JH2_STATE_READONLY_ERR "+line[:180])
-                  else:
-                      for line in audit.stdout.splitlines(): log(line[:4000])
-                  return
-                  with sync_playwright() as p:
-                      browser=p.chromium.launch(headless=True)
-                      context=browser.new_context(ignore_https_errors=True,viewport={"width":412,"height":850},is_mobile=True,has_touch=True)
-                      page=context.new_page()
-                      errors=[]
-                      failures=[]
-                      page.on("pageerror",lambda e:errors.append(str(e).splitlines()[0][:180]))
-                      page.on("response",lambda r:failures.append((r.status,r.url.split("?")[0].rsplit("/",1)[-1])) if r.status>=400 else None)
-                      origin="https://"+ip
-                      url=origin+"/jason-home-2/"
-                      initial=page.goto(url,wait_until="domcontentloaded",timeout=30000)
-                      log("PUBLIC_LANDING_HTTP "+str(initial.status))
-                      if page.locator("#token").count():
-                          page.locator("#token").fill(token)
-                          page.locator("#login button").click()
-                          page.wait_for_selector(".nav",timeout=25000)
-                      else:
-                          page.wait_for_selector(".nav",timeout=15000)
-                      page.wait_for_timeout(2000)
-                      log("PUBLIC_PATH "+page.url.split("?")[0])
-                      log("VISIBLE_TABS "+json.dumps(page.locator(".nav .tab:visible").evaluate_all("(xs)=>xs.map(x=>({tab:x.dataset.tab,label:x.textContent.trim()}))")))
-                      log("STATIC_SCRIPT_TAGS "+json.dumps(page.locator("script[src]").evaluate_all("(xs)=>xs.map(x=>x.getAttribute('src'))")))
-                      for key in ["home","ai","ai-home","events","favorites","curtain","settings"]:
-                          button=page.locator('.nav .tab[data-tab="'+key+'"]')
-                          if not button.count() or not button.first.is_visible():
-                              log("BROWSER_TAB_MISSING "+key);continue
-                          try:
-                              button.first.click(timeout=5000)
-                              page.wait_for_timeout(1200)
-                              active=page.locator(".page.active").evaluate_all("(xs)=>xs.map(x=>x.dataset.page)")
-                              log("BROWSER_TAB "+key+" active="+json.dumps(active))
-                              if key=="ai-home":
-                                  log("AI_UI_ELEMENTS "+json.dumps({k:page.locator("#"+k).count() for k in ["aihToggle","aihPlans","aihCurrentCurtain","aihReview","aihProgress","aihStop"]}))
-                                  page.wait_for_timeout(8000)
-                                  log("AI_WEEKLY_CARDS "+str(page.locator("#aihPlans .aihCard").count()))
-                                  log("AI_STATUS_TEXT "+json.dumps({k:page.locator("#"+k).inner_text()[:180] for k in ["aihProgress","aihState","aihModel"]}))
-                                  log("AI_PLANS_TEXT "+page.locator("#aihPlans").inner_text()[:180])
-                              if key=="curtain":
-                                  log("CURTAIN_SUBTABS "+json.dumps(page.locator(".jh2-curtain-subnav button").all_text_contents()))
-                                  if page.locator("#jh2LibraryTab").count():
-                                      page.locator("#jh2LibraryTab").click(timeout=5000)
-                                      page.wait_for_timeout(1500)
-                                      page.wait_for_timeout(4000)
-                                      log("BROWSER_LIBRARY_CARDS "+str(page.locator("#jh2LibraryPanel article").count()))
-                                      log("LIBRARY_PANEL_STATUS "+page.locator("#jh2LibraryPanel p[role=status]").inner_text()[:180])
-                                      for source in ["internet","funimada","factory"]:
-                                          page.locator("#jh2LibraryPanel select").select_option(source)
-                                          page.wait_for_timeout(1000)
-                                          log("BROWSER_LIBRARY "+source+" cards="+str(page.locator("#jh2LibraryPanel article").count())+" images="+str(page.locator("#jh2LibraryPanel img").count()))
-                              if key=="settings":log("HEALTH_BUTTON "+str(page.locator("#aihHealthOpen").count()))
-                          except Exception as e:log("BROWSER_TAB_ERROR "+key+" "+type(e).__name__)
-                      for err in errors[:20]:
-                          # Error class only; no text possibly derived from private settings.
-                          log("BROWSER_JS_ERROR "+(re.match(r'^[A-Za-z]+Error',err).group(0) if re.match(r'^[A-Za-z]+Error',err) else "JavaScriptError"))
-                      log("BROWSER_HTTP_FAILURES "+json.dumps(failures[:40]))
-                      # Check actual browser request URLs and JSON without logging private settings.
-                      log("BROWSER_API_PROBE "+json.dumps(page.evaluate("""async()=>{const results={};for(const [k,path,opt] of [['gallery','./api/curtain/library?source=funimada&limit=3',{}],['ai','./api/ai-home',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'status'})}]]){try{const r=await fetch(path,{...opt,credentials:'same-origin'});let j;try{j=await r.json()}catch{}results[k]={http:r.status,url:new URL(r.url).pathname,type:r.headers.get('content-type'),keys:Object.keys(j||{}),total:j?.total,items:j?.items?.length,calendar:j?.calendar?.length,plans:j?.plans?.length,error:j?.error?String(j.error).slice(0,140):null}}catch(e){results[k]={error:e.name}}}return results}""")))
-                      browser.close()
-          try:
-              main()
-          except Exception as e:
-              log("PUBLIC_BROWSER_INSPECTION_FAILED "+type(e).__name__)
-              raise SystemExit(1)
+          python3 - <<'PY'
+          import json,urllib.request,urllib.error,time
+          base='https://141.148.12.165/jason-home-2'
+          mcp='https://oracle-home-dev.141.148.12.165.sslip.io'
+          def checked(url,expect=200,body=None):
+              req=urllib.request.Request(url,data=body,headers={'Content-Type':'application/json'} if body else {})
+              start=time.monotonic()
+              try:
+                  with urllib.request.urlopen(req,timeout=30) as r:
+                      code=r.status;data=r.read();ctype=r.headers.get('Content-Type','')
+              except urllib.error.HTTPError as e:
+                  code=e.code;data=b'';ctype=''
+              assert code==expect,f'Unexpected HTTP {code}, expected {expect}'
+              print('JH2_PUBLIC_CHECK',url,code,round((time.monotonic()-start)*1000),flush=True)
+              return data,ctype
+          page,typ=checked(base+'/')
+          assert 'text/html' in typ and len(page)>200,'Missing public web page'
+          health,_=checked(base+'/api/health')
+          assert json.loads(health).get('ok') is True
+          checked(base+'/api/curtain/status',401)
+          health,_=checked(mcp+'/health')
+          assert json.loads(health).get('ok') is True
+          issuer,_=checked(mcp+'/.well-known/oauth-authorization-server')
+          assert json.loads(issuer).get('issuer')==mcp
+          checked(mcp+'/.well-known/oauth-protected-resource/mcp')
+          checked(mcp+'/mcp',401,b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+          print('JH2_PUBLIC_HTTPS_AUTH_SMOKE_PASS')
           PY
