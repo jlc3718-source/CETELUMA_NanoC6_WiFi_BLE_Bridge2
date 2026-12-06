@@ -305,9 +305,11 @@ static bool stream_local_once(asset_job *job,const char *path,bool *first_sent,b
                 if(ble_ms>max_ble_ms)max_ble_ms=ble_ms;
                 if(ble_ms>adjusted)++frame_deadline_overruns;
             }
-            // BLE transmission counts against frame dwell time. When overrun,
-            // send the next frame without introducing an additional pause.
-            const int64_t deadline=frame_started_us+(int64_t)adjusted*1000;
+            // Preserve the source frame period where possible, but never
+            // immediately flood the controller after a transmission overrun.
+            const int64_t target=frame_started_us+(int64_t)adjusted*1000;
+            const int64_t recovery=esp_timer_get_time()+60000LL;
+            const int64_t deadline=target>recovery?target:recovery;
             while(!verify_only&&wanted(job->generation)){
                 const int64_t left=deadline-esp_timer_get_time();
                 if(left<=0)break;

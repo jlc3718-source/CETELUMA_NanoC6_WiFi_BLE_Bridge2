@@ -920,10 +920,22 @@ bool jh2_ble_asset_packet(uint8_t channel,const uint8_t *bytes,size_t len){
     if(channel!=1 || !heart)return false;
     // Native SmartDawn doodle/image characteristic supports no-response
     // writes; periodically yield so the BLE controller can drain its HCI TX.
-    int rc=ble_gattc_write_no_rsp_flat(connection,heart,bytes,(uint16_t)len);
-    static unsigned since_yield=0;
-    if(rc==0 && (++since_yield%6)==0)vTaskDelay(pdMS_TO_TICKS(3));
-    return rc==0;
+    // Limit only animation data, not ordinary control writes. No-response
+    // success means queued locally, not processed by the curtain.
+    const uint16_t conn=connection;
+    for(unsigned attempt=0;attempt<4;attempt++){
+        if(connection!=conn)return false;
+        int rc=ble_gattc_write_no_rsp_flat(conn,heart,bytes,(uint16_t)len);
+        if(rc==0){
+            vTaskDelay(pdMS_TO_TICKS(30)+1);
+            return connection==conn;
+        }
+        // Retry only transient local queue exhaustion, never an ambiguous
+        // over-the-air completion or an invalid/disconnected characteristic.
+        if(rc!=BLE_HS_ENOMEM && rc!=BLE_HS_EBUSY && rc!=BLE_HS_EAGAIN)return false;
+        vTaskDelay(pdMS_TO_TICKS(40*(attempt+1))+1);
+    }
+    return false;
 }
 static int raw_write_done(uint16_t conn,const struct ble_gatt_error *err,
                           struct ble_gatt_attr *attr,void *arg){
