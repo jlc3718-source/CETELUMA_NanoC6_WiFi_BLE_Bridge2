@@ -1,0 +1,102 @@
+name: JH2 final non-destructive UI and calendar acceptance
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-ui-calendar-acceptance.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify live UI, same-revision calendar and isolated AI serialization
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          ssh "${OPT[@]}" "$HOST" bash -s <<'REMOTE'
+          set -euo pipefail
+          G=jason-home-2-web
+          C=jason-home
+          free -m
+          vmstat 1 4
+          sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import vm from 'node:vm';
+          import {createHash} from 'node:crypto';
+          const base='http://127.0.0.1:8081',core='http://127.0.0.1:8080',auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
+          async function get(url,options={}){
+            const t=Date.now();
+            const r=await fetch(url,{...options,headers:{...auth,...options.headers},signal:AbortSignal.timeout(30000)});
+            const j=await r.json();
+            console.log('JH2_ACCEPT_API '+JSON.stringify({path:new URL(url).pathname,http:r.status,ms:Date.now()-t,enabled:j.enabled,modelReady:j.modelReady,online:j.online,revision:j.revision,calendarFresh:j.calendarFresh,visionError:j.vision?.lastError,authoritySynced:j.authoritySynced,plans:j.plans?.length}));
+            return {r,j};
+          }
+          const state=await get(base+'/api/state');assert.equal(state.r.status,200);
+          const night=await get(base+'/api/night-calendar?year=2026&month=12');assert.equal(night.r.status,200);assert.ok(Array.isArray(night.j.days));
+          const curtain=await get(base+'/api/curtain/status');assert.equal(curtain.r.status,200);assert.equal(curtain.j.online,true);
+          const c1=await get(core+'/api/calendar');assert.equal(c1.r.status,200);
+          const cfg=c1.j.calendar;
+          assert.ok(cfg&&Number.isInteger(cfg.revision)&&cfg.revision>0,'Calendar revision not eligible for safe no-op');
+          const digest=c=>createHash('sha256').update(JSON.stringify(c)).digest('hex');
+          const hash=digest(cfg);
+          // The existing server explicitly rejects differing data at the same revision.
+          // No new revision, settings change, or lighting command is submitted.
+          const noop=await get(core+'/api/calendar/sync',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(cfg)});
+          const c2=await get(core+'/api/calendar');
+          assert.equal(digest(c2.j.calendar),hash,'Calendar changed during no-op test');
+          console.log('JH2_CALENDAR_NOOP '+JSON.stringify({http:noop.r.status,unchanged:noop.j.unchanged===true,revision:cfg.revision,preserved:true}));
+          const ai=()=>get(base+'/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
+          let ar=await ai();for(let i=0;i<3&&!ar.j.modelReady;i++){await new Promise(r=>setTimeout(r,3000));ar=await ai()}
+          console.log('JH2_AI_FINAL '+JSON.stringify({http:ar.r.status,ready:ar.j.modelReady,authority:ar.j.enabled,plans:ar.j.plans?.length,calendarDays:ar.j.calendar?.length,visionError:ar.j.vision?.lastError,authoritySynced:ar.j.authoritySynced}));
+          const response=await fetch(base+'/',{headers:auth,signal:AbortSignal.timeout(20000)});const html=await response.text();assert.ok(response.ok&&html.includes('jh2PreviewSelected'));
+          const p=html.indexOf('let jh2PreviewSelected=false'),q=html.indexOf('async function manual(',p);
+          assert.ok(p>=0&&q>p);
+          const ctx=vm.createContext({console,Event:class{},window:{dispatchEvent(){}},namedHouseColor:x=>x,kickAnimation(){},$:()=>({textContent:'',value:'',_syncEffectButtons(){}})});
+          vm.runInContext('let running={},preview={};'+html.slice(p,q),ctx);
+          vm.runInContext('setRunning("live",["#ffffff"],"Static");setPreview("chosen",["#ff0000"],"Flash");jh2ApplyingLiveState=true;setRunning("new live",["#00ff00"],"Jump");',ctx);
+          assert.equal(vm.runInContext('preview.name',ctx),'chosen');
+          assert.equal(vm.runInContext('running.name',ctx),'new live');
+          vm.runInContext('jh2ApplyingLiveState=false;setRunning("manual",["#0000ff"],"Static");',ctx);
+          assert.equal(vm.runInContext('preview.name',ctx),'manual');
+          console.log('JH2_PREVIEW_BEHAVIOR_PASS');
+          const p2=html.indexOf('let stateRequest=null;function loadState()'),q2=html.indexOf('function overlapHelp()',p2);
+          assert.ok(p2>=0&&q2>p2);
+          const badge={textContent:'Connecting',classList:{remove(){},add(){}}};
+          const cx=vm.createContext({$:()=>badge,api:async()=>({}),applyState(){},loadFavorites(){},API_MODE:true});
+          vm.runInContext(html.slice(p2,q2),cx);
+          await vm.runInContext('loadState()',cx);
+          assert.equal(badge.textContent,'● Connected');
+          console.log('JH2_CONNECTION_BADGE_BEHAVIOR_PASS');
+          const src=fs.readFileSync('/app/ai_home_vision_review.mjs','utf8');
+          const a=src.indexOf('let inferenceChain=Promise.resolve()'),b=src.indexOf('// Node fetch',a);
+          assert.ok(a>=0&&b>a);
+          const sc=vm.createContext({});
+          vm.runInContext(src.slice(a,b).replace('export function','function'),sc);
+          const result=await vm.runInContext('(async()=>{let active=0,max=0,completed=[];const job=n=>gemmaInference(async()=>{max=Math.max(max,++active);await Promise.resolve();active--;completed.push(n);if(n===2)throw Error("isolated failure");return n});const out=await Promise.allSettled([job(1),job(2),job(3),job(4)]);return {max,completed,states:out.map(x=>x.status)}})()',sc);
+          assert.equal(result.max,1);assert.equal(JSON.stringify(result.completed),'[1,2,3,4]');assert.equal(result.states[3],'fulfilled');
+          console.log('JH2_SERIALIZATION_BEHAVIOR_PASS '+JSON.stringify(result));
+          NODE
+          echo JH2_FINAL_ACCEPTANCE_COMPLETE
+          REMOTE
