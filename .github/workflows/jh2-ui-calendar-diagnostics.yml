@@ -39,33 +39,35 @@ jobs:
           G=jason-home-2-web
           sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
           import fs from 'node:fs';
-          const files=['web/v3_mockup.js','web/night_calendar.js','web/curtain.js','web/anderson_home.html','web/ai-home.js'];
-          const patterns=[
-            ['Connecting',/\bConnecting\b/gi],['status poll',/pollStatus|refreshStatus|fetchStatus|\/api\/status|api\(['"]status/gi],['calendar save',/saveCalendar|calendarSave|\/api\/calendar|saveNightCalendar/gi],['preview',/previewMode|previewSelection|previewEvent|previewDate|previewActive|setPreview|previewFast|previewUntil/gi]
-          ];
+          const files=['web/anderson_home.html','web/night_calendar.js','server.mjs','ai_home_gateway_authority.mjs'];
+          const patterns={
+            'web/anderson_home.html':[/connectionBadge/g,/function setPreview\(/g,/preview\s*=\s*null/g,/async function (?:manual|refresh|poll|loadState|sync|api)\(/g,/previewEvent/g,/["'](?:calendar|status)["']/g],
+            'web/night_calendar.js':[/fetch\(/g,/async function/g,/save/g,/preview/g],
+            'server.mjs':[/path===[\"']\/api\/status[\"']/g,/path===[\"']\/api\/[^\"']*calendar[^\"']*[\"']/g,/async function upstream\(/g,/async function authenticatedRead\(/g,/async function.*(?:Calendar|Status)\(/g],
+            'ai_home_gateway_authority.mjs':[/boundedCore/g,/const status=async/g,/const model=/g]
+          };
+          const safe=x=>!/(?:\bpin\b|token|secret|password|credential|authorization|api.?key|private.?key|process\.env|[A-Za-z0-9_-]{32,})/i.test(x);
           for(const f of files){
-            const path='/app/'+f;
-            if(!fs.existsSync(path)){console.log('JH2_UI_MISSING '+f);continue;}
-            const s=fs.readFileSync(path,'utf8');
-            console.log('JH2_UI_FILE '+JSON.stringify({file:f,bytes:s.length}));
-            for(const [name,rx] of patterns){
-              const hits=[...s.matchAll(rx)];
-              console.log('JH2_UI_MATCHES '+JSON.stringify({file:f,name,count:hits.length}));
-              for(const m of hits.slice(0,5)){
-                const part=s.slice(Math.max(0,m.index-160),m.index+m[0].length+220).replace(/\s+/g,' ');
-                if(/pin|token|secret|password|credential|authorization|api.?key|[A-Za-z0-9_-]{32,}/i.test(part))continue;
-                console.log('JH2_UI_CONTEXT '+JSON.stringify({file:f,name,part}));
+            const src=fs.readFileSync('/app/'+f,'utf8');
+            for(const rx of patterns[f]){
+              const matches=[...src.matchAll(rx)];
+              console.log('JH2_MATCH '+JSON.stringify({file:f,pattern:String(rx),count:matches.length}));
+              for(const m of matches.slice(0,18)){
+                let p=src.slice(Math.max(0,m.index-120),m.index+m[0].length+850);
+                const lines=p.split('\n').filter(safe);
+                p=lines.join(' ').replace(/\s+/g,' ');
+                if(p&&safe(p))console.log('JH2_CONTEXT '+JSON.stringify({file:f,pattern:String(rx),offset:m.index,text:p.slice(0,1000)}));
               }
             }
           }
           const base='http://127.0.0.1:8081',auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
-          for(const [name,path] of [['core','/api/status'],['health','/api/health'],['curtain','/api/curtain/status'],['system','/api/system-health'],['calendar','/api/calendar']]){
+          for(let i=0;i<3;i++){
             const start=Date.now();
             try{
-              const r=await fetch(base+path,{headers:auth,signal:AbortSignal.timeout(15000)});
+              const r=await fetch(base+'/api/status',{headers:auth,signal:AbortSignal.timeout(20000)});
               const j=await r.json();
-              console.log('JH2_UI_API '+JSON.stringify({name,http:r.status,ms:Date.now()-start,ok:j.ok,online:j.online,firmware:typeof j.firmware==='string'?j.firmware:j.firmware?.version,keys:Object.keys(j).slice(0,30)}));
-            }catch(e){console.log('JH2_UI_API '+JSON.stringify({name,error:e.message,ms:Date.now()-start}));}
+              console.log('JH2_CORE_SAMPLE '+JSON.stringify({http:r.status,ms:Date.now()-start,ok:j.ok,controller:j.controller,automationOwner:j.automationOwner,calendarFields:Object.keys(j.calendar||{}),deviceCount:Array.isArray(j.devices)?j.devices.length:undefined}));
+            }catch(e){console.log('JH2_CORE_SAMPLE '+JSON.stringify({error:e.message,ms:Date.now()-start}));}
           }
           NODE
           echo JH2_UI_CALENDAR_DIAGNOSTICS_COMPLETE
