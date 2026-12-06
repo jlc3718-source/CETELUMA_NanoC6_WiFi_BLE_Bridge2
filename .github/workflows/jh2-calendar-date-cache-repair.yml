@@ -39,7 +39,7 @@ jobs:
           ssh "${OPT[@]}" "$HOST" bash -s -- "$R" <<'REMOTE'
           set -euo pipefail
           umask 077
-          R="$1"; C=jason-home; G=jason-home-2-web; F=/app/dist/shared/scheduler.js
+          R="$1"; C=jason-home; G=jason-home-2-web; F=/app/dist/scheduler.js
           sudo -n docker cp "$C:$F" "$R/original.js"
           sudo -n chown "$(id -u):$(id -g)" "$R/original.js"
           OLD="$(sha256sum "$R/original.js" | cut -d' ' -f1)"
@@ -47,7 +47,19 @@ jobs:
           python3 - "$R" <<'PY'
           import pathlib,sys
           r=pathlib.Path(sys.argv[1]);s=(r/'original.js').read_text()
-          assert 'jh2CachedDateTimeFormat' in s and 'jh2UtcCache' not in s
+          assert 'jh2UtcCache' not in s
+          if 'jh2CachedDateTimeFormat' not in s:
+              anchor='new Intl.DateTimeFormat("en-US", {'
+              assert s.count(anchor)==3,'Unexpected root scheduler formatter anchors'
+              s=s.replace(anchor,'jh2CachedDateTimeFormat("en-US", {')
+              s='''const jh2Formatters = new Map();
+          function jh2CachedDateTimeFormat(locale, options) {
+              const key=JSON.stringify([locale,options]);
+              let f=jh2Formatters.get(key);
+              if(!f){f=new Intl.DateTimeFormat(locale,options);if(jh2Formatters.size>=32)jh2Formatters.delete(jh2Formatters.keys().next().value);jh2Formatters.set(key,f);}
+              return f;
+          }
+          '''.replace('\n          ','\n')+s
           def edit(a,b):
               global s
               assert s.count(a)==1,'Unexpected date function source'
@@ -97,8 +109,8 @@ jobs:
           trap rollback EXIT
           sudo -n docker exec "$C" cp -a /app/dist/shared "$T/shared"
           sudo -n docker exec "$C" sh -c 'printf "{\"type\":\"module\"}\n" > "$1/package.json"' sh "$T"
-          sudo -n docker cp "$R/staged.js" "$C:$T/shared/scheduler.js"
-          sudo -n docker exec -u 0 "$C" chmod 644 "$T/shared/scheduler.js"
+          sudo -n docker cp "$R/staged.js" "$C:$T/scheduler.js"
+          sudo -n docker exec -u 0 "$C" chmod 644 "$T/scheduler.js"
           sudo -n docker exec "$C" test -f /app/dist/calendar.js
           sudo -n docker exec "$C" cp /app/dist/calendar.js "$T/calendar.js"
           sudo -n docker exec -i "$G" node --input-type=module - > "$R/calendar-test.json" <<'NODE'
