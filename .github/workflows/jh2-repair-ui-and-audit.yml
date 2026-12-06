@@ -1,0 +1,104 @@
+name: JH2 targeted UI repair and read-only audit
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-repair-ui-and-audit.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate and apply only AI Home client
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          P=tools/jh2-ai-home/active-ai-home.js
+          node --check "$P"
+          OLD="$(git show 3202fc11acbb659d0720c9d26dc5d1c0425e9d4d:"$P" | sha256sum | cut -d' ' -f1)"
+          NEW="$(sha256sum "$P" | cut -d' ' -f1)"
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          R="$(ssh "${OPT[@]}" "$HOST" 'umask 077; mktemp -d /var/backups/jh2-ai-home/ui-repair.XXXXXXXX')"
+          case "$R" in /var/backups/jh2-ai-home/ui-repair.*) ;; *) exit 1;; esac
+          scp "${OPT[@]}" "$P" "$HOST:$R/new.js"
+          ssh "${OPT[@]}" "$HOST" bash -s -- "$R" "$OLD" "$NEW" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          R="$1"; OLD="$2"; NEW="$3"; G=jason-home-2-web
+          F=/app/web/ai-home.js
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
+          current="$(sudo -n docker exec "$G" sha256sum "$F" | cut -d' ' -f1)"
+          if [ "$current" != "$OLD" ] && [ "$current" != "$NEW" ]; then
+            echo JH2_REPAIR_ABORT_UNEXPECTED_CLIENT_HASH; exit 1
+          fi
+          test "$(sha256sum "$R/new.js" | cut -d' ' -f1)" = "$NEW"
+          sudo -n docker cp "$G:$F" "$R/backup.js"
+          sudo -n chown "$(id -u):$(id -g)" "$R/backup.js"
+          test "$(sha256sum "$R/backup.js" | cut -d' ' -f1)" = "$current"
+          sudo -n docker exec "$G" node --check "$F"
+          echo "JH2_UI_BACKUP_VERIFIED $R"
+          success=0
+          changed=0
+          rollback(){
+            if [ "$success" = 0 ] && [ "$changed" = 1 ]; then
+              sudo -n docker cp "$R/backup.js" "$G:$F"
+              sudo -n docker exec -u 0 "$G" chmod 644 "$F"
+              echo JH2_UI_ROLLED_BACK
+            fi
+          }
+          trap rollback EXIT
+          if [ "$current" != "$NEW" ]; then
+            changed=1
+            sudo -n docker cp "$R/new.js" "$G:$F"
+            sudo -n docker exec -u 0 "$G" chmod 644 "$F"
+          fi
+          sudo -n docker exec "$G" node --check "$F"
+          test "$(sudo -n docker exec "$G" sha256sum "$F" | cut -d' ' -f1)" = "$NEW"
+          sudo -n docker exec -i -e EXPECTED_JS="$NEW" "$G" node --input-type=module - <<'NODE'
+          import {createHash} from 'node:crypto';
+          const root='http://127.0.0.1:8081';
+          const r=await fetch(root+'/ai-home.js',{signal:AbortSignal.timeout(10000),cache:'no-store'});
+          const actual=createHash('sha256').update(Buffer.from(await r.arrayBuffer())).digest('hex');
+          if(!r.ok||actual!==process.env.EXPECTED_JS)throw Error('Served client does not match staged repair');
+          console.log('JH2_UI_SERVED_HASH_OK');
+          NODE
+          success=1
+          echo JH2_UI_DEPLOYED_NO_RESTART
+          trap - EXIT
+          sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
+          const root='http://127.0.0.1:8081';
+          const pick=(x,keys)=>Object.fromEntries(keys.filter(k=>x&&k in x).map(k=>[k,x[k]]));
+          async function read(path,init={}){
+            try{const r=await fetch(root+path,{...init,signal:AbortSignal.timeout(12000)});const d=await r.json();
+            return {http:r.status,d};}catch(e){return {error:e.message};}
+          }
+          const a=await read('/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
+          const d=a.d||{};
+          console.log('JH2_AI_STATE '+JSON.stringify({http:a.http,error:a.error||d.error,enabled:d.enabled,model:d.model,ready:d.modelReady,plans:d.plans?.length,calendar:d.calendar?.length,vision:pick(d.vision,['total','scanned','visionAnalyzed','awaitingVision','confirmed','pending','busy','lastError']),curtain:pick(d.curtain,['online','connected','phase','commandState','bleTransmitted','physicalPlaybackConfirmed'])}));
+          const h=await read('/api/system-health');const x=h.d||{};
+          console.log('JH2_HEALTH '+JSON.stringify({http:h.http,error:h.error||x.error,nano:pick(x.curtainNano,['online','connected','firmware','heapFree','uptimeSeconds']),ai:pick(x.ai,['model','modelReady','busy','residentModels'])}));
+          try{const r=await fetch('http://10.0.0.49:11434/api/tags',{signal:AbortSignal.timeout(8000)});const j=await r.json();console.log('JH2_PRIVATE_MODEL '+JSON.stringify({http:r.status,present:j.models?.some(m=>m.name==='ahmadwaqar/smolvlm2-256m-video:q8_0')}));}catch(e){console.log('JH2_PRIVATE_MODEL_ERROR '+e.message)}
+          NODE
+          echo JH2_DIAGNOSTICS_COMPLETE
+          REMOTE
