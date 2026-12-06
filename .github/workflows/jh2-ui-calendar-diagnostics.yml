@@ -37,26 +37,27 @@ jobs:
           ssh "${OPT[@]}" "$HOST" bash -s <<'REMOTE'
           set -euo pipefail
           G=jason-home-2-web
-          sudo -n docker inspect --format 'JH2_RUNTIME {{.Name}} state={{.State.Status}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}' jason-home "$G"
           sudo -n docker stats --no-stream --format 'JH2_RESOURCE {{.Name}} CPU={{.CPUPerc}} MEM={{.MemUsage}}' jason-home "$G"
-          free -m
           sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
-          import fs from 'node:fs';
-          const base='http://127.0.0.1:8081',auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
-          const paths=['/api/state','/api/status','/api/night-calendar?year=2026&month=12','/api/health','/api/curtain/status'];
-          for(const p of paths){
+          const base=process.env.JH2_UPSTREAM_URL,auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
+          for(const path of ['/api/health','/api/status','/api/calendar','/api/ai-home-authority']){
             const start=Date.now();
-            try{const r=await fetch(base+p,{headers:auth,signal:AbortSignal.timeout(18000)});const j=await r.json();console.log('JH2_ROUTE_TIMING '+JSON.stringify({path:p,http:r.status,ms:Date.now()-start,ok:j.ok,online:j.online,keys:Object.keys(j).slice(0,25)}));}
-            catch(e){console.log('JH2_ROUTE_TIMING '+JSON.stringify({path:p,ms:Date.now()-start,error:e.message}));}
+            try{const r=await fetch(new URL(path,base),{headers:auth,signal:AbortSignal.timeout(15000)});const j=await r.json();console.log('JH2_DIRECT_CORE '+JSON.stringify({path,http:r.status,ms:Date.now()-start,ok:j.ok,keys:Object.keys(j).slice(0,20)}));}
+            catch(e){console.log('JH2_DIRECT_CORE '+JSON.stringify({path,ms:Date.now()-start,error:e.message}));}
           }
-          const files=['web/anderson_home.html','server.mjs'];
-          const pats={'web/anderson_home.html':[/function applyState\(/g,/function setRunning\(/g,/function controllerRequest\(/g,/function loadState\(/g,/setInterval\([^;\n]*loadState/g,/post\("\/api\/[^"]*(?:event|config|settings)[^"]*"/g,/preview\s*=/g],
-          'server.mjs':[/path===\"\/api\/state\"/g,/async function state\(/g,/async function config\(/g,/async function mutateCalendar\(/g,/upstream\(\"\/api\/status\"\)/g]};
-          for(const f of files){const src=fs.readFileSync('/app/'+f,'utf8');for(const rx of pats[f])for(const m of [...src.matchAll(rx)].slice(0,10)){
-            let p=src.slice(Math.max(0,m.index-20),m.index+m[0].length+1900);
-            p=p.split('\n').filter(x=>!/(?:\bpin\b|token|secret|password|credential|authorization|api.?key|private.?key|process\.env)/i.test(x)).join(' ').replace(/\s+/g,' ');
-            if(p)console.log('JH2_STATE_SOURCE '+JSON.stringify({file:f,pattern:String(rx),offset:m.index,text:p.slice(0,1800)}));
-          }}
           NODE
-          echo JH2_CORE_DIAGNOSTICS_COMPLETE
+          sudo -n docker exec -i jason-home node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          const path='/app/dist/server.js',s=fs.readFileSync(path,'utf8');
+          const terms=['/api/status','/api/calendar','/api/ai-home-authority','function status','function effectiveCalendarConfig','function calendarStatus','function reconcile('];
+          for(const term of terms){
+            const hits=[];let start=0;while(hits.length<4){const i=s.indexOf(term,start);if(i<0)break;hits.push(i);start=i+term.length;}
+            console.log('JH2_CORE_MATCH '+JSON.stringify({term,count:hits.length}));
+            for(const i of hits){
+              const p=s.slice(Math.max(0,i-50),i+1800).split('\n').filter(x=>!/(?:\bpin\b|token|secret|password|credential|authorization|api.?key|private.?key|process\.env)/i.test(x)).join(' ').replace(/\s+/g,' ');
+              if(p)console.log('JH2_CORE_SOURCE '+JSON.stringify({term,offset:i,text:p.slice(0,1650)}));
+            }
+          }
+          NODE
+          echo JH2_DIRECT_CORE_DIAGNOSTICS_COMPLETE
           REMOTE
