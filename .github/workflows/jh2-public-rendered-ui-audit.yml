@@ -101,7 +101,15 @@ jobs:
             }
             let commands=[];
             if(tables.has('curtain_commands'))commands=db.prepare("SELECT action,source,state FROM curtain_commands ORDER BY id DESC LIMIT 5").all();
-            console.log('JH2_STATE_READONLY '+JSON.stringify({visionRows:rows.length,byReview,visualValid,scanFailures,byModel,versions,lastUpdatedAgeSeconds:lastUpdated?Math.max(0,Math.round((Date.now()-lastUpdated)/1000)):null,masterEnabled:authority.enabled===true,revision:authority.revision,publishedRevision:authority.publishedRevision,calendarDays:Array.isArray(authority.calendar)?authority.calendar.length:null,planNights:(authority.plans||[]).map(x=>x.night),curtain,recentCommands:commands}));
+            let modelRuntime={};
+          try{const r=await fetch('http://10.0.0.49:11434/api/ps',{signal:AbortSignal.timeout(4000)});const j=await r.json();modelRuntime={http:r.status,models:(j.models||[]).map(m=>({name:m.name,size:m.size,sizeVram:m.size_vram})),count:(j.models||[]).length}}catch(e){modelRuntime={error:e.name}}
+          let appStatus=null,appHealth=null;
+          for(const port of [8186,3000,8081,80]){
+           const base='http://127.0.0.1:'+port;
+           try{const r=await fetch(base+'/api/ai-home',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'status'}),signal:AbortSignal.timeout(2500)});if(r.status!==404){let j={};try{j=await r.json()}catch{}const s=j.data||j;appStatus={port,http:r.status,keys:Object.keys(s||{}),modelReady:s.modelReady,model:s.model,planning:s.planning,status:s.status,lastError:s.lastError||null,calendarDays:s.calendar?.length,planNights:(s.plans||[]).map(p=>p.night),vision:s.vision?{total:s.vision.total,scanned:s.vision.scanned,visionAnalyzed:s.vision.visionAnalyzed,awaitingVision:s.vision.awaitingVision,busy:s.vision.busy,lastError:s.vision.lastError}:null};break}}catch{}
+           try{const r=await fetch(base+'/api/system-health',{signal:AbortSignal.timeout(2500)});if(r.status!==404){let j={};try{j=await r.json()}catch{}const s=j.ai||j;appHealth={port,http:r.status,keys:Object.keys(s||{}),modelReady:s.modelReady,model:s.model,residentModels:s.residentModels,residentBytes:s.residentBytes,aiStatus:s.status};break}}catch{}
+          }
+          console.log('JH2_STATE_READONLY '+JSON.stringify({visionRows:rows.length,byReview,visualValid,scanFailures,byModel,versions,modelRuntime,appStatus,appHealth,lastUpdatedAgeSeconds:lastUpdated?Math.max(0,Math.round((Date.now()-lastUpdated)/1000)):null,masterEnabled:authority.enabled===true,revision:authority.revision,publishedRevision:authority.publishedRevision,calendarDays:Array.isArray(authority.calendar)?authority.calendar.length:null,planNights:(authority.plans||[]).map(x=>x.night),curtain,recentCommands:commands}));
             found=true;db.close();break;
            }catch{try{db?.close()}catch{}}
           }
