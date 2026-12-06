@@ -62,13 +62,17 @@ if 'import {gemmaRequest as jh2PrimaryInference}' not in s:
 server_line='const localAI=createLocalAI({url:"'+AI_URL+'",model:"'+MODEL+'",request:jh2PrimaryInference});'
 s=regex_replace(s,r'^const localAI=createLocalAI\([^\n]+\);$',server_line,n)
 # The health panel must query MiniCPM on the private AI host, not web-container loopback.
-old_ps_urls=('http://127.0.0.1:11434/api/ps','http://localhost:11434/api/ps')
-old_ps=next((x for x in old_ps_urls if x in s),None)
-new_ps=AI_URL+'/api/ps'
-if old_ps:
-    s=replace(s,old_ps,new_ps,n+' system-health model process endpoint')
-elif new_ps not in s and 'path==="/api/system-health"' in s:
-    raise RuntimeError('System-health model process probe did not match the deployed source')
+health_start=s.find('if(path==="/api/system-health"')
+health_end=s.find('if(!path.startsWith("/api/"))',health_start)
+if health_start<0 or health_end<=health_start: raise RuntimeError('System-health handler boundary not found')
+health=s[health_start:health_end]
+marker='return send(res,200,{ok:true,at:Date.now(),oracle:'
+if 'residentModels' not in health:
+    if health.count(marker)!=1: raise RuntimeError('System-health response anchor not found exactly once')
+    ps_probe="try{const r=await fetch('"+AI_URL+"/api/ps',{signal:AbortSignal.timeout(2500)});if(r.ok){const j=await r.json();if(Array.isArray(j.models)){ai.residentModels=j.models.map(m=>({name:String(m.name||m.model||'').slice(0,100),size:Number.isFinite(m.size)&&m.size>=0?m.size:0}));ai.residentBytes=ai.residentModels.reduce((n,m)=>n+m.size,0);}}}catch{} "
+    health=health.replace(marker,ps_probe+marker,1)
+    s=s[:health_start]+health+s[health_end:]
+if "residentModels" not in s: raise RuntimeError('System-health model inventory fields were not staged')
 if 'miniCPMLibraryScan' not in s:
     s=replace(s,'scheduleOffGuardTimer.unref?.();',
               'scheduleOffGuardTimer.unref?.();\nconst miniCPMLibraryScan=setInterval(()=>void jh2AiHome().scan().catch(e=>console.error("[AI-HOME-VISION]",e.message)),2000);miniCPMLibraryScan.unref();',n)
