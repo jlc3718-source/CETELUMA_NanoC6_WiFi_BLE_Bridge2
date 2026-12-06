@@ -3,7 +3,7 @@ name: JH2 Nano 2.0.26 Optimization Candidate
 on:
   push:
     branches:
-      - codex/codex/jh2-nano-2.0.26-transport-20261206
+      - codex/jh2-nano-2.0.26-transport-20261206
     paths:
       - "JasonHome2NanoC6_IDF/**"
       - ".github/workflows/jh2-nano-226-transport.yml"
