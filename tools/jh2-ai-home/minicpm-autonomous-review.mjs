@@ -292,6 +292,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  function migrateSaved(){
   const all=inventory(),map=new Map(all.map(x=>[x.sha,x]));
   const old=db.prepare("SELECT sha,review,analysis FROM ai_home_vision_v1 WHERE json_valid(analysis) AND json_extract(analysis,'$.analysisVersion')=6 AND json_extract(analysis,'$.model')=? AND (json_extract(analysis,'$.visualValid')=1 OR json_extract(analysis,'$.scanFailure')=1)").all(GEMMA);
+  if(!old.length)return {auto:0,deferred:0,unreadable:0,retry:0,migrated:0};
   const write=db.prepare("UPDATE ai_home_vision_v1 SET analysis=?,review=?,updated=? WHERE sha=? AND review NOT IN ('confirmed','rejected')");
   let auto=0,deferred=0,unreadable=0,retry=0;
   db.exec('BEGIN IMMEDIATE');
@@ -314,7 +315,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
  async function tick(){
   if(busy||clock()<next)return;busy=true;let item;
   try{
-   if(!migrated){const result=migrateSaved();migrated=true;console.log('[AI-HOME] AUTO_RECONCILIATION '+JSON.stringify(result));}
+   if(!migrated){const result=migrateSaved();migrated=true;console.log('[AI-HOME] AUTO_RECONCILIATION '+JSON.stringify(result));lastError=null;}
    const all=inventory();
    const rows=summaryRows(),done=new Set(rows.filter(completedRow).map(x=>x.sha));
    item=all.find(x=>requested.has(x.sha))||all.find(x=>!done.has(x.sha));if(!item){next=clock()+15000;return;}
@@ -329,6 +330,7 @@ export function createVisionReview({db,clock=Date.now,infer=seeAnimation}){
    lastError=null;next=clock();
   }catch(e){
    lastError=clean(e.message,150);next=clock()+3000;
+   if(/SQLITE_BUSY|SQLITE_LOCKED|database (?:is )?(?:locked|busy)/i.test(String(e.code||'')+' '+lastError)){next=clock()+30000;return;}
    if(item){
     const n=(failures.get(item.sha)||0)+1;failures.set(item.sha,n);
     const corrupt=/GIF|raster|dictionary|dimensions|Source asset changed|Missing PNG/i.test(lastError);
