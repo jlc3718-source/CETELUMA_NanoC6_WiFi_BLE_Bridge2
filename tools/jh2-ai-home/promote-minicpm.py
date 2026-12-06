@@ -1,7 +1,7 @@
 import os,pathlib,re,sys
 from urllib.parse import urlsplit
 root=pathlib.Path(sys.argv[1]); repo=pathlib.Path(sys.argv[2])
-MODEL='minicpm-v4.6:1b'
+MODEL='hf.co/ggml-org/SmolVLM2-256M-Video-Instruct-GGUF:Q4_K_M'
 AI_URL=os.environ.get('JH2_AI_BRIDGE_URL','')
 u=urlsplit(AI_URL)
 if u.scheme!='http' or not u.hostname or not u.port or u.path or u.query or u.fragment:
@@ -21,10 +21,10 @@ def regex_replace(s,pattern,value,name):
     return out
 # Install the latest reconciler, preserving reviewed rows and migrating reliable saved evidence.
 v=(repo/'minicpm-autonomous-review.mjs').read_text()
-old_guard="if(url.protocol!=='http:'||url.hostname!=='172.18.0.1'||url.port!=='11434')throw Error('MiniCPM endpoint must use the private JH2 bridge');"
-new_guard="if(url.protocol!=='http:'||url.hostname!=='"+u.hostname+"'||url.port!=='"+str(u.port)+"')throw Error('MiniCPM endpoint must use the private JH2 bridge');"
-v=replace(v,old_guard,new_guard,'MiniCPM bridge allowlist')
-v=replace(v,"new URL('http://127.0.0.1:11434/api/generate')","new URL('"+AI_URL+"/api/generate')",'MiniCPM image endpoint')
+old_guard="if(url.protocol!=='http:'||url.hostname!=='172.18.0.1'||url.port!=='11434')throw Error('SmolVLM2 endpoint must use the private JH2 bridge');"
+new_guard="if(url.protocol!=='http:'||url.hostname!=='"+u.hostname+"'||url.port!=='"+str(u.port)+"')throw Error('SmolVLM2 endpoint must use the private JH2 bridge');"
+v=replace(v,old_guard,new_guard,'SmolVLM2 bridge allowlist')
+v=replace(v,"new URL('http://127.0.0.1:11434/api/generate')","new URL('"+AI_URL+"/api/generate')",'SmolVLM2 image endpoint')
 save('ai_home_vision_review.mjs',v)
 # Limit nightly planning to two dates; the gateway task lock serializes planning and image review.
 n='ai_home_autonomous.mjs'; s=read(n)
@@ -61,7 +61,7 @@ if 'import {gemmaRequest as jh2PrimaryInference}' not in s:
               'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";\nimport {gemmaRequest as jh2PrimaryInference} from "./ai_home_vision_review.mjs";',n)
 server_line='const localAI=createLocalAI({url:"'+AI_URL+'",model:"'+MODEL+'",request:jh2PrimaryInference});'
 s=regex_replace(s,r'^const localAI=createLocalAI\([^\n]+\);$',server_line,n)
-# The health panel must query MiniCPM on the private AI host, not web-container loopback.
+# The health panel must query SmolVLM2 on the private AI host, not web-container loopback.
 health_start=s.find('if(path==="/api/system-health"')
 health_end=s.find('if(!path.startsWith("/api/"))',health_start)
 if health_start<0 or health_end<=health_start: raise RuntimeError('System-health handler boundary not found')
@@ -99,4 +99,4 @@ for token in ('aihStop','aihToggle'):
 save(n,page)
 for n in ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','local_ai.mjs']:
     if 'gemma4:12b' in read(n): raise RuntimeError('Old model remains selected in '+n)
-print('Staged MiniCPM v7, isolated bridge route, integrated AI Home UI and background library reconciliation.')
+print('Staged SmolVLM2 v7, isolated bridge route, integrated AI Home UI and background library reconciliation.')
