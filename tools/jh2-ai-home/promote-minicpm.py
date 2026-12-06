@@ -11,6 +11,10 @@ def save(name,s): (root/name).write_text(s)
 def replace(s,a,b,name):
     if s.count(a)!=1: raise RuntimeError(f'{name}: expected one anchor {a[:100]}')
     return s.replace(a,b,1)
+def replace_or_current(s,a,b,name):
+    if s.count(a)==1: return s.replace(a,b,1)
+    if s.count(a)==0 and s.count(b)==1: return s
+    raise RuntimeError(f'{name}: expected exactly one old or current anchor')
 def regex_replace(s,pattern,value,name):
     out,n=re.subn(pattern,lambda _:value,s,count=1,flags=re.M)
     if n!=1: raise RuntimeError(f'{name}: expected one route anchor; found {n}')
@@ -24,35 +28,37 @@ v=replace(v,"new URL('http://127.0.0.1:11434/api/generate')","new URL('"+AI_URL+
 save('ai_home_vision_review.mjs',v)
 # Limit nightly planning to two dates; the gateway task lock serializes planning and image review.
 n='ai_home_autonomous.mjs'; s=read(n)
-s=replace(s,'window=contexts.slice(0,7)','window=contexts.slice(0,2)',n+' plan horizon')
-s=replace(s,"status:'Seven-day shows ready'","status:'Two-day plan ready'",n+' status')
-s=replace(s,'cs.slice(0,7).some(c=>c.night===night)','cs.slice(0,2).some(c=>c.night===night)',n+' regeneration horizon')
-s=replace(s,'Select one of the upcoming seven nights','Select one of the upcoming two nights',n+' regeneration message')
+s=replace_or_current(s,'window=contexts.slice(0,7)','window=contexts.slice(0,2)',n+' plan horizon')
+s=replace_or_current(s,"status:'Seven-day shows ready'","status:'Two-day plan ready'",n+' status')
+s=replace_or_current(s,'cs.slice(0,7).some(c=>c.night===night)','cs.slice(0,2).some(c=>c.night===night)',n+' regeneration horizon')
+s=replace_or_current(s,'Select one of the upcoming seven nights','Select one of the upcoming two nights',n+' regeneration message')
 save(n,s)
 # Allow saved still images while retaining the existing animation decoder.
 n='ai_home_autonomous.mjs'; s=read(n)
-s=replace(s,'export function decodeGif40(input,maxFrames=12){','export function decodeGif40(input,maxFrames=12,allowStill=false){',n)
-s=replace(s,'if(!terminated||frames.length<2)','if(!terminated||frames.length<(allowStill?1:2))',n)
+s=replace_or_current(s,'export function decodeGif40(input,maxFrames=12){','export function decodeGif40(input,maxFrames=12,allowStill=false){',n)
+s=replace_or_current(s,'if(!terminated||frames.length<2)','if(!terminated||frames.length<(allowStill?1:2))',n)
 save(n,s)
 # Route all planning and vision requests through the same private model endpoint.
 n='ai_home_gateway_authority.mjs'; s=read(n)
 s=s.replace('gemma4:12b',MODEL)
 pat=r"const primary=\(\)=>createLocalAI\(\{url:process\.env\.JH2_LOCAL_AI_URL\|\|'[^']+',model:preferredPlanningModel\(\),request:gemmaRequest\}\);"
 replacement="const primary=()=>createLocalAI({url:'"+AI_URL+"',model:preferredPlanningModel(),request:gemmaRequest});"
-s=regex_replace(s,pat,replacement,n)
+if replacement not in s: s=regex_replace(s,pat,replacement,n)
 old_tick="return {tick:async()=>{const review=vision.tick().catch(e=>console.error('[AI-HOME-VISION-TICK]',e.message));if(ticking){await review;return;}ticking=true;try{await director.tick();}catch(e){console.error('[AI-HOME-DIRECTOR-TICK]',e.message);}finally{ticking=false;}await review;},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){"
 new_tick="return {scan:async()=>{if(ticking)return;ticking=true;try{await vision.tick()}catch(e){console.error('[AI-HOME-VISION-TICK]',e.message)}finally{ticking=false}},tick:async()=>{if(ticking)return;ticking=true;try{await director.tick()}catch(e){console.error('[AI-HOME-DIRECTOR-TICK]',e.message)}try{await vision.tick()}catch(e){console.error('[AI-HOME-VISION-TICK]',e.message)}finally{ticking=false}},enabled:()=>meta(key,null)?.enabled===true,async dispatch(op,input){"
-s=replace(s,old_tick,new_tick,n+' single-task gateway')
+if new_tick not in s: s=replace(s,old_tick,new_tick,n+' single-task gateway')
 
 save(n,s)
 n='local_ai.mjs'; s=read(n)
-s=regex_replace(s,r"url=process\.env\.JH2_LOCAL_AI_URL\|\|'[^']+'","url='"+AI_URL+"'",n+' URL')
-s=regex_replace(s,r"model=process\.env\.JH2_LOCAL_AI_MODEL\|\|'[^']+'","model='"+MODEL+"'",n+' model')
+if "url='"+AI_URL+"'" not in s:
+    s=regex_replace(s,r"url=process\.env\.JH2_LOCAL_AI_URL\|\|'[^']+'","url='"+AI_URL+"'",n+' URL')
+if "model='"+MODEL+"'" not in s:
+    s=regex_replace(s,r"model=process\.env\.JH2_LOCAL_AI_MODEL\|\|'[^']+'","model='"+MODEL+"'",n+' model')
 save(n,s)
 n='server.mjs'; s=read(n)
-s=replace(s,'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";',
-          'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";\nimport {gemmaRequest as jh2PrimaryInference} from "./ai_home_vision_review.mjs";',n)
-server_line='const localAI=createLocalAI({url:"'+AI_URL+'",model:"'+MODEL+'",request:jh2PrimaryInference});'
+if 'import {gemmaRequest as jh2PrimaryInference}' not in s:
+    s=replace(s,'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";',
+              'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";\nimport {gemmaRequest as jh2PrimaryInference} from "./ai_home_vision_review.mjs";',n)
 s=regex_replace(s,r'^const localAI=createLocalAI\([^\n]+\);$',server_line,n)
 # The health panel must query MiniCPM on the private AI host, not web-container loopback.
 old_ps="fetch('http://127.0.0.1:11434/api/ps'"
@@ -61,8 +67,9 @@ if old_ps in s:
     s=replace(s,old_ps,new_ps,n+' system-health model process endpoint')
 elif 'path==="/api/system-health"' in s and new_ps not in s:
     raise RuntimeError('System-health model process probe did not match the deployed source')
-s=replace(s,'scheduleOffGuardTimer.unref?.();',
-          'scheduleOffGuardTimer.unref?.();\nconst miniCPMLibraryScan=setInterval(()=>void jh2AiHome().scan().catch(e=>console.error("[AI-HOME-VISION]",e.message)),2000);miniCPMLibraryScan.unref();',n)
+if 'miniCPMLibraryScan' not in s:
+    s=replace(s,'scheduleOffGuardTimer.unref?.();',
+              'scheduleOffGuardTimer.unref?.();\nconst miniCPMLibraryScan=setInterval(()=>void jh2AiHome().scan().catch(e=>console.error("[AI-HOME-VISION]",e.message)),2000);miniCPMLibraryScan.unref();',n)
 s=s.replace('analyzed:num(v.analyzed),total:num(v.total)',
             'analyzed:num(v.scanned??v.analyzed),visionAnalyzed:num(v.visionAnalyzed),total:num(v.total)')
 save(n,s)
