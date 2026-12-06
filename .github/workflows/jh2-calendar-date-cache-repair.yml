@@ -1,0 +1,167 @@
+name: JH2 calendar date arithmetic performance qualification
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-calendar-date-cache-repair.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Qualify identical live calendar transition with bounded pure date caches
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          R="$(ssh "${OPT[@]}" "$HOST" 'umask 077; mktemp -d /var/backups/jh2-ai-home/calendar-date-cache.XXXXXXXX')"
+          case "$R" in /var/backups/jh2-ai-home/calendar-date-cache.*) ;; *) exit 1;; esac
+          ssh "${OPT[@]}" "$HOST" bash -s -- "$R" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          R="$1"; C=jason-home; G=jason-home-2-web; F=/app/dist/shared/scheduler.js
+          sudo -n docker cp "$C:$F" "$R/original.js"
+          sudo -n chown "$(id -u):$(id -g)" "$R/original.js"
+          OLD="$(sha256sum "$R/original.js" | cut -d' ' -f1)"
+          test "$OLD" = "$(sudo -n docker exec "$C" sha256sum "$F" | cut -d' ' -f1)"
+          python3 - "$R" <<'PY'
+          import pathlib,sys
+          r=pathlib.Path(sys.argv[1]);s=(r/'original.js').read_text()
+          assert 'jh2CachedDateTimeFormat' in s and 'jh2UtcCache' not in s
+          def edit(a,b):
+              global s
+              assert s.count(a)==1,'Unexpected date function source'
+              s=s.replace(a,b,1)
+          edit('export function localToUtcMs(year, month, day, hour, minute, tz) {','''const jh2UtcCache = new Map();
+          export function localToUtcMs(year, month, day, hour, minute, tz) {
+              if (![year,month,day,hour,minute].every(Number.isFinite) || typeof tz !== "string") return jh2LocalToUtcUncached(year,month,day,hour,minute,tz);
+              const key = JSON.stringify([year,month,day,hour,minute,tz]);
+              if (jh2UtcCache.has(key)) return jh2UtcCache.get(key);
+              const value = jh2LocalToUtcUncached(year,month,day,hour,minute,tz);
+              if (Number.isFinite(value)) {
+                  if (jh2UtcCache.size >= 2048) jh2UtcCache.delete(jh2UtcCache.keys().next().value);
+                  jh2UtcCache.set(key,value);
+              }
+              return value;
+          }
+          function jh2LocalToUtcUncached(year, month, day, hour, minute, tz) {'''.replace('\n          ','\n'))
+          edit('export function astronomy(now, lat, lon, tz) {','''const jh2AstronomyCache = new Map();
+          export function astronomy(now, lat, lon, tz) {
+              if (!Number.isFinite(lat) || !Number.isFinite(lon) || typeof tz !== "string") return jh2AstronomyUncached(now,lat,lon,tz);
+              const p=localParts(now,tz),key=JSON.stringify([p.year,p.month,p.day,lat,lon,tz]);
+              if (jh2AstronomyCache.has(key)) return {...jh2AstronomyCache.get(key)};
+              const value=jh2AstronomyUncached(now,lat,lon,tz);
+              if (jh2AstronomyCache.size >= 128) jh2AstronomyCache.delete(jh2AstronomyCache.keys().next().value);
+              jh2AstronomyCache.set(key,value);
+              return {...value};
+          }
+          function jh2AstronomyUncached(now, lat, lon, tz) {'''.replace('\n          ','\n'))
+          (r/'staged.js').write_text(s)
+          print('JH2_DATE_CACHE_STAGED')
+          PY
+          sudo -n docker exec -i "$C" node --input-type=module --check < "$R/staged.js"
+          T="$(sudo -n docker exec "$C" mktemp -d /tmp/jh2-calendar-date-cache.XXXXXXXX)"
+          case "$T" in /tmp/jh2-calendar-date-cache.*) ;; *) exit 1;; esac
+          changed=0; success=0
+          rollback(){
+            set +e
+            if [ "$changed" = 1 ] && [ "$success" = 0 ]; then
+              sudo -n docker cp "$R/original.js" "$C:$F"
+              sudo -n docker exec -u 0 "$C" chmod 644 "$F"
+              sudo -n docker restart -t 15 "$C" >/dev/null
+              sudo -n docker restart -t 15 "$G" >/dev/null
+              echo JH2_DATE_CACHE_ROLLED_BACK
+            fi
+            sudo -n docker exec "$C" rm -rf -- "$T"
+          }
+          trap rollback EXIT
+          sudo -n docker exec "$C" cp -a /app/dist/shared "$T/shared"
+          sudo -n docker exec "$C" sh -c 'printf "{\"type\":\"module\"}\n" > "$1/package.json"' sh "$T"
+          sudo -n docker cp "$R/staged.js" "$C:$T/shared/scheduler.js"
+          sudo -n docker exec -u 0 "$C" chmod 644 "$T/shared/scheduler.js"
+          sudo -n docker exec "$C" test -f /app/dist/calendar.js
+          sudo -n docker exec "$C" cp /app/dist/calendar.js "$T/calendar.js"
+          sudo -n docker exec -i "$G" node --input-type=module - > "$R/calendar-test.json" <<'NODE'
+          const r=await fetch('http://127.0.0.1:8080/api/calendar',{headers:{authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN},signal:AbortSignal.timeout(20000)});
+          const j=await r.json();if(!r.ok||!j.calendar?.settings)throw Error('Live calendar snapshot unavailable');
+          process.stdout.write(JSON.stringify(j.calendar));
+          NODE
+          sudo -n docker cp "$R/calendar-test.json" "$C:$T/calendar-test.json"
+          rm "$R/calendar-test.json"
+          sudo -n docker exec -i "$C" node --input-type=module - "$T" <<'NODE'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import {createHash} from 'node:crypto';
+          import {performance} from 'node:perf_hooks';
+          const root=process.argv[2],baseline=await import('file:///app/dist/calendar.js'),patched=await import('file://'+root+'/calendar.js');
+          const cfg=JSON.parse(fs.readFileSync(root+'/calendar-test.json','utf8')),now=new Date(),tz='America/New_York',lat=42.1507,lon=-78.9452;
+          const hash=x=>createHash('sha256').update(JSON.stringify(x)).digest('hex');
+          const dates=['2026-03-08T06:59:00Z','2026-03-08T07:00:00Z','2026-11-01T05:59:00Z','2026-11-01T06:00:00Z','2026-12-06T22:05:00Z','2026-12-07T06:00:00Z'];
+          for(const t of dates){const d=new Date(t);assert.equal(hash(baseline.resolveCalendar(cfg,d,lat,lon,tz)),hash(patched.resolveCalendar(cfg,d,lat,lon,tz)),'Calendar scene changed');}
+          const run=mod=>{const t=performance.now(),value=mod.nextCalendarTransition(cfg,now,lat,lon,tz);return{ms:Math.round(performance.now()-t),digest:hash(value)}};
+          const a=run(baseline),b=run(patched);
+          assert.equal(a.digest,b.digest,'Next transition changed');
+          console.log('JH2_DATE_CACHE_EQUIVALENCE '+JSON.stringify({calendarCases:dates.length,transitionMatch:true,baselineMs:a.ms,patchedMs:b.ms}));
+          assert.ok(b.ms<a.ms*0.8,'No material measured improvement');
+          NODE
+          NEW="$(sha256sum "$R/staged.js" | cut -d' ' -f1)"
+          test "$OLD" = "$(sudo -n docker exec "$C" sha256sum "$F" | cut -d' ' -f1)"
+          changed=1
+          sudo -n docker cp "$R/staged.js" "$C:$F"
+          sudo -n docker exec -u 0 "$C" chmod 644 "$F"
+          test "$NEW" = "$(sudo -n docker exec "$C" sha256sum "$F" | cut -d' ' -f1)"
+          sudo -n docker restart -t 15 "$C" >/dev/null
+          echo JH2_CORE_RESTARTED_WITH_CACHE
+          sudo -n docker exec -i "$C" node --input-type=module - <<'OWN'
+          for(let i=0;i<14;i++){
+            const t=Date.now();
+            try{const r=await fetch('http://127.0.0.1:8080/api/health',{signal:AbortSignal.timeout(5000)});const j=await r.json();console.log('JH2_CORE_OWN_HEALTH '+JSON.stringify({attempt:i+1,http:r.status,ms:Date.now()-t,ok:j.ok}));if(r.ok)process.exit(0)}
+            catch(e){console.log('JH2_CORE_OWN_HEALTH '+JSON.stringify({attempt:i+1,ms:Date.now()-t,error:e.cause?.code||e.message}))}
+            await new Promise(r=>setTimeout(r,2500));
+          }
+          process.exit(1)
+          OWN
+          CORE_NS="$(sudo -n docker exec "$C" readlink /proc/self/ns/net)"
+          GATEWAY_NS="$(sudo -n docker exec "$G" readlink /proc/self/ns/net)"
+          if [ "$CORE_NS" != "$GATEWAY_NS" ] || ! sudo -n docker exec "$G" node -e 'fetch("http://127.0.0.1:8080/api/health",{signal:AbortSignal.timeout(5000)}).then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))'; then
+            sudo -n docker restart -t 15 "$G" >/dev/null
+            echo JH2_GATEWAY_REATTACHED_AFTER_CORE_RESTART
+          fi
+          test "$(sudo -n docker exec "$C" readlink /proc/self/ns/net)" = "$(sudo -n docker exec "$G" readlink /proc/self/ns/net)"
+          sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
+          const base='http://127.0.0.1:8080',gateway='http://127.0.0.1:8081',auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function probe(name,url,options={}){
+            const t=Date.now();
+            try{const r=await fetch(url,{...options,headers:{...auth,...options.headers},signal:AbortSignal.timeout(8000)});const j=await r.json();console.log('JH2_CACHE_PROBE '+JSON.stringify({name,http:r.status,ms:Date.now()-t,ok:j.ok,modelReady:j.modelReady,online:j.online,enabled:j.enabled,planCount:j.plans?.length,revision:j.revision}));return r.ok;}
+            catch(e){console.log('JH2_CACHE_PROBE '+JSON.stringify({name,ms:Date.now()-t,error:e.message}));return false;}
+          }
+          let healthy=false;for(let i=0;i<5&&!healthy;i++){healthy=await probe('core health',base+'/api/health');if(!healthy)await sleep(2000)}
+          if(!healthy)throw Error('Core HTTP health remained unavailable');
+          for(const [name,path] of [['core status','/api/status'],['core calendar','/api/calendar']])if(!await probe(name,base+path))throw Error(name+' failed');
+          for(const [name,path] of [['dashboard state','/api/state'],['night calendar','/api/night-calendar?year=2026&month=12'],['curtain','/api/curtain/status']])if(!await probe(name,gateway+path))throw Error(name+' failed');
+          await probe('AI status',gateway+'/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
+          NODE
+          success=1
+          echo "JH2_DATE_CACHE_DEPLOYED $R"
+          REMOTE
