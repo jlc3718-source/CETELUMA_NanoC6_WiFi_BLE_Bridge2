@@ -1,0 +1,136 @@
+name: JH2 guarded backend status and SQLite repair
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-repair-backend-status.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Stage, verify and apply bounded status repair
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          R="$(ssh "${OPT[@]}" "$HOST" 'umask 077; mktemp -d /var/backups/jh2-ai-home/backend-repair.XXXXXXXX')"
+          case "$R" in /var/backups/jh2-ai-home/backend-repair.*) ;; *) exit 1;; esac
+          scp "${OPT[@]}" tools/jh2-ai-home/repair-status.py "$HOST:$R/repair-status.py"
+          ssh "${OPT[@]}" "$HOST" bash -s -- "$R" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          R="$1"; G=jason-home-2-web
+          test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
+          files=(ai_home_vision_review.mjs ai_home_autonomous.mjs ai_home_gateway_authority.mjs)
+          mkdir "$R/backup" "$R/staged"
+          for f in "${files[@]}"; do
+            sudo -n docker cp "$G:/app/$f" "$R/backup/$f"
+            sudo -n chown "$(id -u):$(id -g)" "$R/backup/$f"
+            test "$(sha256sum "$R/backup/$f" | cut -d' ' -f1)" = "$(sudo -n docker exec "$G" sha256sum "/app/$f" | cut -d' ' -f1)"
+            cp "$R/backup/$f" "$R/staged/$f"
+          done
+          echo "JH2_BACKEND_BACKUP_VERIFIED $R"
+          python3 "$R/repair-status.py" "$R/staged"
+          python3 "$R/repair-status.py" "$R/staged"
+          for f in "${files[@]}"; do
+            sudo -n docker exec -i "$G" node --input-type=module --check < "$R/staged/$f"
+          done
+          echo JH2_STAGED_SYNTAX_OK
+          cat > "$R/snapshot.mjs" <<'NODE'
+          import fs from 'node:fs';
+          import {DatabaseSync} from 'node:sqlite';
+          const paths=new Set(['/app/data/jason-home-2.sqlite']);
+          for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd')){try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}}}catch{}}
+          for(const p of paths){let db;try{
+            db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=3000; PRAGMA query_only=ON');
+            const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
+            if(!tables.has('ai_home_vision_v1')||!tables.has('meta'))continue;
+            const a=JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get('aiHomeAuthorityV2')?.value||'{}');
+            if(typeof a.enabled!=='boolean')continue;
+            const labels=db.prepare("SELECT sha,review,user_label,user_holiday FROM ai_home_vision_v1 WHERE review IN ('confirmed','rejected') ORDER BY sha").all();
+            console.log(JSON.stringify({enabled:a.enabled,plans:(a.plans||[]).map(p=>({night:p.night,assetSha:p.assetSha})),labels}));
+            process.exit(0);
+          }catch{}finally{try{db?.close()}catch{}}}
+          process.exit(2)
+          NODE
+          sudo -n docker exec -i "$G" node --input-type=module - < "$R/snapshot.mjs" > "$R/before.json"
+          test -s "$R/before.json"
+          changed=0; success=0
+          rollback(){
+            if [ "$success" = 0 ] && [ "$changed" = 1 ]; then
+              set +e
+              for f in "${files[@]}"; do sudo -n docker cp "$R/backup/$f" "$G:/app/$f"; sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f"; done
+              sudo -n docker restart -t 20 "$G" >/dev/null
+              echo JH2_BACKEND_ROLLED_BACK
+            fi
+          }
+          trap rollback EXIT
+          for f in "${files[@]}"; do
+            test "$(sha256sum "$R/backup/$f" | cut -d' ' -f1)" = "$(sudo -n docker exec "$G" sha256sum "/app/$f" | cut -d' ' -f1)"
+          done
+          changed=1
+          for f in "${files[@]}"; do
+            sudo -n docker cp "$R/staged/$f" "$G:/app/$f"
+            sudo -n docker exec -u 0 "$G" chmod 644 "/app/$f"
+            test "$(sha256sum "$R/staged/$f" | cut -d' ' -f1)" = "$(sudo -n docker exec "$G" sha256sum "/app/$f" | cut -d' ' -f1)"
+          done
+          sudo -n docker restart -t 20 "$G" >/dev/null
+          cat > "$R/probe.mjs" <<'NODE'
+          const base='http://127.0.0.1:8081',auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
+          if(!process.env.JH2_UPSTREAM_TOKEN)process.exit(2);
+          async function probe(name,p,opts={},limit=12000){
+            const start=Date.now();
+            const r=await fetch(base+p,{...opts,headers:{...auth,...opts.headers},signal:AbortSignal.timeout(limit)});
+            const j=await r.json();
+            console.log('JH2_BACKEND_PROBE '+JSON.stringify({name,http:r.status,ms:Date.now()-start,enabled:j.enabled,modelReady:j.modelReady,calendarFresh:j.calendarFresh,plans:j.plans?.length,vision:j.vision?Object.fromEntries(['total','scanned','visionAnalyzed','awaitingVision','busy','lastError'].filter(k=>k in j.vision).map(k=>[k,j.vision[k]])):undefined}));
+            if(!r.ok)throw Error(name+' returned HTTP '+r.status);
+            return j;
+          }
+          const opts={method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})};
+          let a;
+          for(let i=0;i<4;i++){try{a=await probe('AI','/api/ai-home',opts);break}catch(e){console.log('JH2_BACKEND_PROBE_RETRY '+i+' '+e.message);await new Promise(r=>setTimeout(r,2000))}}
+          if(!a||typeof a.enabled!=='boolean'||!Array.isArray(a.plans))process.exit(3);
+          await probe('AI repeat','/api/ai-home',opts);
+          await probe('system health','/api/system-health',{},15000);
+          await probe('curtain status','/api/curtain/status');
+          NODE
+          ready=0
+          for i in $(seq 1 12); do
+            if sudo -n docker exec "$G" node -e 'fetch("http://127.0.0.1:8081/",{signal:AbortSignal.timeout(3000)}).then(r=>{if(r.status!==200)process.exit(1)}).catch(()=>process.exit(1))' >/dev/null 2>&1; then ready=1; break; fi
+            sleep 2
+          done
+          test "$ready" = 1
+          sudo -n docker exec -i "$G" node --input-type=module - < "$R/probe.mjs"
+          sudo -n docker exec -i "$G" node --input-type=module - < "$R/snapshot.mjs" > "$R/after.json"
+          python3 - "$R/before.json" "$R/after.json" <<'PY'
+          import json,sys
+          b,a=map(lambda p:json.load(open(p)),sys.argv[1:])
+          assert a['enabled']==b['enabled'],'authority changed unexpectedly'
+          assert a['labels']==b['labels'],'protected classifications changed unexpectedly'
+          print('JH2_PROTECTED_STATE_PRESERVED authority='+str(a['enabled']).lower()+' labels='+str(len(a['labels']))+' plans_before='+str(len(b['plans']))+' plans_after='+str(len(a['plans'])))
+          PY
+          success=1
+          trap - EXIT
+          echo JH2_BACKEND_REPAIR_DEPLOYED
+          REMOTE
