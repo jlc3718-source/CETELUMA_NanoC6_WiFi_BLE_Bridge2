@@ -88,6 +88,7 @@ jobs:
           chmod 600 "$key"
           python3 JasonHome2NanoC6/tools/sign_manifest.py --key "$key" --release signed-package/release.json --output signed-package/latest.json
       - name: Publish immutable prerelease without activating OTA
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
