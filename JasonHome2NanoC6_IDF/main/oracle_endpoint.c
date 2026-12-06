@@ -145,7 +145,7 @@ static void worker(void *arg){
                 ESP_LOGI(TAG,"Verified Oracle endpoint revision %llu",(unsigned long long)r);
             }else ESP_LOGW(TAG,"Endpoint cache write failed; previous address retained");
         }
-        vTaskDelay(pdMS_TO_TICKS(jh2_endpoint_revision()?60000:10000));
+        vTaskDelay(pdMS_TO_TICKS(jh2_endpoint_revision()?300000:10000));
     }
 }
 void jh2_endpoint_start(void){
