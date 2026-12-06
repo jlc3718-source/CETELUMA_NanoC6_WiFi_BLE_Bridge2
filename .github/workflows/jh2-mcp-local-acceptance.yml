@@ -1,0 +1,67 @@
+name: JH2 restored MCP application-level read-only acceptance
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-mcp-local-acceptance.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify restored relay can read JH2 through its original application adapter
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          ssh "${OPT[@]}" "$HOST" bash -s <<'REMOTE'
+          set -euo pipefail
+          G=jason-home-2-web
+          C=jason-home
+          free -m
+          vmstat 1 4
+          sudo -n /opt/oracle-home-development/venv/bin/python - <<'PY'
+          import sys,json,pathlib,urllib.error
+          root=pathlib.Path('/opt/oracle-home-development')
+          sys.path.insert(0,str(root))
+          from oracle_dev import Development,digest
+          cfg=json.loads((root/'config.json').read_text())
+          assert list(cfg['projects'])==['jason-home-2']
+          d=Development(cfg,cfg['state'])
+          c,b=d.project('jason-home-2')
+          assert 'server.mjs' not in c['files']
+          print('JH2_MCP_SCOPE_OK',len(c['files']))
+          for path in c['files']:
+              assert len(digest(b.read(path)))==64
+          print('JH2_MCP_SOURCE_READS_OK',len(c['files']))
+          try:
+              j=d.status('jason-home-2')
+              print('JH2_MCP_INTERNAL_STATUS '+json.dumps({'healthy':j['health'].get('ok'),'online':j.get('curtain',{}).get('online'),'firmware':j.get('curtain',{}).get('firmware'),'connected':j.get('curtain',{}).get('device',{}).get('connected')}))
+          except urllib.error.HTTPError as e:
+              print('JH2_MCP_INTERNAL_STATUS_HTTP_ERROR',e.code)
+              raise SystemExit(2)
+          except Exception as e:
+              print('JH2_MCP_INTERNAL_STATUS_ERROR',type(e).__name__)
+              raise SystemExit(3)
+          PY
+          REMOTE
