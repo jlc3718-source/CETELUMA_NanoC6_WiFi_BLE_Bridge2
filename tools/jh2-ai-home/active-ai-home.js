@@ -89,7 +89,7 @@ function renderExterior(s){
 }
 function renderPlans(s){
  const host=by('ai2Plans');if(!host)return;
- const days=(s.calendar||[]).slice(0,2),plans=s.plans||[];
+ const days=(s.calendar||[]).slice(0,7),planNights=new Set(days.slice(0,2).map(x=>x.night)),plans=(s.plans||[]).filter(x=>planNights.has(x.night));
  const key=JSON.stringify([days,plans.map(p=>[p.night,p.theme,p.effect,p.pattern,p.speed,p.artwork,p.artSource,p.colors,p.layout,p.animationPreview?.length,p.visionLabels]),s.regenerate]);
  if(key===lastPlans&&host.childNodes.length)return;
  lastPlans=key;host.replaceChildren();
@@ -98,7 +98,7 @@ function renderPlans(s){
   const card=make('article','ai2PlanCard');
   card.append(make('div','ai2Date',(i===0?'TONIGHT · ':'')+dateLabel(d.night)));
   card.append(make('h4','',p?.theme||d.event||'AI is choosing the show'));
-  card.append(make('p','ai2Sub',pending?'Regeneration requested · current plan remains active':p?'Ready for the existing schedule window':'Preparing automatically'));
+  card.append(make('p','ai2Sub',pending?'Regeneration requested · current plan remains active':p?'Ready for the existing schedule window':i<2?'Preparing automatically':'Outside the two-night AI planning window'));
   if(p){
    const frames=(p.animationPreview||[]).filter(validImage);
    if(frames.length>1){const img=make('img','ai2Preview');img.src=frames[0];img.alt='Actual planned curtain animation';animateImage(img,frames,p.animationDelays);card.append(img)}
