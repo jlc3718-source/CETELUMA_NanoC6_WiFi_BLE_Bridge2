@@ -1,0 +1,88 @@
+name: JH2 two-server storage inventory
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-two-server-storage-inventory
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      OCI_REBUILD_CONFIG: ${{ secrets.OCI_REBUILD_CONFIG }}
+      OCI_REBUILD_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - name: Read allocated volumes and actual storage on both hosts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet 'oci==2.191.0'
+          python - <<'PY'
+          import datetime, hashlib, json, os, subprocess, tempfile, traceback, uuid, socket, time
+          from cryptography.hazmat.primitives import serialization
+          import oci
+          from oci.pagination import list_call_get_all_results as all_pages
+          from oci.exceptions import ServiceError
+
+          NAMES = ("Jason-Home-2-AMD-Temporary",)
+          SHAPE = "VM.Standard.E2.1.Micro"
+          REGION = "us-ashburn-1"
+          ACTIVE_EXCLUSIONS = {"TERMINATED", "TERMINATING", "DELETED"}
+          def log(msg):
+              print(msg, flush=True)
+          def safe_call(fn, *args, **kwargs):
+              return fn(*args, **kwargs)
+          def main():
+              conf = json.loads(os.environ["OCI_REBUILD_CONFIG"])
+              conf["region"] = REGION
+              # OCI uses the MD5 digest of the public DER key as a key identifier, not as a signature.
+              # Reconstruct the identifier when the original Cloud Shell command left it blank.
+              if not conf.get("fingerprint"):
+                  private_key = serialization.load_pem_private_key(conf["key_content"].encode(), password=None)
+                  der = private_key.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+                  conf["fingerprint"] = ":".join(f"{b:02x}" for b in hashlib.md5(der, usedforsecurity=False).digest())
+                  del private_key
+              oci.config.validate_config(conf)
+              compartment = conf["tenancy"]
+              options = dict(retry_strategy=oci.retry.NoneRetryStrategy(), timeout=(10, 25))
+              compute = oci.core.ComputeClient(conf, **options)
+              block = oci.core.BlockstorageClient(conf, **options)
+              network = oci.core.VirtualNetworkClient(conf, **options)
+              identity = oci.identity.IdentityClient(conf, **options)
+              limits = oci.limits.LimitsClient(conf, **options)
+              names=("Jason-Home-2-AMD-Temporary","jason-home-ai-amd")
+              ins=all_pages(compute.list_instances,compartment).data
+              total=0
+              with tempfile.TemporaryDirectory() as tmp:
+                  key=os.path.join(tmp,"key")
+                  with open(key,"w") as f:f.write(os.environ["OCI_REBUILD_SSH_KEY"].rstrip()+"\n")
+                  os.chmod(key,0o600)
+                  for name in names:
+                      xs=[x for x in ins if x.display_name==name and x.lifecycle_state=="RUNNING"]
+                      if len(xs)!=1: log("HOST_NOT_FOUND "+name);continue
+                      x=xs[0]
+                      log("HOST "+name+" "+x.shape+" OCPU="+str(x.shape_config.ocpus)+" RAM_GB="+str(x.shape_config.memory_in_gbs))
+                      for a in all_pages(compute.list_boot_volume_attachments,x.availability_domain,compartment,instance_id=x.id).data:
+                          if a.lifecycle_state=="ATTACHED":
+                              v=block.get_boot_volume(a.boot_volume_id).data
+                              total+=int(v.size_in_gbs);log("BOOT_GB "+name+" "+str(v.size_in_gbs))
+                      for a in all_pages(compute.list_volume_attachments,compartment,instance_id=x.id).data:
+                          if a.lifecycle_state=="ATTACHED":
+                              v=block.get_volume(a.volume_id).data
+                              total+=int(v.size_in_gbs);log("BLOCK_GB "+name+" "+str(v.size_in_gbs))
+                      vnics=all_pages(compute.list_vnic_attachments,compartment,instance_id=x.id).data
+                      v=next(v for v in [network.get_vnic(a.vnic_id).data for a in vnics if a.lifecycle_state=="ATTACHED"] if v.is_primary)
+                      assert v.private_ip==("10.0.0.106" if name==names[0] else "10.0.0.49")
+                      cmd=["ssh","-i",key,"-o","BatchMode=yes","-o","IdentitiesOnly=yes","-o","ConnectTimeout=10","-o","StrictHostKeyChecking=accept-new","-o","UserKnownHostsFile="+os.path.join(tmp,"known_hosts"),"ubuntu@"+v.public_ip]
+                      s=subprocess.run(cmd+["bash -s"],input="set -u\necho ROOT_FILESYSTEM\ndf -B1 --output=size,used,avail,target /\necho FILESYSTEMS\ndf -B1 -t ext4 -t xfs -t btrfs --output=size,used,avail,target\necho RAM_CPU\nfree -b\nnproc\necho DIRECTORY_BYTES\nfor p in /opt/jason-home-2 /home/ubuntu/repo/JasonHomeServer /home/ubuntu/jh2-restore /var/lib/docker /usr/share/ollama /var/lib/ollama /home/ollama/.ollama /home/ubuntu/.ollama /root/.ollama /srv/nextcloud-local /srv/nextcloud; do\n if sudo -n test -d \"$p\"; then sudo -n du -sxB1 \"$p\" 2>/dev/null || true; fi\ndone\necho MODELS\ncurl -fsS --max-time 5 http://127.0.0.1:11434/api/tags 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); [print(\"MODEL_BYTES\",x[\"name\"],x[\"size\"]) for x in d.get(\"models\",[])]' 2>/dev/null || true\necho END_HOST\n",capture_output=True,text=True,timeout=100)
+                      log(s.stdout)
+                      if s.returncode: log("HOST_SSH_UNAVAILABLE "+name+" exit="+str(s.returncode))
+                  log("TOTAL_ALLOCATED_GB "+str(total))
+          try:
+              main()
+          except Exception as e:
+              log("STORAGE_INVENTORY_FAILED "+type(e).__name__)
+              raise SystemExit(1)
+          PY
