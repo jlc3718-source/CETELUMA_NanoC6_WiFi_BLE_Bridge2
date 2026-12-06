@@ -50,34 +50,30 @@ jobs:
           test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
           sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
           import fs from 'node:fs';
-          import {DatabaseSync} from 'node:sqlite';
+          import {createHash} from 'node:crypto';
           const src=fs.readFileSync('/app/server.mjs','utf8').split('\n');
-          for(let i=0;i<src.length;i++){
-            const l=src[i];
-            if(/function (?:ownerPin|.*[Aa]uth|.*[Ss]ession)|\/api\/(?:owner|auth|login)|\/api\/ai-home|\/api\/system-health|JH2_UPSTREAM_TOKEN|JH2_.*PIN|access PIN required/.test(l)){
-              const safe=l.replace(/(["'])(?:[A-Za-z0-9_-]{24,})\1/g,'"[redacted]"');
-              if(!/=\s*["'][0-9]{4,}["']/.test(safe))console.log('JH2_AUTH_SOURCE '+(i+1)+' '+safe.slice(0,500));
-            }
+          for(const [lo,hi] of [[4659,4690],[4727,4794],[5380,5458],[6878,6910]])for(let i=lo-1;i<hi;i++){
+            let l=src[i]||'';
+            if(/(?:pin|token|secret|password|credential|authorization|cookie)/i.test(l))l=l.replace(/(['"])([^'"]*)\1/g,(m,q,v)=>/^[a-zA-Z0-9_-]{4,}$/.test(v)&&!['POST','GET','HEAD','sha256','hex','utf8','base64url','string','number','boolean','true','false'].includes(v)?q+'[redacted]'+q:m);
+            if(/(?:const|let|var)\s+\w*(?:PIN|SECRET|PASSWORD|TOKEN)\w*\s*=\s*['"]/i.test(l))l=l.replace(/=\s*(['"]).*?\1/,'="[redacted]"');
+            console.log('JH2_SOURCE '+(i+1)+' '+l.slice(0,400));
           }
-          const paths=new Set(['/app/data/jason-home-2.sqlite']);
-          for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd')){try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}}}catch{}}
-          let found=false;
-          for(const p of paths){let db;try{
-            db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=3000; PRAGMA query_only=ON');
-            const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
-            if(!tables.has('ai_home_vision_v1')||!tables.has('meta'))continue;
-            const a=JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get('aiHomeAuthorityV2')?.value||'{}');
-            const counts=db.prepare("SELECT review,json_extract(analysis,'$.model') model,json_extract(analysis,'$.visualValid') valid,count(*) n,max(updated) latest FROM ai_home_vision_v1 WHERE json_valid(analysis) GROUP BY review,model,valid").all();
-            const recent=db.prepare("SELECT review,json_extract(analysis,'$.model') model,json_extract(analysis,'$.visualValid') valid,json_extract(analysis,'$.scanFailure') failed,updated FROM ai_home_vision_v1 WHERE json_valid(analysis) ORDER BY updated DESC LIMIT 5").all();
-            console.log('JH2_DATABASE '+JSON.stringify({enabled:a.enabled,plans:(a.plans||[]).length,calendar:(a.calendar||[]).length,counts,recent}));
-            if(tables.has('curtain_commands')){const cols=db.prepare('PRAGMA table_info(curtain_commands)').all().map(x=>x.name);console.log('JH2_COMMAND_SCHEMA '+JSON.stringify(cols));const keys=['action','source','state','created','updated','delivered','acknowledged'].filter(x=>cols.includes(x));if(keys.length)console.log('JH2_RECENT_COMMANDS '+JSON.stringify(db.prepare('SELECT '+keys.join(',')+' FROM curtain_commands ORDER BY rowid DESC LIMIT 6').all()));}
-            if(tables.has('curtain_meta')){const rows=db.prepare('SELECT key FROM curtain_meta').all().map(x=>x.key);console.log('JH2_CURTAIN_META_KEYS '+JSON.stringify(rows));for(const k of ['lastSeen','status']){try{const v=JSON.parse(db.prepare('SELECT value FROM curtain_meta WHERE key=?').get(k)?.value||'null');if(k==='lastSeen')console.log('JH2_NANO_LAST_SEEN '+JSON.stringify(v));else console.log('JH2_NANO_STATUS '+JSON.stringify({online:v?.online,connected:v?.connected,firmware:v?.firmwareVersion??v?.version,queued:v?.queued,curtainConnected:v?.curtain?.connected}));}catch{}}}
-            found=true;break;
-          }catch(e){console.log('JH2_DB_CANDIDATE_ERROR '+e.code);}finally{try{db?.close()}catch{}}}
-          if(!found)console.log('JH2_DB_NOT_FOUND');
-          const keys=Object.keys(process.env).filter(x=>/^JH2_/.test(x));console.log('JH2_ENV_NAMES '+JSON.stringify(keys));
+          for(const f of ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','web/ai-home.js']){
+            const s=fs.readFileSync('/app/'+f,'utf8');
+            console.log('JH2_SOURCE_FILE '+JSON.stringify({file:f,sha256:createHash('sha256').update(s).digest('hex'),smol:s.includes('ahmadwaqar/smolvlm2-256m-video:q8_0')}));
+          }
+          const g=fs.readFileSync('/app/ai_home_gateway_authority.mjs','utf8').split('\n');
+          for(let i=0;i<g.length;i++)if(/return \{scan:|vision\.tick|director\.tick|dispatch\(op|const primary=|vision\.review/.test(g[i]))console.log('JH2_GATEWAY '+(i+1)+' '+g[i].slice(0,900));
           NODE
-          sudo -n docker logs --since 15m --tail 160 "$G" 2>&1 | grep -Ei 'AI-HOME|vision|sqlite|ECONN|ETIMEDOUT|out of memory|error' | sed -E 's/(token|password|secret|pin|api.key)([=: ]+)[^ ,;]+/\1\2[redacted]/Ig' | cut -c1-350 | tail -35 || true
+          for host in craumer.tplinkdns.com oracle-home-dev.141.148.12.165.sslip.io; do
+            echo "JH2_TLS_HOST $host"
+            getent ahostsv4 "$host" | awk '{print $1}' | sort -u || true
+            timeout 12 openssl s_client -connect "$host:443" -servername "$host" -verify_hostname "$host" </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName || true
+            for p in /jason-home-2/ /mcp /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server; do
+              printf 'JH2_HTTPS %s%s ' "$host" "$p"
+              curl -sS --connect-timeout 4 --max-time 8 -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' "https://$host$p" || true
+            done
+          done
           echo JH2_READONLY_AUDIT_COMPLETE
           exit 0
           current="$(sudo -n docker exec "$G" sha256sum "$F" | cut -d' ' -f1)"
