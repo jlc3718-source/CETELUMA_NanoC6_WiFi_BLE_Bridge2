@@ -137,10 +137,10 @@ jobs:
           print("AI_DEPLOY_MODEL_PULL_OK status="+str(result.get("status","unknown")))
           PY
           curl -fsS --max-time 30 "$AI_URL/api/tags" | python3 -c 'import json,sys;name=sys.argv[1];d=json.load(sys.stdin);m=next((x for x in d.get("models",[]) if x.get("name")==name),None);assert m,"small vision model missing after pull";print("AI_DEPLOY_MODEL_TUNNEL_OK model="+m["name"]+" size_bytes="+str(m.get("size","unknown")))' "$MODEL"
-          python3 - "$MODEL" <<'PY' | curl -fsS --connect-timeout 5 --max-time 180 -H "Content-Type: application/json" --data-binary @- "$AI_URL/api/generate" > "$R/image-smoke.json"
+          python3 - "$MODEL" <<'PY' | curl -fsS --connect-timeout 5 --max-time 180 -H "Content-Type: application/json" --data-binary @- "$AI_URL/api/chat" > "$R/image-smoke.json"
           import base64,json,struct,zlib,sys
           model=sys.argv[1]
-          w=h=32
+          w=h=240
           rows=[]
           for y in range(h):
               row=bytearray([0])
@@ -150,13 +150,14 @@ jobs:
           def chunk(kind,data):
               return struct.pack(">I",len(data))+kind+data+struct.pack(">I",zlib.crc32(kind+data)&0xffffffff)
           png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">2I5B",w,h,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(b"".join(rows)))+chunk(b"IEND",b"")
-          print(json.dumps({"model":model,"prompt":"Describe the main visible colors in this image in a few words.","images":[base64.b64encode(png).decode("ascii")],"stream":False,"keep_alive":0,"options":{"num_ctx":2048,"num_batch":64,"num_thread":1,"num_predict":32,"temperature":0}}))
+          print(json.dumps({"model":model,"messages":[{"role":"user","content":"Describe the main visible colors in this image in a few words.","images":[base64.b64encode(png).decode("ascii")]}],"stream":False,"keep_alive":0,"options":{"num_ctx":2048,"num_batch":64,"num_thread":1,"num_predict":32,"temperature":0}}))
           PY
           python3 - "$R/image-smoke.json" <<'PY'
           import json,sys
           result=json.load(open(sys.argv[1],encoding="utf-8"))
-          if result.get("error") or not str(result.get("response","")).strip(): raise SystemExit("AI_DEPLOY_IMAGE_SMOKE_FAILED "+str(result.get("error","empty model response"))[:240])
-          print("AI_DEPLOY_IMAGE_INFERENCE_OK response_chars="+str(len(result["response"].strip())))
+          response=(result.get("message") or {}).get("content","")
+          if result.get("error") or not str(response).strip(): raise SystemExit("AI_DEPLOY_IMAGE_SMOKE_FAILED "+str(result.get("error","empty model response"))[:240])
+          print("AI_DEPLOY_IMAGE_INFERENCE_OK response_chars="+str(len(response.strip())))
           PY
           UNLOADED=0
           for i in $(seq 1 10); do
