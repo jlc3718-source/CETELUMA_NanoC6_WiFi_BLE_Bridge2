@@ -1,0 +1,103 @@
+name: JH2 single existing artwork classification verification
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-single-artwork-verification.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: jh2-ai-home-production
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      JH2_WEB_HOST: "141.148.12.165"
+      JH2_SSH_KEY: ${{ secrets.OCI_REBUILD_SSH_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify one non-protected library image through the existing queue
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$JH2_SSH_KEY"
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s\n' "$JH2_SSH_KEY" > "$D/key"
+          chmod 600 "$D/key"
+          ssh-keyscan -T 10 "$JH2_WEB_HOST" > "$D/known_hosts" 2>/dev/null
+          test -s "$D/known_hosts"
+          OPT=(-i "$D/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$D/known_hosts" -o ConnectTimeout=10)
+          HOST="ubuntu@$JH2_WEB_HOST"
+          ssh "${OPT[@]}" "$HOST" bash -s <<'REMOTE'
+          set -euo pipefail
+          G=jason-home-2-web
+          sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
+          import fs from 'node:fs';
+          import {DatabaseSync} from 'node:sqlite';
+          import {createHash} from 'node:crypto';
+          const base='http://127.0.0.1:8081',auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
+          const model='ahmadwaqar/smolvlm2-256m-video:q8_0';
+          async function api(op,input={}){
+            const start=Date.now();
+            const r=await fetch(base+'/api/ai-home',{method:'POST',headers:{...auth,'content-type':'application/json'},body:JSON.stringify({op,input}),signal:AbortSignal.timeout(20000)});
+            const j=await r.json();
+            console.log('JH2_REQUEST '+JSON.stringify({op,http:r.status,ms:Date.now()-start,enabled:j.enabled,ready:j.modelReady,planning:j.planning,visionBusy:j.vision?.busy,error:j.vision?.lastError||null}));
+            if(!r.ok)throw Error('AI Home HTTP '+r.status);
+            return j;
+          }
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          const paths=new Set(['/app/data/jason-home-2.sqlite']);
+          for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd')){try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}}}catch{}}
+          let db;
+          for(const p of paths){let candidate;try{
+            candidate=new DatabaseSync(p,{readOnly:true});candidate.exec('PRAGMA busy_timeout=2000; PRAGMA query_only=ON');
+            const tables=new Set(candidate.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
+            if(tables.has('ai_home_vision_v1')&&tables.has('curtain_internet_art')&&tables.has('meta')){db=candidate;break}
+          }catch{}try{candidate?.close()}catch{}}
+          if(!db)throw Error('Library database not found');
+          async function test(){
+          try{
+            const state=()=>JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get('aiHomeAuthorityV2')?.value||'{}');
+            const protectedHash=()=>createHash('sha256').update(JSON.stringify(db.prepare("SELECT sha,review,user_label,user_holiday FROM ai_home_vision_v1 WHERE review IN ('confirmed','rejected') ORDER BY sha").all())).digest('hex');
+            const before=state(),protectedBefore=protectedHash();
+            const excluded=new Set((before.plans||[]).flatMap(p=>[p.assetSha,...(p.sourceHashes||[])]).filter(Boolean));
+            let s=await api('status');
+            for(let i=0;i<3&&!s.modelReady;i++){await sleep(3000);s=await api('status')}
+            const tags=await fetch('http://10.0.0.49:11434/api/tags',{signal:AbortSignal.timeout(10000)}).then(r=>r.json());
+            const ps=await fetch('http://10.0.0.49:11434/api/ps',{signal:AbortSignal.timeout(10000)}).then(r=>r.json());
+            console.log('JH2_MODEL_ENDPOINT '+JSON.stringify({installed:tags.models?.some(m=>m.name===model),resident:ps.models?.length}));
+            if(!tags.models?.some(m=>m.name===model)||s.planning||s.vision?.busy||ps.models?.length){console.log('JH2_TEST_SKIPPED model unavailable or existing task active');return;}
+            if(typeof before.enabled!=='boolean')throw Error('Authority state unavailable');
+            const rows=db.prepare("SELECT v.sha,v.asset_id,v.review,v.updated,v.analysis,a.name,a.original_filename FROM ai_home_vision_v1 v JOIN curtain_internet_art a ON a.id=v.asset_id AND a.sha256=v.sha WHERE v.review='deferred' AND a.kind='gif' AND a.parent_sequence IS NULL AND a.id NOT IN (SELECT id FROM curtain_internet_hidden_gallery) AND a.id NOT IN (SELECT id FROM curtain_internet_to_import WHERE state='pending') ORDER BY v.updated DESC LIMIT 30").all();
+            const row=rows.find(r=>!excluded.has(r.sha)&&/[a-z]{3}/i.test(r.original_filename||r.name||''));
+            if(!row){console.log('JH2_TEST_SKIPPED no eligible deferred GIF outside the current plans');return;}
+            const dir=fs.mkdtempSync('/tmp/jh2-single-artwork-');
+            fs.chmodSync(dir,0o700);fs.writeFileSync(dir+'/before.json',JSON.stringify(row),{mode:0o600});
+            console.log('JH2_ONE_ROW_BACKUP '+JSON.stringify({review:row.review,sha:row.sha.slice(0,12),path:dir}));
+            await api('vision-review',{sha:row.sha,action:'reanalyze'});
+            let completed=false;
+            for(let i=0;i<32;i++){
+              await sleep(5000);
+              const current=db.prepare('SELECT review,analysis,updated FROM ai_home_vision_v1 WHERE sha=?').get(row.sha);
+              const a=JSON.parse(current.analysis||'{}');
+              if(current.updated>row.updated&&a.model===model){
+                console.log('JH2_REAL_IMAGE_RESULT '+JSON.stringify({review:current.review,model:a.model,visualValid:a.visualValid,scanFailure:a.scanFailure,analysisVersion:a.analysisVersion,previewFrames:a.preview?.length||0,hasDescription:!!a.visualDescription,hasLabel:!!a.label}));
+                completed=true;break;
+              }
+            }
+            const after=state();
+            if(protectedHash()!==protectedBefore||before.enabled!==after.enabled)throw Error('Protected state changed during probe');
+            console.log('JH2_PROTECTED_STATE_OK');
+            console.log(completed?'JH2_ONE_IMAGE_REANALYSIS_RECORDED':'JH2_ONE_IMAGE_REANALYSIS_NOT_YET_RECORDED');
+            await api('status');
+          }finally{db.close()}
+          }
+          await test();
+          NODE
+          REMOTE
