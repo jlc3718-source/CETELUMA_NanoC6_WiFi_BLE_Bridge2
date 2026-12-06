@@ -24,7 +24,7 @@ v=(repo/'minicpm-autonomous-review.mjs').read_text()
 old_guard="if(url.protocol!=='http:'||url.hostname!=='172.18.0.1'||url.port!=='11434')throw Error('SmolVLM2 endpoint must use the private JH2 bridge');"
 new_guard="if(url.protocol!=='http:'||url.hostname!=='"+u.hostname+"'||url.port!=='"+str(u.port)+"')throw Error('SmolVLM2 endpoint must use the private JH2 bridge');"
 v=replace(v,old_guard,new_guard,'SmolVLM2 bridge allowlist')
-v=replace(v,"new URL('http://127.0.0.1:11434/api/generate')","new URL('"+AI_URL+"/api/generate')",'SmolVLM2 image endpoint')
+v=replace(v,"new URL('http://127.0.0.1:11434/api/chat')","new URL('"+AI_URL+"/api/chat')",'SmolVLM2 image endpoint')
 save('ai_home_vision_review.mjs',v)
 # Limit nightly planning to two dates; the gateway task lock serializes planning and image review.
 n='ai_home_autonomous.mjs'; s=read(n)
