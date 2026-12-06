@@ -1185,6 +1185,7 @@ static cJSON *sync_document(void){
     cJSON_AddBoolToObject(status,"relayStreaming",jh2_asset_stream_active());
     cJSON_AddStringToObject(status,"assetStorage","nano-local");
     cJSON_AddNumberToObject(status,"nanoAnimationSpeedPercent",jh2_asset_stream_get_speed());
+    jh2_asset_diagnostics(status);
     cJSON *curtain=cJSON_AddObjectToObject(status,"curtain");
     jh2_ble_status(curtain);
     cJSON *external=cJSON_AddObjectToObject(status,"eufyLocalBle");
@@ -1200,7 +1201,9 @@ static cJSON *sync_document(void){
     xSemaphoreTake(ack_lock,portMAX_DELAY);
     for(size_t i=0;i<ack_count;i++){
         cJSON *row=cJSON_Parse(acks[i].json);
-        if(row)cJSON_AddItemToArray(batch,row);
+        // A transmitted ACK batch must be a contiguous prefix of the queue.
+        if(!row)break;
+        if(!cJSON_AddItemToArray(batch,row)){cJSON_Delete(row);break;}
     }
     xSemaphoreGive(ack_lock);
     return body;
@@ -1251,7 +1254,8 @@ static void oracle_task(void *ctx){
                 }
             }
         }
-        char *data=cJSON_PrintUnformatted(body);
+        // Typical sync documents exceed cJSON's default 256-byte initial buffer.
+        char *data=cJSON_PrintBuffered(body,4096,0);
         cJSON_Delete(body);
         uint64_t before_revision=jh2_endpoint_revision();
         cJSON *reply=data?https_json("/api/curtain-bridge/sync",data):NULL;
