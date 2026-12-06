@@ -81,10 +81,10 @@ static const char *HOME_HTML=
 "a.action{display:block;margin-top:10px}#bleResult,#result,#updateResult{min-height:23px;font-size:.91rem}\n"
 "</style></head><body>\n"
 "<h1>Jason Home 2</h1><p class=\"muted\">SmartDawn curtain controller</p>\n"
-"<a class=\"action\" href=\"/status\">View Nano Live Status</a><a class=\"action\" href=\"/settings/bluetooth\">Bluetooth · Full Scan / Remembered Reconnect</a><a class=\"action\" href=\"/settings/oracle\">Settings · Oracle</a><a class=\"action\" id=\"oracleWebControl\" href=\"/settings/oracle\">Open Oracle Web Control</a><p class=\"muted\"><small>When Oracle is paired, the home-network homepage opens its web control. Use /settings/nano for this local page.</small></p>\n"
+"<a class=\"action\" href=\"/status\">View Nano Live Status</a><a class=\"action\" href=\"/settings/bluetooth\">Bluetooth · Full Scan / Remembered Reconnect</a><a class=\"action\" id=\"serverWebControl\" href=\"https://jasonhome.31.132.62.56.sslip.io/jason-home-2/\">Open Jason Home 2</a><p class=\"muted\"><small>Contabo manages animations, shows, and schedules. This local page controls the curtain.</small></p>\n"
 "<section class=\"panel\"><h2>Controller</h2>\n"
 "<div class=\"status\"><span>Firmware</span><strong id=\"version\">Checking...</strong></div>\n"
-"<div class=\"status\"><span>Bluetooth</span><strong id=\"ble\">Checking...</strong></div>\n"
+"<div class=\"status\"><span>Bluetooth</span><strong id=\"ble\">Checking...</strong></div><div class=\"status\"><span>Contabo link</span><strong id=\"serverLink\">Checking...</strong></div><div class=\"status\"><span>Curtain power</span><strong id=\"physicalPower\">Unknown</strong></div>\n"
 "<div class=\"actions\"><button id=\"bleConnect\" class=\"primary\" onclick=\"bluetooth('connect')\" disabled>Connect Bluetooth</button>\n"
 "<button id=\"bleDisconnect\" onclick=\"bluetooth('disconnect')\" disabled>Disconnect Bluetooth</button></div>\n"
 "<p id=\"bleResult\" class=\"muted\" role=\"status\"></p>\n"
@@ -114,9 +114,11 @@ static const char *HOME_HTML=
 "    if(!r.ok)throw Error('Controller status unavailable');\n"
 "    const d=await r.json(),c=d.curtain||{},connected=!!c.connected;\n"
 "    if(!autoPreferenceSaving)$('autoUpdate').checked=d.signedAutoUpdate===true;\n"
-"    if(d.oracleWebUrl && d.oracleWebUrl.startsWith('https://'))\n"
-"       $('oracleWebControl').href=d.oracleWebUrl;\n"
+"    if(d.serverWebUrl && d.serverWebUrl.startsWith('https://'))\n"
+"       $('serverWebControl').href=d.serverWebUrl;\n"
 "    $('version').textContent=d.version||'Unknown';\n"
+"    $('serverLink').textContent=d.serverConnected?'Connected':'Not connected';$('serverLink').className=d.serverConnected?'good':'bad';\n"
+"    const p=d.controllerPower||{};const fresh=connected&&typeof p.on==='boolean'&&Number.isFinite(p.ageMs)&&p.ageMs<90000;$('physicalPower').textContent=fresh?(p.on?'ON':'OFF'):'Unknown / last report stale';\n"
 "    const paused=c.nativeReconnectPaused===true;\n"
 "    $('ble').textContent=connected?'Connected':paused?'Disconnected (paused)':'Disconnected / searching';\n"
 "    $('ble').className=connected?'good':'bad';\n"
@@ -126,6 +128,7 @@ static const char *HOME_HTML=
 "    $('on').disabled=$('off').disabled=!connected;\n"
 "  }catch(e){\n"
 "    $('version').textContent='Unavailable';\n"
+"    $('serverLink').textContent='Unavailable';$('serverLink').className='bad';$('physicalPower').textContent='Unknown';\n"
 "    $('ble').textContent='Disconnected';\n"
 "    $('ble').className='bad';\n"
 "    $('bleConnect').disabled=$('bleDisconnect').disabled=true;\n"
@@ -242,7 +245,7 @@ static const char *STATUS_HTML =
 "a{color:#7be4b6}small{color:#bdcbd9}code{font-size:.85rem}button{font:inherit;border:1px solid #4b7a91;border-radius:10px;padding:10px 15px;background:#1b4761;color:white;cursor:pointer}\n"
 "</style></head><body>\n"
 "<h1>Nano C6 - Live Curtain Status</h1>\n"
-"<p class=\"muted\">Direct Nano Wi-Fi to Bluetooth data. This page does not contact Oracle or send lighting commands.</p>\n"
+"<p class=\"muted\">Direct Nano Wi-Fi to Bluetooth data. This page reads direct Nano and Bluetooth status without contacting the server.</p>\n"
 "<div class=\"panel\"><h2>Actual power report</h2><div id=\"power\" class=\"big warn\">Checking...</div>\n"
 "<div id=\"powerDetail\" class=\"muted\">Waiting for controller data</div></div>\n"
 "<div class=\"panel\"><h2>What the curtain is displaying</h2><div id=\"effect\" class=\"big\">Checking...</div>\n"
@@ -301,7 +304,7 @@ static const char *STATUS_HTML =
 ;
 
 static const char *BLE_HTML=
-"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Nano Bluetooth - Jason Home 2</title><style>body{font:16px system-ui;background:#081321;color:#eff8ff;max-width:700px;margin:0 auto;padding:20px}section{background:#14273b;border:1px solid #375874;padding:18px;margin:12px 0;border-radius:14px}button{padding:11px;background:#16776f;color:#fff;border:1px solid #6ad4c3;border-radius:9px;font:inherit;cursor:pointer;margin:3px}button:disabled{opacity:.4}a{color:#78dfc7}.device{padding:12px 0;border-bottom:1px solid #446579;display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap}.muted{color:#b3c6d9}code{font-size:.86rem}</style></head><body><h1>Bluetooth · SmartDawn</h1><p>Scan for nearby devices, select a controller, and keep it as your remembered connection. A disconnect will reconnect to the same selection unless you press Disconnect.</p><section><h2>Connection</h2><div id=\"current\" class=\"muted\">Loading Bluetooth status...</div><p><button id=\"reconnect\" onclick=\"act('reconnect-last')\">Reconnect Last Device</button><button id=\"scan\" onclick=\"act('scan')\">Full Scan · 15 seconds</button><button onclick=\"act('disconnect')\">Disconnect / Pause</button></p><div id=\"notice\" role=\"status\"></div></section><section><h2>Nearby Bluetooth devices</h2><div id=\"devices\" class=\"muted\">No scan results yet. Press Full Scan.</div></section><p><a href=\"/settings/nano\">Nano settings</a> · <a href=\"/settings/oracle\">Oracle settings</a> · <a href=\"/status\">Diagnostics</a></p><script>\n"
+"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Nano Bluetooth - Jason Home 2</title><style>body{font:16px system-ui;background:#081321;color:#eff8ff;max-width:700px;margin:0 auto;padding:20px}section{background:#14273b;border:1px solid #375874;padding:18px;margin:12px 0;border-radius:14px}button{padding:11px;background:#16776f;color:#fff;border:1px solid #6ad4c3;border-radius:9px;font:inherit;cursor:pointer;margin:3px}button:disabled{opacity:.4}a{color:#78dfc7}.device{padding:12px 0;border-bottom:1px solid #446579;display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap}.muted{color:#b3c6d9}code{font-size:.86rem}</style></head><body><h1>Bluetooth · SmartDawn</h1><p>Scan for nearby devices, select a controller, and keep it as your remembered connection. A disconnect will reconnect to the same selection unless you press Disconnect.</p><section><h2>Connection</h2><div id=\"current\" class=\"muted\">Loading Bluetooth status...</div><p><button id=\"reconnect\" onclick=\"act('reconnect-last')\">Reconnect Last Device</button><button id=\"scan\" onclick=\"act('scan')\">Full Scan · 15 seconds</button><button onclick=\"act('disconnect')\">Disconnect / Pause</button></p><div id=\"notice\" role=\"status\"></div></section><section><h2>Nearby Bluetooth devices</h2><div id=\"devices\" class=\"muted\">No scan results yet. Press Full Scan.</div></section><p><a href=\"/settings/nano\">Nano settings</a> · <a href=\"/status\">Diagnostics</a></p><script>\n"
 "let busy=false;\n"
 "async function api(path,options){const r=await fetch(path,options||{cache:'no-store'}),d=await r.json();if(!r.ok||d.ok===false)throw Error(d.message||'Request failed');return d}\n"
 "async function act(name,mac){if(busy)return;busy=true;document.getElementById('notice').textContent=name==='scan'?'Scanning advertisements for 15 seconds...':'Sending '+name+' request...';try{const o={method:'POST'};if(name==='select'){o.headers={'Content-Type':'application/x-www-form-urlencoded'};o.body=new URLSearchParams({mac})}const d=await api('/api/ble/'+name,o);document.getElementById('notice').textContent=d.message||'Request accepted';}catch(e){document.getElementById('notice').textContent=e.message}finally{busy=false;refresh()}}\n"
@@ -309,9 +312,9 @@ static const char *BLE_HTML=
 "refresh();setInterval(refresh,2000);\n"
 "</script></body></html>\n";
 static const char *SETUP_HTML=
-"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Jason Home 2 Wi-Fi setup</title><style>body{font:16px system-ui;margin:18px auto;max-width:570px;padding:18px;background:#081321;color:#eef5ff}a{color:#71ded2}input,button{display:block;box-sizing:border-box;width:100%;padding:12px;margin:10px 0;border-radius:9px}button{background:#69dec6;border:0;font-weight:700}section{border:1px solid #355b74;padding:16px;border-radius:12px;margin:14px 0}</style></head><body><h1>Jason Home 2 - Wi-Fi</h1><p>Setup access point: <b>JH2-Nano-Fresh</b> (no password). Set up your 2.4 GHz home Wi-Fi first. Oracle links later.</p><section><form action=\"/setup\" method=\"POST\"><label>Home Wi-Fi name<input name=\"ssid\" maxlength=\"32\" required></label><label>Home Wi-Fi password<input type=\"password\" name=\"password\" maxlength=\"63\"></label><input type=\"hidden\" name=\"oracleEndpoint\" value=\"\"><input type=\"hidden\" name=\"oracleBridgeId\" value=\"\"><input type=\"hidden\" name=\"oracleBridgeToken\" value=\"\"><button type=\"submit\">Save Wi-Fi &amp; restart</button></form></section><p><a href=\"/settings/oracle\">Settings / Oracle automatic connection</a> &nbsp; <a href=\"/api/status\">Diagnostics</a> &nbsp; <a href=\"/firmware\">Firmware recovery</a></p><small>Setup AP and local page do not require Oracle, Bluetooth or filesystem initialization.</small></body></html>\n";
+"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Jason Home 2 Wi-Fi setup</title><style>body{font:16px system-ui;margin:18px auto;max-width:570px;padding:18px;background:#081321;color:#eef5ff}a{color:#71ded2}input,button{display:block;box-sizing:border-box;width:100%;padding:12px;margin:10px 0;border-radius:9px}button{background:#69dec6;border:0;font-weight:700}section{border:1px solid #355b74;padding:16px;border-radius:12px;margin:14px 0}</style></head><body><h1>Jason Home 2 - Wi-Fi</h1><p>Setup access point: <b>JH2-Nano-Fresh</b> (no password). Set up your 2.4 GHz home Wi-Fi first. The server connection starts automatically.</p><section><form action=\"/setup\" method=\"POST\"><label>Home Wi-Fi name<input name=\"ssid\" maxlength=\"32\" required></label><label>Home Wi-Fi password<input type=\"password\" name=\"password\" maxlength=\"63\"></label><input type=\"hidden\" name=\"oracleEndpoint\" value=\"\"><input type=\"hidden\" name=\"oracleBridgeId\" value=\"\"><input type=\"hidden\" name=\"oracleBridgeToken\" value=\"\"><button type=\"submit\">Save Wi-Fi &amp; restart</button></form></section><p><a href=\"/settings/server\">Server pairing recovery</a> &nbsp; <a href=\"/api/status\">Diagnostics</a> &nbsp; <a href=\"/firmware\">Firmware recovery</a></p><small>Setup AP and local page do not require a server, Bluetooth or filesystem initialization.</small></body></html>\n";
 static const char *ORACLE_HTML=
-"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Oracle settings</title><style>body{font:16px system-ui;margin:18px auto;max-width:570px;padding:18px;background:#081321;color:#eef5ff}a{color:#71ded2}input,button{display:block;box-sizing:border-box;width:100%;padding:12px;margin:10px 0;border-radius:9px}button{background:#69dec6;border:0;font-weight:700}section{border:1px solid #355b74;padding:16px;border-radius:12px;margin:14px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#14273b;padding:12px;border-radius:9px}</style></head><body><h1>Settings / Oracle</h1><p>Connect home Wi-Fi first. The Nano can use its saved bridge token to link to Oracle. You do not need an Oracle administrator API key here.</p><section><h2>Automatic Oracle setup</h2><button type=\"button\" onclick=\"link()\">Connect Automatically</button><pre id=\"status\" role=\"status\">Checking...</pre></section><section><h2>Manual bridge settings</h2><form method=\"POST\" action=\"/settings/oracle\"><input type=\"hidden\" name=\"ssid\" value=\"\"><input type=\"hidden\" name=\"password\" value=\"\"><label>Oracle HTTPS base URL<input name=\"oracleEndpoint\" maxlength=\"175\" placeholder=\"https://server/jason-home-2\"></label><label>Bridge ID<input name=\"oracleBridgeId\" maxlength=\"63\"></label><label>Bridge token<input name=\"oracleBridgeToken\" maxlength=\"64\" type=\"password\" autocomplete=\"off\"></label><button type=\"submit\">Save Oracle settings &amp; restart</button></form><small>Blank fields retain existing values. Saved tokens are never displayed.</small></section><p>If a key is missing or invalid, re-pair or rotate it from the signed-in Oracle control page; the administrator API key is never copied to the Nano.</p><p><a href=\"/setup?edit=1\">Wi-Fi settings</a> &nbsp; <a href=\"/status\">Nano status</a> &nbsp; <a href=\"/firmware\">Firmware recovery</a></p><script>async function refresh(){try{let r=await fetch('/api/oracle/link-status',{cache:'no-store'}),d=await r.json();document.getElementById('status').textContent=(d.state||'Waiting')+'\\nHome Wi-Fi: '+(d.wifiConnected?'Connected':'Not connected')+'\\nOracle token: '+(d.verified?'Verified':'Unverified')+'\\nBridge service: '+(d.bridgeRunning?'Running':'Not running');}catch(e){document.getElementById('status').textContent='Nano not responding: '+e.message}}async function link(){document.getElementById('status').textContent='Connecting to Oracle...';try{const r=await fetch('/api/oracle/autolink',{method:'POST'}),d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Link request failed');}catch(e){document.getElementById('status').textContent=e.message;return}await refresh()}refresh();setInterval(refresh,2500);</script></body></html>\n";
+"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Server pairing recovery</title><style>body{font:16px system-ui;margin:18px auto;max-width:570px;padding:18px;background:#081321;color:#eef5ff}a{color:#71ded2}input,button{display:block;box-sizing:border-box;width:100%;padding:12px;margin:10px 0;border-radius:9px}button{background:#69dec6;border:0;font-weight:700}section{border:1px solid #355b74;padding:16px;border-radius:12px;margin:14px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#14273b;padding:12px;border-radius:9px}</style></head><body><h1>Server pairing recovery</h1><p>Connect home Wi-Fi first. The Nano uses its existing private bridge pairing to connect to Jason Home 2. No administrator API key is needed.</p><section><h2>Automatic server reconnect</h2><button type=\"button\" onclick=\"link()\">Connect Automatically</button><pre id=\"status\" role=\"status\">Checking...</pre></section><section><h2>Manual bridge settings</h2><form method=\"POST\" action=\"/settings/server\"><input type=\"hidden\" name=\"ssid\" value=\"\"><input type=\"hidden\" name=\"password\" value=\"\"><label>Server HTTPS base URL<input name=\"oracleEndpoint\" maxlength=\"175\" placeholder=\"https://server/jason-home-2\"></label><label>Bridge ID<input name=\"oracleBridgeId\" maxlength=\"63\"></label><label>Bridge token<input name=\"oracleBridgeToken\" maxlength=\"64\" type=\"password\" autocomplete=\"off\"></label><button type=\"submit\">Save recovery settings &amp; restart</button></form><small>Blank fields retain existing values. Saved tokens are never displayed.</small></section><p>If a key is missing or invalid, re-pair or rotate it from the signed-in Jason Home 2 control page; the administrator API key is never copied to the Nano.</p><p><a href=\"/setup?edit=1\">Wi-Fi settings</a> &nbsp; <a href=\"/status\">Nano status</a> &nbsp; <a href=\"/firmware\">Firmware recovery</a></p><script>async function refresh(){try{let r=await fetch('/api/server/link-status',{cache:'no-store'}),d=await r.json();document.getElementById('status').textContent=(d.state||'Waiting')+'\\nHome Wi-Fi: '+(d.wifiConnected?'Connected':'Not connected')+'\\nBridge authentication: '+(d.verified?'Verified':'Unverified')+'\\nBridge service: '+(d.bridgeRunning?'Running':'Not running');}catch(e){document.getElementById('status').textContent='Nano not responding: '+e.message}}async function link(){document.getElementById('status').textContent='Connecting to Jason Home 2...';try{const r=await fetch('/api/server/autolink',{method:'POST'}),d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Link request failed');}catch(e){document.getElementById('status').textContent=e.message;return}await refresh()}refresh();setInterval(refresh,2500);</script></body></html>\n";
 static const char *FIRMWARE_HTML=
 "<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
 "<meta charset='UTF-8'><title>Jason Home 2 Firmware</title>"
@@ -325,7 +328,7 @@ static const char *FIRMWARE_HTML=
 "<p>Restart the SmartDawn curtain controller only. This will NOT restart the Nano or erase effects.</p>"
 "<button id='curtainRebootFirmware' onclick='curtainReboot()'>Curtain Reboot</button>"
 "<p id='curtainRebootMessage' role='status' style='color:#c1d5e5'></p></section>"
-"<p>Update online directly from Oracle. No BIN download or file upload required.</p>"
+"<p>Update online through Jason Home 2. No BIN download or file upload required.</p>"
 "<button onclick='checkUpdate()'>Check for updates</button>"
 "<button id='install' onclick='installUpdate()' disabled>Install verified update and restart</button>"
 "<label><input type='checkbox' id='otaAuto' onchange='setAutoUpdate(this.checked)'> Automatically install newer signed firmware</label>"
@@ -344,7 +347,7 @@ static const char *FIRMWARE_HTML=
 "const result=document.getElementById('result'),btn=document.getElementById('install');"
 "async function refreshAuto(){try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();document.getElementById('otaAuto').checked=d.signedAutoUpdate===true;document.getElementById('autoState').textContent=d.signedAutoUpdate?'Automatic signed updates ON':'Automatic signed updates OFF';}catch(e){document.getElementById('autoState').textContent='Cannot read update setting';}}"
 "async function setAutoUpdate(enabled){try{const r=await fetch('/api/firmware/auto',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'enabled='+(enabled?1:0)});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Save failed');}catch(e){result.textContent=e.message;}await refreshAuto();}"
-"async function checkUpdate(){btn.disabled=true;result.textContent='Checking signed firmware via Oracle...';"
+"async function checkUpdate(){btn.disabled=true;result.textContent='Checking signed firmware via Jason Home 2...';"
 "try{const r=await fetch('/api/firmware/check',{cache:'no-store'}),d=await r.json();"
 "if(!r.ok||!d.available)throw Error(d.message||'No newer signed update is available');"
 "btn.disabled=true;"
@@ -393,7 +396,7 @@ static esp_err_t denied(httpd_req_t *r){
 static esp_err_t health_get(httpd_req_t *r){
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.23-native-oracle-sync");
+    cJSON_AddStringToObject(o,"version","2.0.24-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     return send_json(r,o);
@@ -463,7 +466,7 @@ static esp_err_t status_get(httpd_req_t *r){
     if(!local_only(r))return denied(r);
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.23-native-oracle-sync");
+    cJSON_AddStringToObject(o,"version","2.0.24-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     cJSON_AddBoolToObject(o,"oracleConfigured",creds_ready);
@@ -472,6 +475,9 @@ static esp_err_t status_get(httpd_req_t *r){
     cJSON_AddStringToObject(o,"oracleWebUrl",jh2_endpoint_get(discovered_endpoint,sizeof(discovered_endpoint))?discovered_endpoint:saved_oracle_endpoint);
     cJSON_AddNumberToObject(o,"oracleEndpointRevision",(double)jh2_endpoint_revision());
     cJSON_AddBoolToObject(o,"oracleRunning",jh2_bridge_ready());
+    // Preserve legacy JSON names for existing server/firmware compatibility.
+    cJSON_AddStringToObject(o,"serverWebUrl",discovered_endpoint[0]?discovered_endpoint:saved_oracle_endpoint);
+    cJSON_AddBoolToObject(o,"serverConnected",jh2_bridge_autolink_verified());
     cJSON_AddBoolToObject(o,"storageReady",fs_ready);
     cJSON_AddBoolToObject(o,"setupAP",ap_enabled);
     cJSON_AddBoolToObject(o,"setupApAutoShutdownEnabled",true);
@@ -707,7 +713,7 @@ static esp_err_t launch_oracle(httpd_req_t *r){
         httpd_resp_set_hdr(r,"Cache-Control","no-store");
         httpd_resp_set_hdr(r,"Retry-After","10");
         httpd_resp_set_type(r,"text/html; charset=utf-8");
-        return httpd_resp_sendstr(r,"<!doctype html><meta http-equiv='refresh' content='10'><title>Jason Home 2</title><p>Discovering the current secure Oracle address. Retrying in 10 seconds.</p>");
+        return httpd_resp_sendstr(r,"<!doctype html><meta http-equiv='refresh' content='10'><title>Jason Home 2</title><p>Discovering the current secure Jason Home 2 address. Retrying in 10 seconds.</p>");
     }
     strcat(endpoint,"/");
     httpd_resp_set_status(r,"302 Found");
@@ -741,7 +747,7 @@ static esp_err_t html_get(httpd_req_t *r){
         return launch_oracle(r);
     const bool status_page=strcmp(r->uri,"/status")==0;
     const bool nano_settings=strcmp(r->uri,"/settings/nano")==0;
-    const bool oracle_settings=strcmp(r->uri,"/settings/oracle")==0;
+    const bool oracle_settings=strcmp(r->uri,"/settings/server")==0 || strcmp(r->uri,"/settings/oracle")==0;
     const bool bluetooth_settings=strcmp(r->uri,"/settings/bluetooth")==0;
     const char *page=bluetooth_settings?BLE_HTML:oracle_settings?ORACLE_HTML:nano_settings?HOME_HTML:status_page?STATUS_HTML:firmware?FIRMWARE_HTML:
         (explicit_setup||(!programmed)?SETUP_HTML:HOME_HTML);
@@ -1003,7 +1009,7 @@ static esp_err_t oracle_autolink_post(httpd_req_t *r){
     const bool accepted=online&&jh2_bridge_autolink_request();
     cJSON_AddBoolToObject(out,"ok",accepted);
     cJSON_AddStringToObject(out,"message",online?
-       (accepted?"Oracle bridge verification queued":"Oracle pairing already underway or unavailable"):
+       (accepted?"Server bridge verification queued":"Server pairing already underway or unavailable"):
        "Connect home Wi-Fi first; the open setup AP stays available");
     return send_json(r,out);
 }
@@ -1026,9 +1032,9 @@ static esp_err_t setup_post(httpd_req_t *r){
         return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Invalid characters or oversized field");
     if(strlen(pass)>63)return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Wi-Fi password exceeds 63 characters");
     if(endpoint[0]&&!valid_https(endpoint))
-        return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Oracle endpoint must use HTTPS");
+        return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Server endpoint must use HTTPS");
     if(token[0]&&!valid_hex(token))
-        return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Oracle bridge token must be 64 hex characters");
+        return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Bridge token must be 64 hex characters");
     cJSON *d=old_config();
     if(!d)return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Insufficient memory");
     if(ssid[0])setstr(d,"ssid",ssid);
@@ -1364,10 +1370,14 @@ bool jh2_web_start(void){
         {.uri="/",.method=HTTP_GET,.handler=html_get},
         {.uri="/setup",.method=HTTP_GET,.handler=html_get},
         {.uri="/settings/nano",.method=HTTP_GET,.handler=html_get},
+        {.uri="/settings/server",.method=HTTP_GET,.handler=html_get},
         {.uri="/settings/oracle",.method=HTTP_GET,.handler=html_get},
         {.uri="/settings/bluetooth",.method=HTTP_GET,.handler=html_get},
+        {.uri="/settings/server",.method=HTTP_POST,.handler=setup_post},
         {.uri="/settings/oracle",.method=HTTP_POST,.handler=setup_post},
+        {.uri="/api/server/link-status",.method=HTTP_GET,.handler=oracle_link_status_get},
         {.uri="/api/oracle/link-status",.method=HTTP_GET,.handler=oracle_link_status_get},
+        {.uri="/api/server/autolink",.method=HTTP_POST,.handler=oracle_autolink_post},
         {.uri="/api/oracle/autolink",.method=HTTP_POST,.handler=oracle_autolink_post},
         {.uri="/setup",.method=HTTP_POST,.handler=setup_post},
         {.uri="/firmware",.method=HTTP_GET,.handler=html_get},
@@ -1395,7 +1405,7 @@ bool jh2_web_start(void){
     };
     for(size_t i=0;i<sizeof(routes)/sizeof(routes[0]);i++)
         if(httpd_register_uri_handler(web_server,&routes[i])!=ESP_OK)return false;
-    ESP_LOGW(TAG,"2.0.23 OPEN SETUP WIFI AND HTTP READY; Oracle sync starts asynchronously");
+    ESP_LOGW(TAG,"2.0.24 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
     // After the AP is broadcasting and HTTP routes are registered, recover
     // old Oracle secrets and optional Wi-Fi profiles. Failure is nonfatal.
     fs_ready=mount_store();
