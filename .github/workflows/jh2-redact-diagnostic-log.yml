@@ -1,0 +1,26 @@
+name: Remove specific JH2 diagnostic log containing sensitive value
+on:
+  push:
+    branches: [integration/jh2-dedicated-ai-tunnel-20261205]
+    paths: [.github/workflows/jh2-redact-diagnostic-log.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+jobs:
+  redact:
+    if: github.repository == 'jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Remove only compromised diagnostic log
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run=47627133288
+          endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$run"
+          name="$(gh api "$endpoint" --jq '.name')"
+          test "$name" = 'JH2 targeted UI repair and read-only audit'
+          gh api -X DELETE "$endpoint/logs" --silent
+          echo 'JH2_SPECIFIC_DIAGNOSTIC_LOG_REMOVED; run metadata retained'
