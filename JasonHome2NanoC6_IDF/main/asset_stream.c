@@ -1,4 +1,5 @@
 #include "asset_stream.h"
+#include "cJSON.h"
 #include "native_ble.h"
 #include "native_slot_upload.h"
 #include <stdbool.h>
@@ -29,6 +30,7 @@ static const char *TAG="JH2_IDF_STREAM";
 #define CACHE_PATH "/littlefs/curtain-local.jhc1"
 #define STAGE_PATH "/littlefs/curtain-local.tmp"
 #define DIGEST_PATH "/littlefs/curtain-local.sha"
+#define DIGEST_STAGE_PATH "/littlefs/curtain-local.sha.tmp"
 typedef struct {
     char endpoint[208],token[65],sha[65];
     uint32_t size,generation;
@@ -39,6 +41,14 @@ static volatile uint32_t generation=0;
 static volatile bool streaming=false;
 static volatile uint16_t speed_percent=100; // 100%=stored timing; 200%=twice as fast
 static SemaphoreHandle_t job_lock=NULL;
+static volatile uint32_t pacing_overruns=0,pacing_max_ble_ms=0,asset_stack_free=0,asset_failures=0;
+static bool stream_local_once(asset_job *job,const char *path,bool *first_sent,bool *repeat,bool verify_only,bool continued_loop);
+void jh2_asset_diagnostics(cJSON *out){
+    cJSON_AddNumberToObject(out,"frameDeadlineOverruns",pacing_overruns);
+    cJSON_AddNumberToObject(out,"maxFrameBleMs",pacing_max_ble_ms);
+    cJSON_AddNumberToObject(out,"assetStackFreeBytes",asset_stack_free);
+    cJSON_AddNumberToObject(out,"assetFailures",asset_failures);
+}
 
 static bool hex64(const char *v){
     if(!v||strlen(v)!=64)return false;
@@ -164,10 +174,15 @@ static bool cache_asset_once(asset_job *job){
         return false;
     }
     // Only replace the one cached animation, not other LittleFS data.
-    unlink(STAGE_PATH);
-    unlink(CACHE_PATH);
-    unlink(DIGEST_PATH);
+    unlink(STAGE_PATH);unlink(DIGEST_STAGE_PATH);
     size_t total=0,used=0;
+    if(esp_littlefs_info("storage",&total,&used)!=ESP_OK||total<used)return false;
+    // Stage alongside the old verified file when there is room. Only evict
+    // early if the existing fixed partition cannot hold both assets.
+    if(total-used<(size_t)job->size+CACHE_RESERVED_BYTES+128){
+        ESP_LOGW(TAG,"Cache replacement requires eviction; new asset will be verified before playback");
+        unlink(CACHE_PATH);unlink(DIGEST_PATH);
+    }
     if(esp_littlefs_info("storage",&total,&used)!=ESP_OK||
        total<used||total-used<(size_t)job->size+CACHE_RESERVED_BYTES){
         ESP_LOGE(TAG,"LittleFS available capacity changed before transfer");
@@ -207,16 +222,26 @@ static bool cache_asset_once(asset_job *job){
     }while(0);
     mbedtls_sha256_free(&sha);esp_http_client_close(h);esp_http_client_cleanup(h);
     if(fclose(f)!=0)ok=false;
-    if(ok&&rename(STAGE_PATH,CACHE_PATH)!=0)ok=false;
+    // Validate the complete staged packet structure before replacing old data.
+    bool first=false,repeat=false;
+    if(ok)ok=stream_local_once(job,STAGE_PATH,&first,&repeat,true,false);
     if(ok){
-        FILE *digest=fopen(DIGEST_PATH,"wb");
+        FILE *digest=fopen(DIGEST_STAGE_PATH,"wb");
         if(!digest)ok=false;
-        else {
+        else{
             if(fwrite(job->sha,1,64,digest)!=64||fflush(digest)!=0)ok=false;
             if(fclose(digest)!=0)ok=false;
         }
     }
-    if(!ok){unlink(STAGE_PATH);unlink(CACHE_PATH);unlink(DIGEST_PATH);}
+    if(ok&&!wanted(job->generation))ok=false;
+    if(ok&&rename(STAGE_PATH,CACHE_PATH)!=0)ok=false;
+    if(ok&&rename(DIGEST_STAGE_PATH,DIGEST_PATH)!=0){
+        // Verified bytes are already committed. Remove stale metadata; the
+        // next request must re-download instead of trusting a wrong digest.
+        unlink(DIGEST_PATH);unlink(DIGEST_STAGE_PATH);
+        ESP_LOGW(TAG,"Verified cache committed without reusable digest metadata");
+    }
+    if(!ok){unlink(STAGE_PATH);unlink(DIGEST_STAGE_PATH);}
     return ok;
 }
 static bool local_exact(FILE *f,uint8_t *b,size_t len,uint32_t *position,uint32_t size){
@@ -224,8 +249,8 @@ static bool local_exact(FILE *f,uint8_t *b,size_t len,uint32_t *position,uint32_
     if(fread(b,1,len,f)!=len)return false;
     *position+=(uint32_t)len;return true;
 }
-static bool stream_local_once(asset_job *job,bool *first_sent,bool *repeat,bool verify_only,bool continued_loop){
-    FILE *file=fopen(CACHE_PATH,"rb");if(!file)return false;
+static bool stream_local_once(asset_job *job,const char *path,bool *first_sent,bool *repeat,bool verify_only,bool continued_loop){
+    FILE *file=fopen(path,"rb");if(!file)return false;
     uint32_t position=0;bool ok=false;
     do{
         uint8_t header[8];
@@ -257,7 +282,7 @@ static bool stream_local_once(asset_job *job,bool *first_sent,bool *repeat,bool 
                    !local_exact(file,packet,bytes,&position,job->size)){failed=true;break;}
                 if(!verify_only&&!(seamless&&continued_loop&&f==0)&&
                    !jh2_ble_asset_packet(channel,packet,bytes)){failed=true;break;}
-                if(!verify_only&&(i&7)==7)vTaskDelay(pdMS_TO_TICKS(1));
+                if(!verify_only&&(i&7)==7)taskYIELD();
             }
             if(failed||!wanted(job->generation))break;
             // The preceding final frame is identical to frame zero. On repeat,
@@ -268,7 +293,6 @@ static bool stream_local_once(asset_job *job,bool *first_sent,bool *repeat,bool 
                 job->ack(job->command_id,"applied",
                     "Verified animation cached on Nano; first frame sent over BLE; visual output unconfirmed",true);
             }
-            uint32_t elapsed=0;
             uint16_t rate=speed_percent;
             if(rate<25||rate>300)rate=100;
             uint32_t adjusted=(uint32_t)(((uint64_t)hold*100U+rate/2)/rate);
@@ -283,13 +307,18 @@ static bool stream_local_once(asset_job *job,bool *first_sent,bool *repeat,bool 
             }
             // BLE transmission counts against frame dwell time. When overrun,
             // send the next frame without introducing an additional pause.
-            const uint32_t remaining_ms=adjusted>ble_ms?adjusted-ble_ms:0;
-            while(!verify_only&&elapsed<remaining_ms&&wanted(job->generation)){
-                uint32_t step=remaining_ms-elapsed>20?20:remaining_ms-elapsed;
-                vTaskDelay(pdMS_TO_TICKS(step));elapsed+=step;
+            const int64_t deadline=frame_started_us+(int64_t)adjusted*1000;
+            while(!verify_only&&wanted(job->generation)){
+                const int64_t left=deadline-esp_timer_get_time();
+                if(left<=0)break;
+                uint32_t ms=(uint32_t)((left+999)/1000);if(ms>20)ms=20;
+                TickType_t ticks=pdMS_TO_TICKS(ms);vTaskDelay(ticks?ticks:1);
             }
         }
         if(!verify_only){
+            pacing_overruns+=frame_deadline_overruns;
+            if(max_ble_ms>pacing_max_ble_ms)pacing_max_ble_ms=max_ble_ms;
+            asset_stack_free=uxTaskGetStackHighWaterMark(NULL);
             static unsigned pacing_cycles=0;
             if((pacing_cycles++&15U)==0U)
                 ESP_LOGI(TAG,"Frame pacing: frames=%u BLE_total_ms=%u BLE_max_ms=%u frame_deadline_overruns=%u",
@@ -305,7 +334,7 @@ static void run_asset(void *param){
     bool applied=false,repeat=false,failed=false;
     // The entire asset is saved to the Nano once, verified, then preflight parsed.
     bool cached=cache_asset_once(&job);
-    bool verified=cached&&stream_local_once(&job,&applied,&repeat,true,false);
+    bool verified=cached&&stream_local_once(&job,CACHE_PATH,&applied,&repeat,true,false);
     bool seamless_loop=false;
     if(verified){
         FILE *info=fopen(CACHE_PATH,"rb");
@@ -317,7 +346,7 @@ static void run_asset(void *param){
         unsigned cycle=0;
         while(wanted(job.generation)){
             bool current_repeat=false;
-            if(!stream_local_once(&job,&applied,&current_repeat,false,cycle>0)){
+            if(!stream_local_once(&job,CACHE_PATH,&applied,&current_repeat,false,cycle>0)){
                 failed=wanted(job.generation);break;
             }
             repeat=current_repeat;
@@ -327,6 +356,7 @@ static void run_asset(void *param){
                 vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
+    if(failed)++asset_failures;
     if(failed)
         job.ack(job.command_id,"failed",
             cached?"Local Nano BLE playback failed; cached animation retained":
