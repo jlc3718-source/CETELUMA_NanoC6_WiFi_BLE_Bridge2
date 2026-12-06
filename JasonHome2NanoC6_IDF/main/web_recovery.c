@@ -354,7 +354,7 @@ static const char *FIRMWARE_HTML=
 "result.textContent=d.checking?'Checking signed firmware in background...':'Signed download requested; install unlocks when fully verified.';"
 "}catch(e){result.textContent=e.message;}}"
 "async function installUpdate(){if(btn.disabled)return;"
-"if(!confirm('Install newer signed firmware from Oracle and restart the Nano now?'))return;"
+"if(!confirm('Install newer signed firmware from Contabo and restart the Nano now?'))return;"
 "btn.disabled=true;result.textContent='Checking signature and scheduling permanent updater...';"
 "try{const r=await fetch('/api/firmware/install',{method:'POST'}),d=await r.json();"
 "if(!r.ok||!d.ok)throw Error(d.message||'Installation could not be scheduled');"
@@ -396,7 +396,7 @@ static esp_err_t denied(httpd_req_t *r){
 static esp_err_t health_get(httpd_req_t *r){
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.24-native-contabo-curtain");
+    cJSON_AddStringToObject(o,"version","2.0.25-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     return send_json(r,o);
@@ -466,7 +466,7 @@ static esp_err_t status_get(httpd_req_t *r){
     if(!local_only(r))return denied(r);
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.24-native-contabo-curtain");
+    cJSON_AddStringToObject(o,"version","2.0.25-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     cJSON_AddBoolToObject(o,"oracleConfigured",creds_ready);
@@ -533,7 +533,7 @@ static esp_err_t ble_control_post(httpd_req_t *r){
         ok=jh2_ble_disconnect();message=ok?"BLE disconnected; scanning paused":"Disconnect request failed";
     }else if(strcmp(r->uri,"/api/bridge/resume")==0){
         if(!jh2_bridge_ready())jh2_bridge_start();
-        ok=jh2_bridge_ready();message=ok?"Oracle receiver active; commands arrive by sync":"Oracle receiver unavailable; review saved key";
+        ok=jh2_bridge_ready();message=ok?"Server receiver active; commands arrive by sync":"Server receiver unavailable; review saved key";
     }else if(strcmp(r->uri,"/api/ble/select")==0 || strcmp(r->uri,"/api/ble/play928")==0){
         if(r->content_len<=0 || r->content_len>100){cJSON_Delete(o);return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Invalid request body");}
         char form[101]={0};int used=0;
@@ -1337,7 +1337,7 @@ static bool start_net(void){
     if(esp_wifi_start()!=ESP_OK)return false;
     esp_err_t power=esp_wifi_set_ps(WIFI_PS_NONE);
     if(power!=ESP_OK)ESP_LOGW(TAG,"Wi-Fi power-save configuration: %s",esp_err_to_name(power));
-    ESP_LOGW(TAG,"2.0.6 SETUP_AP_READY mode=%s open JH2-Nano-Fresh; homeWiFiConfigured=%s",
+    ESP_LOGW(TAG,"SETUP_AP_READY mode=%s open JH2-Nano-Fresh; homeWiFiConfigured=%s",
              saved_ssid[0]?"APSTA":"AP-ONLY",saved_ssid[0]?"yes":"no");
     if(xTaskCreate(wifi_retry_task,"jh2-wifi-retry",3072,NULL,2,NULL)!=pdPASS)
         ESP_LOGE(TAG,"Wi-Fi reconnect task unavailable; manual setup AP remains active");
@@ -1405,7 +1405,7 @@ bool jh2_web_start(void){
     };
     for(size_t i=0;i<sizeof(routes)/sizeof(routes[0]);i++)
         if(httpd_register_uri_handler(web_server,&routes[i])!=ESP_OK)return false;
-    ESP_LOGW(TAG,"2.0.24 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
+    ESP_LOGW(TAG,"2.0.25 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
     // After the AP is broadcasting and HTTP routes are registered, recover
     // old Oracle secrets and optional Wi-Fi profiles. Failure is nonfatal.
     fs_ready=mount_store();
