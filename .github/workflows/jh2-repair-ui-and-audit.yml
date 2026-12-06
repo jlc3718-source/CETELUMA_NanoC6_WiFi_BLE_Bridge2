@@ -49,33 +49,20 @@ jobs:
           F=/app/web/ai-home.js
           test "$(sudo -n docker inspect --format '{{.State.Running}}' "$G")" = true
           sudo -n docker exec -i "$G" node --input-type=module - <<'NODE'
-          import fs from 'node:fs';
-          import {createHash} from 'node:crypto';
-          const src=fs.readFileSync('/app/server.mjs','utf8').split('\n');
-          for(const [lo,hi] of [[4659,4690],[4727,4794],[5380,5458],[6878,6910]])for(let i=lo-1;i<hi;i++){
-            let l=src[i]||'';
-            if(/(?:pin|token|secret|password|credential|authorization|cookie)/i.test(l))l=l.replace(/(['"])([^'"]*)\1/g,(m,q,v)=>/^[a-zA-Z0-9_-]{4,}$/.test(v)&&!['POST','GET','HEAD','sha256','hex','utf8','base64url','string','number','boolean','true','false'].includes(v)?q+'[redacted]'+q:m);
-            if(/(?:const|let|var)\s+\w*(?:PIN|SECRET|PASSWORD|TOKEN)\w*\s*=\s*['"]/i.test(l))l=l.replace(/=\s*(['"]).*?\1/,'="[redacted]"');
-            console.log('JH2_SOURCE '+(i+1)+' '+l.slice(0,400));
+          const root='http://127.0.0.1:8081';
+          const auth={authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN};
+          const pick=(x,keys)=>Object.fromEntries(keys.filter(k=>x&&k in x).map(k=>[k,x[k]]));
+          async function read(path,init={}){
+            try{const r=await fetch(root+path,{...init,headers:{...auth,...init.headers},signal:AbortSignal.timeout(20000)});const d=await r.json();
+            return {http:r.status,d};}catch(e){return {error:e.message};}
           }
-          for(const f of ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','web/ai-home.js']){
-            const s=fs.readFileSync('/app/'+f,'utf8');
-            console.log('JH2_SOURCE_FILE '+JSON.stringify({file:f,sha256:createHash('sha256').update(s).digest('hex'),smol:s.includes('ahmadwaqar/smolvlm2-256m-video:q8_0')}));
-          }
-          const g=fs.readFileSync('/app/ai_home_gateway_authority.mjs','utf8').split('\n');
-          for(let i=0;i<g.length;i++)if(/return \{scan:|vision\.tick|director\.tick|dispatch\(op|const primary=|vision\.review/.test(g[i]))console.log('JH2_GATEWAY '+(i+1)+' '+g[i].slice(0,900));
+          const a=await read('/api/ai-home',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({op:'status',input:{}})});
+          const d=a.d||{};
+          console.log('JH2_AI_STATE '+JSON.stringify({http:a.http,error:a.error||d.error,enabled:d.enabled,model:d.model,ready:d.modelReady,plans:d.plans?.length,calendar:d.calendar?.length,vision:pick(d.vision,['total','scanned','visionAnalyzed','awaitingVision','confirmed','pending','busy','lastError']),curtain:pick(d.curtain,['online','connected','phase','commandState','bleTransmitted','physicalPlaybackConfirmed'])}));
+          const h=await read('/api/system-health');const x=h.d||{};
+          console.log('JH2_HEALTH '+JSON.stringify({http:h.http,error:h.error||x.error,nano:pick(x.curtainNano,['online','connected','firmware','heapFree','uptimeSeconds']),ai:pick(x.ai,['model','modelReady','busy','residentModels'])}));
+          try{const r=await fetch('http://10.0.0.49:11434/api/tags',{signal:AbortSignal.timeout(8000)});const j=await r.json();console.log('JH2_PRIVATE_MODEL '+JSON.stringify({http:r.status,present:j.models?.some(m=>m.name==='ahmadwaqar/smolvlm2-256m-video:q8_0')}));}catch(e){console.log('JH2_PRIVATE_MODEL_ERROR '+e.message)}
           NODE
-          for host in craumer.tplinkdns.com oracle-home-dev.141.148.12.165.sslip.io; do
-            echo "JH2_TLS_HOST $host"
-            getent ahostsv4 "$host" | awk '{print $1}' | sort -u || true
-            timeout 12 openssl s_client -connect "$host:443" -servername "$host" -verify_hostname "$host" </dev/null 2>/dev/null | openssl x509 -noout -subject -issuer -dates -ext subjectAltName || true
-            for p in /jason-home-2/ /mcp /.well-known/oauth-protected-resource/mcp /.well-known/oauth-authorization-server; do
-              printf 'JH2_HTTPS %s%s ' "$host" "$p"
-              curl -sS --connect-timeout 4 --max-time 8 -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' "https://$host$p" || true
-            done
-          done
-          echo JH2_READONLY_AUDIT_COMPLETE
-          exit 0
           current="$(sudo -n docker exec "$G" sha256sum "$F" | cut -d' ' -f1)"
           ROUTE="$(sudo -n docker exec -i -e CURRENT_JS="$current" "$G" node --input-type=module - <<'NODE'
           import {createHash} from 'node:crypto';
@@ -86,7 +73,7 @@ jobs:
           const paths=new Set(['/ai-home.js','/jason-home-2/ai-home.js','/web/ai-home.js','/jason-home-2/web/ai-home.js']);
           for(const src of scripts){for(const prefix of ['/','/jason-home-2/']){const u=new URL(src,base+prefix);if(u.origin===base)paths.add(u.pathname+u.search)}}
           let selected='';
-          for(const p of paths){try{const r=await fetch(base+p,{signal:AbortSignal.timeout(5000),redirect:'manual',cache:'no-store'});const hash=createHash('sha256').update(Buffer.from(await r.arrayBuffer())).digest('hex');const match=hash===process.env.CURRENT_JS;console.error('JH2_STATIC_PROBE '+JSON.stringify({path:p,http:r.status,type:r.headers.get('content-type'),match}));if(r.ok&&match&&!selected)selected=p}catch(e){console.error('JH2_STATIC_PROBE_ERROR '+p+' '+e.message)}}
+          for(const p of paths){try{const r=await fetch(base+p,{headers:{authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN},signal:AbortSignal.timeout(10000),redirect:'manual',cache:'no-store'});const hash=createHash('sha256').update(Buffer.from(await r.arrayBuffer())).digest('hex');const match=hash===process.env.CURRENT_JS;console.error('JH2_STATIC_PROBE '+JSON.stringify({path:p,http:r.status,type:r.headers.get('content-type'),match}));if(r.ok&&match&&!selected)selected=p}catch(e){console.error('JH2_STATIC_PROBE_ERROR '+p+' '+e.message)}}
           if(selected)console.log(selected);
           NODE
           )"
@@ -125,7 +112,7 @@ jobs:
           sudo -n docker exec -i -e EXPECTED_JS="$NEW" -e CLIENT_ROUTE="$ROUTE" "$G" node --input-type=module - <<'NODE'
           import {createHash} from 'node:crypto';
           const root='http://127.0.0.1:8081';
-          const r=await fetch(root+process.env.CLIENT_ROUTE,{signal:AbortSignal.timeout(10000),cache:'no-store',redirect:'manual'});
+          const r=await fetch(root+process.env.CLIENT_ROUTE,{headers:{authorization:'Bearer '+process.env.JH2_UPSTREAM_TOKEN},signal:AbortSignal.timeout(10000),cache:'no-store',redirect:'manual'});
           const actual=createHash('sha256').update(Buffer.from(await r.arrayBuffer())).digest('hex');
           if(!r.ok||actual!==process.env.EXPECTED_JS)throw Error('Served client does not match staged repair; HTTP '+r.status);
           console.log('JH2_UI_SERVED_HASH_OK');
@@ -134,4 +121,10 @@ jobs:
           echo JH2_UI_DEPLOYED_NO_RESTART
           trap - EXIT
           echo JH2_DIAGNOSTICS_COMPLETE
+          printf 'JH2_IP_TLS_HTTP '
+          curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' 'https://141.148.12.165/mcp' || true
+          sudo -n ss -lntp | awk 'NR==1 || /:443 |:80 |:8081 |:8765 |:8766 /' | cut -c1-280
+          sudo -n docker ps --format '{{.Names}} {{.Ports}}' | grep -Ei 'jh2|jason|mcp|proxy|caddy|nginx' || true
+          for svc in nginx caddy apache2; do printf 'JH2_PROXY %s ' "$svc"; systemctl is-active "$svc" || true; done
+          sudo -n find /etc/nginx/sites-enabled /etc/nginx/conf.d /etc/caddy -maxdepth 2 -type f -printf 'JH2_PROXY_FILE %p\n' 2>/dev/null || true
           REMOTE
