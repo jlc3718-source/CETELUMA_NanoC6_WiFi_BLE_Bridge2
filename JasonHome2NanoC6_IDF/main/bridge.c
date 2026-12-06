@@ -110,7 +110,7 @@ static volatile bool bridge_active=false;
 static volatile bool bridge_start_requested=false;
 static volatile bool oracle_link_busy=false;
 static volatile bool oracle_link_verified=false;
-static const char *oracle_link_status="Not linked. Open Settings > Oracle and select Connect Automatically.";
+static const char *oracle_link_status="Server not linked. Automatic reconnect is available under recovery.";
 static EventGroupHandle_t wifi_group;
 
 typedef struct { uint64_t command_id; char *json; } ack_record;
@@ -118,7 +118,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.23"
+#define NATIVE_FW_VERSION "2.0.24"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -1345,14 +1345,14 @@ static void oracle_task(void *ctx){
         }
         if(!reply){
             oracle_link_verified=false;
-            oracle_link_status="Oracle sync failed; queued acknowledgments are being retained and retried.";
+            oracle_link_status="Server sync failed; queued acknowledgments are retained for retry.";
             vTaskDelay(pdMS_TO_TICKS(retry_ms));
             if(retry_ms<8000)retry_ms*=2;
             continue;
         }
         retry_ms=1000;
         oracle_link_verified=true;
-        oracle_link_status="Authenticated Nano-to-Oracle sync confirmed.";
+        oracle_link_status="Authenticated Nano-to-server sync confirmed.";
         (void)accept_rotated_credentials(cJSON_GetObjectItemCaseSensitive(reply,"credential"));
         clear_sent_ack_batch((size_t)sent);
         committed_notice_cursor=final_notice;
