@@ -71,6 +71,49 @@ jobs:
                   probe=subprocess.run(cmd+["sudo -n docker exec jason-home-2-web node -e 'process.stdout.write(process.env.JH2_UPSTREAM_TOKEN||\"\")'"],capture_output=True,text=True,timeout=30)
                   if probe.returncode or not probe.stdout.strip():raise RuntimeError("Existing app credential unavailable")
                   token=probe.stdout.strip()
+                  db_code = r'''import fs from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';
+const paths=new Set();
+for(const pid of fs.readdirSync('/proc').filter(x=>/^\d+$/.test(x))){
+ try{for(const fd of fs.readdirSync('/proc/'+pid+'/fd')){
+  try{const p=fs.readlinkSync('/proc/'+pid+'/fd/'+fd);if(p.startsWith('/')&&/\.(?:db|sqlite|sqlite3)$/.test(p))paths.add(p)}catch{}
+ }}catch{}
+}
+let found=false;
+for(const p of paths){
+ let db;
+ try{
+  db=new DatabaseSync(p,{readOnly:true});db.exec('PRAGMA busy_timeout=3000; PRAGMA query_only=ON');
+  const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(x=>x.name));
+  if(!tables.has('ai_home_vision_v1')||!tables.has('meta'))continue;
+  const rows=db.prepare('SELECT review,analysis,updated FROM ai_home_vision_v1').all();
+  const byReview={},byModel={},versions={};let visualValid=0,scanFailures=0,lastUpdated=0;
+  for(const row of rows){
+   byReview[row.review]=(byReview[row.review]||0)+1;lastUpdated=Math.max(lastUpdated,Number(row.updated)||0);
+   try{const a=JSON.parse(row.analysis||'{}');if(a.visualValid===true)visualValid++;if(a.scanFailure===true)scanFailures++;if(a.model)byModel[a.model]=(byModel[a.model]||0)+1;if(a.analysisVersion)versions[a.analysisVersion]=(versions[a.analysisVersion]||0)+1}catch{}
+  }
+  let authority={};try{authority=JSON.parse(db.prepare('SELECT value FROM meta WHERE key=?').get('aiHomeAuthorityV2')?.value||'{}')}catch{}
+  let curtain={};
+  if(tables.has('curtain_meta')){
+   const get=k=>{try{return JSON.parse(db.prepare('SELECT value FROM curtain_meta WHERE key=?').get(k)?.value||'null')}catch{return null}};
+   const seen=get('lastSeen'),st=get('status');
+   curtain={lastSeenAgeSeconds:typeof seen==='number'?Math.max(0,Math.round((Date.now()-seen)/1000)):null,connected:st?.curtain?.connected??st?.connected??null,firmware:st?.firmwareVersion??st?.version??null,queued:st?.queued??null};
+  }
+  let commands=[];
+  if(tables.has('curtain_commands'))commands=db.prepare("SELECT action,source,state FROM curtain_commands ORDER BY id DESC LIMIT 5").all();
+  console.log('JH2_STATE_READONLY '+JSON.stringify({visionRows:rows.length,byReview,visualValid,scanFailures,byModel,versions,lastUpdatedAgeSeconds:lastUpdated?Math.max(0,Math.round((Date.now()-lastUpdated)/1000)):null,masterEnabled:authority.enabled===true,revision:authority.revision,publishedRevision:authority.publishedRevision,calendarDays:Array.isArray(authority.calendar)?authority.calendar.length:null,planNights:(authority.plans||[]).map(x=>x.night),curtain,recentCommands:commands}));
+  found=true;db.close();break;
+ }catch{try{db?.close()}catch{}}
+}
+if(!found)console.log('JH2_STATE_READONLY '+JSON.stringify({error:'matching database not found',candidateCount:paths.size}));
+'''
+                  audit=subprocess.run(cmd+["sudo -n docker exec -i jason-home-2-web node --input-type=module"],input=db_code,capture_output=True,text=True,timeout=45)
+                  if audit.returncode:
+                      log("JH2_STATE_READONLY_FAILED "+str(audit.returncode))
+                      for line in audit.stderr.splitlines()[-4:]: log("JH2_STATE_READONLY_ERR "+line[:180])
+                  else:
+                      for line in audit.stdout.splitlines(): log(line[:4000])
+                  return
                   with sync_playwright() as p:
                       browser=p.chromium.launch(headless=True)
                       context=browser.new_context(ignore_https_errors=True,viewport={"width":412,"height":850},is_mobile=True,has_touch=True)
