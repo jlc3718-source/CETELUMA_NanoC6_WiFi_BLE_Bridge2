@@ -53,7 +53,40 @@ n='server.mjs'; s=read(n)
 s=replace(s,'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";',
           'import {createGatewayAuthority} from "./ai_home_gateway_authority.mjs";\nimport {gemmaRequest as jh2PrimaryInference} from "./ai_home_vision_review.mjs";',n)
 server_line='const localAI=createLocalAI({url:"'+AI_URL+'",model:"'+MODEL+'",request:jh2PrimaryInference});'
-s=regex_replace(s,r'^const localAI=createLocalAI\([^\n]+\);$',server_line,n)
+s=regex_replace(s,r'^const localAI=createLocalAI\([^\n]+\);
+          'scheduleOffGuardTimer.unref?.();\nconst miniCPMLibraryScan=setInterval(()=>void jh2AiHome().scan().catch(e=>console.error("[AI-HOME-VISION]",e.message)),2000);miniCPMLibraryScan.unref();',n)
+s=s.replace('analyzed:num(v.analyzed),total:num(v.total)',
+            'analyzed:num(v.scanned??v.analyzed),visionAnalyzed:num(v.visionAnalyzed),total:num(v.total)')
+save(n,s)
+# Replace only the active AI Home panel and its AI-only client script.
+save('web/ai-home.js',(repo/'active-ai-home.js').read_text())
+n='web/anderson_home.html'; page=read(n)
+start='<section class="page" data-page="ai-home">'
+end='  <section class="page" data-page="settings">'
+if page.count(start)!=1 or page.count(end)!=1: raise RuntimeError('AI Home page boundaries changed')
+i=page.index(start); j=page.index(end,i)
+if j<=i: raise RuntimeError('Invalid AI Home section boundaries')
+section=(repo/'active-ai-home-section.html').read_text().lstrip().rstrip()
+page=page[:i]+section+'\n'+page[j:]
+page=re.sub(r'(?m)^[ \t]*[.#][^\r\n{}]*\b(?:aihStop|aihToggle)\b[^\r\n{}]*\{[^{}\r\n]*\}[ \t]*\r?\n?', '', page)
+for token in ('aihStop','aihToggle'):
+    at=page.find(token)
+    if at>=0:
+        line=page.count('\n',0,at)+1
+        excerpt=page.splitlines()[line-1].strip()
+        raise RuntimeError(f'Old AI Home control remains after replacement: {token} at HTML line {line}: {excerpt}')
+save(n,page)
+for n in ['server.mjs','ai_home_gateway_authority.mjs','ai_home_vision_review.mjs','local_ai.mjs']:
+    if 'gemma4:12b' in read(n): raise RuntimeError('Old model remains selected in '+n)
+print('Staged MiniCPM v7, isolated bridge route, integrated AI Home UI and background library reconciliation.')
+,server_line,n)
+# Query MiniCPM on its private host from the system-health panel; loopback belongs to the web container.
+old_ps="fetch('http://127.0.0.1:11434/api/ps'"
+new_ps="fetch('"+AI_URL+"/api/ps'"
+if old_ps in s:
+    s=replace(s,old_ps,new_ps,n+' system-health model process endpoint')
+elif 'path==="/api/system-health"' in s and new_ps not in s:
+    raise RuntimeError('System-health model process probe did not match the deployed source')
 s=replace(s,'scheduleOffGuardTimer.unref?.();',
           'scheduleOffGuardTimer.unref?.();\nconst miniCPMLibraryScan=setInterval(()=>void jh2AiHome().scan().catch(e=>console.error("[AI-HOME-VISION]",e.message)),2000);miniCPMLibraryScan.unref();',n)
 s=s.replace('analyzed:num(v.analyzed),total:num(v.total)',
