@@ -122,7 +122,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.28"
+#define NATIVE_FW_VERSION "2.0.29"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -632,7 +632,7 @@ static bool ws_ready(void){
     if(ws_client&&(!esp_websocket_client_is_connected(ws_client)||ws_fault))ws_close(true);
     if(ws_client)return true;
     if(esp_timer_get_time()<ws_retry_at)return false;
-    if(jh2_asset_stream_active()||esp_get_free_heap_size()<75000||
+    if(jh2_asset_preparing()||esp_get_free_heap_size()<75000||
        heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<22000){
         ws_retry_at=esp_timer_get_time()+30000000LL;return false;
     }
@@ -969,6 +969,12 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         // New image replaces a previous loop atomically at the BLE worker
         // boundary. Do not make the caller send a separate Stop first.
         bool idle=stop_image_stream_and_wait();
+        // The asset worker owns the sole TLS connection during cache preparation.
+        if(idle&&bytes){
+            ws_close(false);
+            if(sync_http){esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;}
+            free(response.data);response=(http_output){0};
+        }
         bool started=idle&&bytes&&jh2_asset_stream_start(active,bridge_token,sha,bytes,current,asset_report);
         append_ack(current,started?"downloaded":"failed",
            started?"Authenticated Oracle image stream started":
@@ -1344,6 +1350,7 @@ static void oracle_task(void *ctx){
         if(!(xEventGroupWaitBits(wifi_group,WIFI_READY,pdFALSE,pdTRUE,pdMS_TO_TICKS(12000))&WIFI_READY)){
             vTaskDelay(pdMS_TO_TICKS(1200));continue;
         }
+        if(jh2_asset_preparing()){vTaskDelay(pdMS_TO_TICKS(100));continue;}
         cJSON *body=sync_document();
         if(!body){vTaskDelay(pdMS_TO_TICKS(1500));continue;}
         int sent=cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(body,"acks"));

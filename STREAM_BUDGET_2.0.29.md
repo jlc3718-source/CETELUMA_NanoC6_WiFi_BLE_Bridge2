@@ -1,0 +1,1 @@
+Restore accelerated BLE interval negotiation. Keep source frame deadlines, use bounded retry on transient NimBLE queue exhaustion. Close WSS and persistent HTTPS before starting asset worker, pause bridge sync only during preparation and resume afterward. Retain 2.0.25 signed baseline. Server optimizer budget separate; physical playback unverified.

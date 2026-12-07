@@ -38,7 +38,7 @@ typedef struct {
     jh2_asset_ack_fn ack;
 } asset_job;
 static volatile uint32_t generation=0;
-static volatile bool streaming=false;
+static volatile bool streaming=false, asset_preparing=false;
 static volatile uint16_t speed_percent=100; // 100%=stored timing; 200%=twice as fast
 static SemaphoreHandle_t job_lock=NULL;
 static volatile uint32_t pacing_overruns=0,pacing_max_ble_ms=0,asset_stack_free=0,asset_failures=0;
@@ -48,6 +48,7 @@ void jh2_asset_diagnostics(cJSON *out){
     cJSON_AddNumberToObject(out,"maxFrameBleMs",pacing_max_ble_ms);
     cJSON_AddNumberToObject(out,"assetStackFreeBytes",asset_stack_free);
     cJSON_AddNumberToObject(out,"assetFailures",asset_failures);
+    cJSON_AddBoolToObject(out,"assetPreparing",asset_preparing);
 }
 
 static bool hex64(const char *v){
@@ -335,6 +336,7 @@ static void run_asset(void *param){
     // The entire asset is saved to the Nano once, verified, then preflight parsed.
     bool cached=cache_asset_once(&job);
     bool verified=cached&&stream_local_once(&job,CACHE_PATH,&applied,&repeat,true,false);
+    asset_preparing=false;
     bool seamless_loop=false;
     if(verified){
         FILE *info=fopen(CACHE_PATH,"rb");
@@ -387,9 +389,9 @@ bool jh2_asset_stream_start(const char *endpoint,const char *token,const char *s
     strcpy(job->sha,sha);
     job->size=size;job->command_id=command_id;job->ack=ack;
     job->generation=++generation;
-    streaming=true;
+    streaming=true;asset_preparing=true;
     if(xTaskCreate(run_asset,"jh2-native-asset",14336,job,3,NULL)!=pdPASS){
-        streaming=false;free(job);xSemaphoreGive(job_lock);return false;
+        streaming=false;asset_preparing=false;free(job);xSemaphoreGive(job_lock);return false;
     }
     xSemaphoreGive(job_lock);
     return true;
@@ -402,6 +404,7 @@ bool jh2_asset_stream_set_speed(uint16_t percent){
 uint16_t jh2_asset_stream_get_speed(void){return speed_percent;}
 void jh2_asset_stream_stop(void){++generation;}
 bool jh2_asset_stream_active(void){return streaming;}
+bool jh2_asset_preparing(void){return asset_preparing;}
 
 
 /* Registered SmartDawn native effect cache. Unlike JHC1 streaming, the
