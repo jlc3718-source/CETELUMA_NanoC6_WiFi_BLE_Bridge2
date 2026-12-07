@@ -767,7 +767,9 @@ static unsigned catalog_factory_count(void){
 }
 static bool catalog_factory_complete(void){return catalog_factory_count()==JH2_FACTORY_EFFECTS;}
 static bool ota_local_ready(void){return ble_host_ready&&connection!=BLE_HS_CONN_HANDLE_NONE;}
+static void asset_ble_pacing_status(cJSON *out);
 void jh2_ble_status(cJSON *out){
+    asset_ble_pacing_status(out);
     if(!cJSON_IsObject(out))return;
     cJSON_AddBoolToObject(out,"ok",true);
     cJSON_AddBoolToObject(out,"connected",connection!=BLE_HS_CONN_HANDLE_NONE);
@@ -914,6 +916,11 @@ void jh2_ble_status(cJSON *out){
     cJSON_AddNumberToObject(out,"nativeBLEPhyRX",phy_rx);
 
 }
+static volatile uint32_t asset_ble_congestion=0,asset_ble_effective_burst=0;
+static void asset_ble_pacing_status(cJSON *out){
+    cJSON_AddNumberToObject(out,"assetBleCongestion",asset_ble_congestion);
+    cJSON_AddNumberToObject(out,"assetBleEffectiveBurst",asset_ble_effective_burst);
+}
 bool jh2_ble_asset_packet(uint8_t channel,const uint8_t *bytes,size_t len){
     if(!bytes||!len||len>508||connection==BLE_HS_CONN_HANDLE_NONE)return false;
     if(len>(size_t)(ble_att_mtu(connection)-3))return false;
@@ -923,15 +930,27 @@ bool jh2_ble_asset_packet(uint8_t channel,const uint8_t *bytes,size_t len){
     // writes; periodically yield so the BLE controller can drain its HCI TX.
     const uint16_t conn=connection;
     const jh2_tuning tuning=jh2_tuning_get();
+    static unsigned burst=1,since_yield=0,clean=0;
+    static uint32_t revision=0;
+    static uint16_t previous_conn=BLE_HS_CONN_HANDLE_NONE;
+    if(revision!=tuning.revision||previous_conn!=conn){
+        revision=tuning.revision;previous_conn=conn;
+        burst=tuning.packetBurst;since_yield=0;clean=0;
+    }
     for(unsigned attempt=0;attempt<tuning.retryCount;attempt++){
         if(connection!=conn)return false;
         int rc=ble_gattc_write_no_rsp_flat(conn,heart,bytes,(uint16_t)len);
-        static unsigned since_yield=0;
         if(rc==0){
-            if((++since_yield%tuning.packetBurst)==0)vTaskDelay(pdMS_TO_TICKS(tuning.packetPauseMs)+1);
+            if(++clean>=64){if(burst<tuning.packetBurst)++burst;clean=0;}
+            asset_ble_effective_burst=burst;
+            if(++since_yield>=burst){
+                since_yield=0;vTaskDelay(pdMS_TO_TICKS(tuning.packetPauseMs)+1);
+            }
             return connection==conn;
         }
         if(rc!=BLE_HS_ENOMEM&&rc!=BLE_HS_EBUSY&&rc!=BLE_HS_EAGAIN)return false;
+        ++asset_ble_congestion;clean=0;since_yield=0;
+        burst=burst>1?(burst+1)/2:1;asset_ble_effective_burst=burst;
         vTaskDelay(pdMS_TO_TICKS(tuning.retryDelayMs*(attempt+1))+1);
     }
     return false;

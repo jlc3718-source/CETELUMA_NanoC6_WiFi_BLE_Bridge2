@@ -531,6 +531,11 @@ static uint32_t sync_latency_ms=0;
 static esp_http_client_handle_t sync_http=NULL;
 static http_output response={0};
 static char connected_url[MAX_ENDPOINT+80]={0};
+static esp_err_t receive_sync_http(esp_http_client_event_t *event){
+    // The borrowed handle may be reading a binary asset, not a JSON response.
+    if(jh2_asset_preparing())return ESP_OK;
+    return receive_http(event);
+}
 static cJSON *https_json_sync(const char *request_text){
     if(!request_text)return NULL;
     static uint32_t request_count=0;
@@ -547,7 +552,7 @@ static cJSON *https_json_sync(const char *request_text){
         // Keep the response buffer too, avoiding repeated 2–8KiB allocations.
         esp_http_client_config_t cfg={
             .url=url,.cert_pem=(const char *)tls_roots_pem_start,
-            .event_handler=receive_http,.user_data=&response,
+            .event_handler=receive_sync_http,.user_data=&response,
             .timeout_ms=13000,.buffer_size=2048,.buffer_size_tx=2048,.disable_auto_redirect=true,
             .keep_alive_enable=true,.keep_alive_idle=15,
             .keep_alive_interval=5,.keep_alive_count=3,
@@ -555,6 +560,11 @@ static cJSON *https_json_sync(const char *request_text){
         sync_http=esp_http_client_init(&cfg);
         if(!sync_http)return NULL;
         memcpy(connected_url,url,(size_t)written+1);
+    }
+    // A returned asset handle may still have its GET path. Restore the
+    // authenticated sync URL on the same origin before sending JSON.
+    if(esp_http_client_set_url(sync_http,url)!=ESP_OK){
+        esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;return NULL;
     }
     response.len=0;response.exceeded=false;
     char auth[75];
@@ -973,12 +983,22 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         // boundary. Do not make the caller send a separate Stop first.
         bool idle=stop_image_stream_and_wait();
         // The asset worker owns the sole TLS connection during cache preparation.
+        esp_http_client_handle_t borrowed=NULL;
         if(idle&&bytes){
             ws_close(false);
-            if(sync_http){esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;}
+            // Borrow only the existing same-endpoint HTTPS sync connection.
+            // The bridge does no sync during asset_preparing.
+            char expected[MAX_ENDPOINT+80];
+            int n=snprintf(expected,sizeof(expected),"%s/api/curtain-bridge/sync",active);
+            if(sync_http&&n>0&&n<(int)sizeof(expected)&&!strcmp(connected_url,expected)){
+                borrowed=sync_http;sync_http=NULL;
+            }else if(sync_http){
+                esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;
+            }
             free(response.data);response=(http_output){0};
         }
-        bool started=idle&&bytes&&jh2_asset_stream_start(active,bridge_token,sha,bytes,current,asset_report);
+        bool started=idle&&bytes&&jh2_asset_stream_start(active,bridge_token,sha,bytes,current,asset_report,borrowed);
+        if(!started&&borrowed)sync_http=borrowed;
         append_ack(current,started?"downloaded":"failed",
            started?"Authenticated Oracle image stream started":
                     (!idle?"Previous image stream is still stopping":
@@ -1355,6 +1375,11 @@ static void oracle_task(void *ctx){
             vTaskDelay(pdMS_TO_TICKS(1200));continue;
         }
         if(jh2_asset_preparing()){vTaskDelay(pdMS_TO_TICKS(100));continue;}
+        esp_http_client_handle_t returned=jh2_asset_take_http();
+        if(returned){
+            if(sync_http)esp_http_client_cleanup(sync_http);
+            sync_http=returned;
+        }
         cJSON *body=sync_document();
         if(!body){vTaskDelay(pdMS_TO_TICKS(1500));continue;}
         int sent=cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(body,"acks"));

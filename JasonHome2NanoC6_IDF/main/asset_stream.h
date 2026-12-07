@@ -2,13 +2,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "cJSON.h"
+#include "esp_http_client.h"
 
 typedef void (*jh2_asset_ack_fn)(uint64_t id,const char *state,const char *message,bool ble_transmitted);
 // Caller validates the SHA, byte count, endpoint and authenticated Oracle
 // command identity before starting a transfer.
 bool jh2_asset_stream_start(const char *oracle_endpoint,const char *bridge_token,
                             const char *sha256,uint32_t size,uint64_t command_id,
-                            jh2_asset_ack_fn callback);
+                            jh2_asset_ack_fn callback,esp_http_client_handle_t borrowed_http);
+// Transfer ownership back to the bridge after preparation, never during TLS I/O.
+esp_http_client_handle_t jh2_asset_take_http(void);
 void jh2_asset_stream_stop(void);
 bool jh2_asset_stream_active(void);
 bool jh2_asset_preparing(void);

@@ -42,11 +42,22 @@ typedef struct {
     uint32_t size,generation;
     uint64_t command_id;
     jh2_asset_ack_fn ack;
+    esp_http_client_handle_t borrowed_http;
 } asset_job;
 static volatile uint32_t generation=0;
 static volatile bool streaming=false, asset_preparing=false;
 static volatile uint16_t speed_percent=100; // 100%=stored timing; 200%=twice as fast
 static SemaphoreHandle_t job_lock=NULL;
+static esp_http_client_handle_t returned_http=NULL;
+static volatile uint32_t cache_hits=0,asset_http_reuses=0,asset_download_retries=0;
+// The bridge relinquishes its HTTPS handle while preparing an asset. It
+// retrieves it only after the worker releases ownership under job_lock.
+esp_http_client_handle_t jh2_asset_take_http(void){
+    if(!job_lock)return NULL;
+    xSemaphoreTake(job_lock,portMAX_DELAY);
+    esp_http_client_handle_t h=returned_http;returned_http=NULL;
+    xSemaphoreGive(job_lock);return h;
+}
 static volatile uint32_t pacing_overruns=0,pacing_max_ble_ms=0,asset_stack_free=0,asset_failures=0;
 static bool stream_local_once(asset_job *job,const char *path,bool *first_sent,bool *repeat,bool verify_only,bool continued_loop);
 void jh2_asset_diagnostics(cJSON *out){
@@ -55,6 +66,9 @@ void jh2_asset_diagnostics(cJSON *out){
     cJSON_AddNumberToObject(out,"assetStackFreeBytes",asset_stack_free);
     cJSON_AddNumberToObject(out,"assetFailures",asset_failures);
     cJSON_AddBoolToObject(out,"assetPreparing",asset_preparing);
+    cJSON_AddNumberToObject(out,"assetCacheHits",cache_hits);
+    cJSON_AddNumberToObject(out,"assetHttpReuses",asset_http_reuses);
+    cJSON_AddNumberToObject(out,"assetDownloadRetries",asset_download_retries);
 }
 
 static bool hex64(const char *v){
@@ -175,7 +189,7 @@ static bool cache_asset_once(asset_job *job,const char **selected_path){
         bool first=false,repeat=false;
         if(same&&file_digest_ok(cache_paths[slot],job->sha,job->size)&&
            stream_local_once(job,cache_paths[slot],&first,&repeat,true,false)&&wanted(job->generation)){
-            last_cache_slot=slot;*selected_path=cache_paths[slot];
+            last_cache_slot=slot;*selected_path=cache_paths[slot];++cache_hits;
             ESP_LOGI(TAG,"Verified cache hit slot=%u bytes=%u",slot,(unsigned)job->size);
             return true;
         }
@@ -203,9 +217,20 @@ static bool cache_asset_once(asset_job *job,const char **selected_path){
     if(snprintf(url,sizeof(url),"%s/api/curtain-bridge/stream/%s",job->endpoint,job->sha)>=(int)sizeof(url)){
         fclose(f);unlink(STAGE_PATH);return false;
     }
-    esp_http_client_config_t cfg={.url=url,.cert_pem=(const char*)tls_roots_pem_start,
-        .timeout_ms=12000,.buffer_size=2048,.buffer_size_tx=2048};
-    esp_http_client_handle_t h=esp_http_client_init(&cfg);
+    esp_http_client_handle_t h=job->borrowed_http;
+    bool borrowed=h!=NULL;
+    if(borrowed){
+        if(esp_http_client_set_post_field(h,NULL,0)!=ESP_OK||
+           esp_http_client_set_url(h,url)!=ESP_OK||
+           esp_http_client_set_method(h,HTTP_METHOD_GET)!=ESP_OK){
+            esp_http_client_cleanup(h);job->borrowed_http=NULL;h=NULL;borrowed=false;
+        }
+    }
+    if(!h){
+        esp_http_client_config_t cfg={.url=url,.cert_pem=(const char*)tls_roots_pem_start,
+            .timeout_ms=12000,.buffer_size=2048,.buffer_size_tx=2048,.disable_auto_redirect=true};
+        h=esp_http_client_init(&cfg);
+    }
     if(!h){fclose(f);unlink(STAGE_PATH);return false;}
     snprintf(authorization,sizeof(authorization),"Bearer %s",job->token);
     esp_http_client_set_header(h,"Authorization",authorization);
@@ -233,7 +258,15 @@ static bool cache_asset_once(asset_job *job,const char **selected_path){
         if(fflush(f)!=0)break;
         ok=true;
     }while(0);
-    mbedtls_sha256_free(&sha);esp_http_client_close(h);esp_http_client_cleanup(h);
+    mbedtls_sha256_free(&sha);
+    // Only return a borrowed client after consuming the complete response.
+    // A failed request discards the socket; the bounded retry uses fresh TLS.
+    if(borrowed&&ok&&esp_http_client_is_complete_data_received(h)){
+        ++asset_http_reuses;
+    }else{
+        esp_http_client_close(h);esp_http_client_cleanup(h);
+        if(borrowed)job->borrowed_http=NULL;
+    }
     if(fclose(f)!=0)ok=false;
     // Validate the complete staged packet structure before replacing old data.
     bool first=false,repeat=false;
@@ -353,13 +386,17 @@ static void run_asset(void *param){
     const char *local_path=NULL;
     bool cached=cache_asset_once(&job,&local_path);
     if(!cached&&wanted(job.generation)){
+        ++asset_download_retries;
         vTaskDelay(pdMS_TO_TICKS(150)+1);
         if(wanted(job.generation))cached=cache_asset_once(&job,&local_path);
     }
     // Both freshly staged and reused files were SHA-256 and structurally
     // verified in cache_asset_once. Do not repeat the full preflight scan.
     bool verified=cached&&local_path!=NULL;
+    xSemaphoreTake(job_lock,portMAX_DELAY);
+    returned_http=job.borrowed_http;job.borrowed_http=NULL;
     asset_preparing=false;
+    xSemaphoreGive(job_lock);
     bool seamless_loop=false;
     if(verified){
         FILE *info=fopen(local_path,"rb");
@@ -396,7 +433,8 @@ static void run_asset(void *param){
     vTaskDelete(NULL);
 }
 bool jh2_asset_stream_start(const char *endpoint,const char *token,const char *sha,
-                            uint32_t size,uint64_t command_id,jh2_asset_ack_fn ack){
+                            uint32_t size,uint64_t command_id,jh2_asset_ack_fn ack,
+                            esp_http_client_handle_t borrowed_http){
     if(!endpoint||!token||!sha||!ack||!hex64(sha)||!hex64(token)
        ||size<8||size>MAX_ASSET||strlen(endpoint)>=208)return false;
     if(strncmp(endpoint,"https://",8)!=0)return false;
@@ -410,7 +448,7 @@ bool jh2_asset_stream_start(const char *endpoint,const char *token,const char *s
     strcpy(job->endpoint,endpoint);
     strcpy(job->token,token);
     strcpy(job->sha,sha);
-    job->size=size;job->command_id=command_id;job->ack=ack;
+    job->size=size;job->command_id=command_id;job->ack=ack;job->borrowed_http=borrowed_http;
     job->generation=++generation;
     streaming=true;asset_preparing=true;
     if(xTaskCreate(run_asset,"jh2-native-asset",14336,job,3,NULL)!=pdPASS){
