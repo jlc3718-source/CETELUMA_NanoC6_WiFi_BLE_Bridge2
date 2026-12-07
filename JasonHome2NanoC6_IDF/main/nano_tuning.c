@@ -32,7 +32,8 @@ void jh2_tuning_load(void){
 static bool value(const cJSON *doc,const char *key,uint32_t *out){
  const cJSON *v=cJSON_GetObjectItemCaseSensitive(doc,key);
  if(!cJSON_IsNumber(v)||v->valuedouble<0||v->valuedouble>2147483647.0)return false;
- uint32_t x=(uint32_t)v->valuedouble;if((double)x!=v->valuedouble)return false;*out=x;return true;
+ uint32_t x=(uint32_t)v->valuedouble;if((double)x!=v->valuedouble){return false;}
+ *out=x;return true;
 }
 bool jh2_tuning_apply(const cJSON *doc){
  if(!cJSON_IsObject(doc))return false;
@@ -57,7 +58,8 @@ bool jh2_tuning_apply(const cJSON *doc){
 }
 void jh2_tuning_status(cJSON *out){
  jh2_tuning t=jh2_tuning_get();cJSON *o=cJSON_AddObjectToObject(out,"nanoTuning");
- if(!o)return;cJSON_AddNumberToObject(o,"schema",t.schema);
+ if(!o){return;}
+ cJSON_AddNumberToObject(o,"schema",t.schema);
  cJSON_AddNumberToObject(o,"revision",t.revision);
  cJSON_AddNumberToObject(o,"intervalMin",t.intervalMin);
  cJSON_AddNumberToObject(o,"intervalMax",t.intervalMax);
