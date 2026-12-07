@@ -123,7 +123,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.31"
+#define NATIVE_FW_VERSION "2.0.32"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -792,6 +792,53 @@ bool jh2_bridge_factory_preview(uint8_t effect,uint8_t **bytes,size_t *length){
        (unsigned)effect,status);
     return false;
 }
+typedef struct {bool requested,busy,available;char version[32],message[170];} ota_discovery_state;
+static ota_discovery_state discovery={.message="No signed update check performed"};
+static portMUX_TYPE discovery_mux=portMUX_INITIALIZER_UNLOCKED;
+static cJSON *discovered_manifest=NULL;
+static bool manual_stage_requested=false;
+bool jh2_bridge_request_ota_check(void){
+    if(!jh2_bridge_ready())return false;
+    portENTER_CRITICAL(&discovery_mux);
+    discovery.requested=true;
+    portEXIT_CRITICAL(&discovery_mux);
+    return true;
+}
+void jh2_bridge_ota_discovery_status(cJSON *out){
+    portENTER_CRITICAL(&discovery_mux);
+    ota_discovery_state s=discovery;
+    portEXIT_CRITICAL(&discovery_mux);
+    cJSON_AddBoolToObject(out,"checking",s.requested||s.busy);
+    cJSON_AddBoolToObject(out,"available",s.available);
+    cJSON_AddStringToObject(out,"availableVersion",s.version);
+    cJSON_AddStringToObject(out,"checkMessage",s.message);
+}
+static bool ota_check_requested(void){
+    portENTER_CRITICAL(&discovery_mux);
+    bool requested=discovery.requested;
+    portEXIT_CRITICAL(&discovery_mux);
+    return requested;
+}
+static void discover_signed_ota(bool manual){
+    portENTER_CRITICAL(&discovery_mux);
+    discovery.requested=false;discovery.busy=true;
+    portEXIT_CRITICAL(&discovery_mux);
+    // Never allocate a competing command TLS connection for discovery.
+    ws_close(false);
+    if(sync_http){esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;}
+    free(response.data);response=(http_output){0};
+    cJSON *manifest=https_json("/api/curtain/firmware-manifest",NULL);
+    char version[32]={0},error[170]={0};
+    bool available=manifest&&jh2_validate_signed_manifest(manifest,NATIVE_FW_VERSION,version,sizeof(version),error,sizeof(error));
+    cJSON_Delete(discovered_manifest);discovered_manifest=available?manifest:NULL;
+    if(!available)cJSON_Delete(manifest);
+    manual_stage_requested=(manual_stage_requested||manual)&&available;
+    portENTER_CRITICAL(&discovery_mux);
+    discovery.available=available;discovery.busy=false;
+    snprintf(discovery.version,sizeof(discovery.version),"%s",version);
+    snprintf(discovery.message,sizeof(discovery.message),"%s",available?"New signed firmware available":(error[0]?error:"Signed firmware manifest unavailable; retry Check"));
+    portEXIT_CRITICAL(&discovery_mux);
+}
 bool jh2_bridge_signed_firmware(bool install,char *version,size_t version_size,
                                 char *error,size_t error_size){
     char active[MAX_ENDPOINT]={0};effective_endpoint(active);
@@ -1118,12 +1165,8 @@ static void handle_command(const cJSON *row,const cJSON *assets){
             (cJSON_IsTrue(enabled)?"Automatic signed OTA enabled and saved":"Automatic signed OTA disabled"):
             "Invalid or unsaved auto-update preference",false);
     }else if(strcmp(action->valuestring,"nanoFirmwareCheck")==0){
-        cJSON *m=https_json("/api/curtain/firmware-manifest",NULL);
-        char version[32]={0},error[150]={0};
-        bool valid=m&&jh2_validate_signed_manifest(m,NATIVE_FW_VERSION,version,sizeof(version),error,sizeof(error));
-        append_ack(current,valid?"applied":"failed",valid?"New signed update available":
-            (m?error:"Signed firmware manifest download unavailable"),false);
-        cJSON_Delete(m);
+        bool queued=jh2_bridge_request_ota_check();
+        append_ack(current,queued?"applied":"failed",queued?"Immediate signed firmware discovery requested; see OTA check status":"Firmware check bridge unavailable",false);
     }else if(strcmp(action->valuestring,"nanoInstallUpdate")==0){
         char version[32]={0},error[160]={0};
         bool installed=jh2_bridge_signed_firmware(true,version,sizeof(version),error,sizeof(error));
@@ -1319,6 +1362,7 @@ static cJSON *sync_document(void){
     // failures can be diagnosed remotely without opening the local web UI.
     cJSON *firmware_status=cJSON_AddObjectToObject(status,"signedOta");
     jh2_ota_status(firmware_status);
+    jh2_bridge_ota_discovery_status(firmware_status);
     #if CONFIG_JH2_NATIVE_READONLY_ACCEPTANCE
     cJSON_AddBoolToObject(status,"nativeReadOnlyAcceptance",true);
 #else
@@ -1451,16 +1495,23 @@ static void oracle_task(void *ctx){
         // Periodic production OTA; never writes runtime in-place and never
         // interrupts an active animation, sequence, or pending command.
         const int64_t now_us=esp_timer_get_time();
-        if(firmware_auto_update&&idle_commands&&ack_count==0&&restart_after_ack==0&&
+        // Discovery is independent of looping playback. Manual requests
+        // bypass timers; defer only during an active binary/TLS transfer.
+        const bool manual_check=ota_check_requested();
+        if(restart_after_ack==0&&!jh2_asset_preparing()&&!jh2_ota_download_active()&&
+           (manual_check||(firmware_auto_update&&idle_commands&&now_us>=next_auto_ota_check_us))){
+            next_auto_ota_check_us=now_us+300000000LL;
+            discover_signed_ota(manual_check);
+        }
+        static int64_t next_stage_attempt_us=0;
+        if(discovered_manifest&&(firmware_auto_update||manual_stage_requested)&&
+           idle_commands&&ack_count==0&&restart_after_ack==0&&
            !jh2_asset_stream_active()&&!jh2_native_sequence_running()&&
-           now_us>=next_auto_ota_check_us&&now_us>=300000000LL){
-            next_auto_ota_check_us=now_us+900000000LL; // fifteen minutes
-            char newer[32]={0},err[170]={0};
-            if(jh2_bridge_signed_firmware(false,newer,sizeof(newer),err,sizeof(err))){
-                ESP_LOGI(TAG,"Auto OTA candidate %s: signed download requested or already staged",newer);
-            }else{
-                ESP_LOGI(TAG,"Auto OTA check: %s",err[0]?err:"no newer signed firmware");
-            }
+           !jh2_ota_download_active()&&!jh2_ota_staged_ready()&&now_us>=next_stage_attempt_us){
+            next_stage_attempt_us=now_us+60000000LL;
+            char active[MAX_ENDPOINT]={0},err[170]={0};effective_endpoint(active);
+            if(jh2_ota_stage_signed_via_oracle(discovered_manifest,NATIVE_FW_VERSION,active,bridge_token,err,sizeof(err)))
+                manual_stage_requested=false;
         }
         // Only automatically activate an image AFTER HTTPS download, ECDSA
         // signature, SHA-256 and ESP-IDF image validation all succeeded.

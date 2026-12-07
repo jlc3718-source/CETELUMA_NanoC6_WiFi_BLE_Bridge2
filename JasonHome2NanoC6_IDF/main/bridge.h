@@ -2,11 +2,14 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "cJSON.h"
 
 // A port of the existing outbound-only Oracle control-plane.
 // Start only after native BLE accepts incoming read-only catalogs.
 // All credentials loaded from the EXISTING non-formatted storage.
 void jh2_bridge_start(void);
+bool jh2_bridge_request_ota_check(void);
+void jh2_bridge_ota_discovery_status(cJSON *out);
 bool jh2_bridge_ready(void);
 // Persistent signed OTA preference, checked against private-key signed release;
 // inactive-slot download, SHA-256 verification, bootloader rollback.

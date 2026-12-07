@@ -99,6 +99,7 @@ static const char *HOME_HTML=
 "<div class=\"actions\"><button id=\"check\" onclick=\"checkUpdate()\">Check OTA</button>\n"
 "<button id=\"install\" class=\"primary\" onclick=\"installUpdate()\" disabled>Install OTA</button></div>\n"
 "<label><input type='checkbox' id='autoUpdate' onchange='setAutoUpdate(this.checked)'> Enable automatic signed updates</label>\n"
+"<button onclick='rebootNano()'>Reboot Nano</button><p id='nanoRebootMessage' role='status'></p>\n"
 "<a class=\"action\" href=\"/firmware\">Firmware recovery &amp; diagnostics</a>\n"
 "<p id=\"updateResult\" class=\"muted\" role=\"status\">Check for updates downloads verified firmware to the inactive slot.</p><p id=\"otaProgress\" class=\"muted\">No signed download in progress.</p>\n"
 "<details class='panel'><summary>Recovery / rollback to 1.1.67</summary><p class='muted'>Download the verified 1.1.67 runtime BIN before updating. To roll back, open firmware recovery, start the manual uploader, and upload the saved BIN. Wi-Fi and pairing settings are preserved. This is not instant A/B rollback.</p><a class='action' href='https://github.com/jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2/releases/download/jason-home-2-nanoc6-v1.1.67/jh2-runtime-1.1.67.bin' target='_blank' rel='noopener noreferrer'>Download verified 1.1.67 backup</a><a class='action' href='/firmware'>Open Nano firmware recovery</a></details></section>\n"
@@ -175,7 +176,7 @@ static const char *HOME_HTML=
 "async function refreshOta(){\n"
 " try{\n"
 "  const r=await fetch('/api/firmware/stage',{cache:'no-store'}),d=await r.json();\n"
-"  const current=d.downloadedBytes||0;\n"
+"  const current=d.downloadedBytes||0;\n  if(d.checking)$('updateResult').textContent='Checking signed firmware...';else if(d.available)$('updateResult').textContent='Signed '+d.availableVersion+' available; download begins when idle.';else if(d.checkMessage)$('updateResult').textContent=d.checkMessage;\n"
 "  $('otaProgress').textContent=d.state==='downloading'?\n"
 "     'Downloading signed firmware: '+(current/1024).toFixed(0)+' KB received':\n"
 "     d.state==='ready'?'Verified '+d.version+' downloaded to inactive slot. Ready to install.':\n"
@@ -185,13 +186,13 @@ static const char *HOME_HTML=
 "  if(d.installReady)$('install').textContent='Install '+d.version;\n"
 " }catch(e){$('otaProgress').textContent='OTA status unavailable: '+e.message}\n"
 "}\n"
+"async function rebootNano(){if(!confirm('Reboot the Nano now? Wi-Fi and settings are preserved.'))return;const o=document.getElementById('nanoRebootMessage');try{const r=await fetch('/api/nano/reboot',{method:'POST'}),d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Reboot failed');o.textContent=d.message;}catch(e){o.textContent=e.message;}}\n"
 "async function checkUpdate(){\n"
 " $('install').disabled=true;$('updateResult').textContent='Contacting signed firmware feed...';\n"
 " try{\n"
 "  const r=await fetch('/api/firmware/check',{cache:'no-store'}),d=await r.json();\n"
-"  if(!r.ok||!d.available)throw Error(d.message||'No newer signed update available');\n"
-"  $('updateResult').textContent=d.checking?'Checking signed firmware in background...':\n"
-"    'Signed '+(d.version||'update')+' download requested; progress shown below.';\n"
+"  if(!r.ok||!d.ok)throw Error(d.message||'Check request failed');\n"
+"  $('updateResult').textContent='Checking signed firmware now...';\n"
 " }catch(e){$('updateResult').textContent=e.message}\n"
 " await refreshOta();\n"
 "}\n"
@@ -331,6 +332,7 @@ static const char *FIRMWARE_HTML=
 "<p>Update online through Jason Home 2. No BIN download or file upload required.</p>"
 "<button onclick='checkUpdate()'>Check for updates</button>"
 "<button id='install' onclick='installUpdate()' disabled>Install verified update and restart</button>"
+"<button onclick='rebootNano()'>Reboot Nano</button><p id='nanoRebootMessage' role='status'></p>\n"
 "<label><input type='checkbox' id='otaAuto' onchange='setAutoUpdate(this.checked)'> Automatically install newer signed firmware</label>"
 "<p id='autoState' role='status'>Reading signed OTA preference...</p>"
 "<p id='result' role='status'>Manual signed check and recovery remain available.</p>"
@@ -347,11 +349,12 @@ static const char *FIRMWARE_HTML=
 "const result=document.getElementById('result'),btn=document.getElementById('install');"
 "async function refreshAuto(){try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();document.getElementById('otaAuto').checked=d.signedAutoUpdate===true;document.getElementById('autoState').textContent=d.signedAutoUpdate?'Automatic signed updates ON':'Automatic signed updates OFF';}catch(e){document.getElementById('autoState').textContent='Cannot read update setting';}}"
 "async function setAutoUpdate(enabled){try{const r=await fetch('/api/firmware/auto',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'enabled='+(enabled?1:0)});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Save failed');}catch(e){result.textContent=e.message;}await refreshAuto();}"
+"async function rebootNano(){if(!confirm('Reboot the Nano now? Wi-Fi and settings are preserved.'))return;const o=document.getElementById('nanoRebootMessage');try{const r=await fetch('/api/nano/reboot',{method:'POST'}),d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Reboot failed');o.textContent=d.message;}catch(e){o.textContent=e.message;}}\n"
 "async function checkUpdate(){btn.disabled=true;result.textContent='Checking signed firmware via Jason Home 2...';"
 "try{const r=await fetch('/api/firmware/check',{cache:'no-store'}),d=await r.json();"
-"if(!r.ok||!d.available)throw Error(d.message||'No newer signed update is available');"
+"if(!r.ok||!d.ok)throw Error(d.message||'Check request failed');"
 "btn.disabled=true;"
-"result.textContent=d.checking?'Checking signed firmware in background...':'Signed download requested; install unlocks when fully verified.';"
+"result.textContent='Checking signed firmware now...';"
 "}catch(e){result.textContent=e.message;}}"
 "async function installUpdate(){if(btn.disabled)return;"
 "if(!confirm('Install newer signed firmware from Contabo and restart the Nano now?'))return;"
@@ -372,7 +375,7 @@ static const char *FIRMWARE_HTML=
 " }catch(e){o.textContent=e.message;}"
 " setTimeout(()=>{b.disabled=false},60000);"
 "}"
-"refreshAuto();</script></body></html>";
+"async function refreshStage(){try{const r=await fetch('/api/firmware/stage',{cache:'no-store'}),d=await r.json();btn.disabled=d.installReady!==true;if(d.checking)result.textContent='Checking signed firmware...';else if(d.state==='downloading')result.textContent='Downloading '+Math.round((d.downloadedBytes||0)/1024)+' KiB';else if(d.installReady)result.textContent='Verified '+d.version+' ready to install';else if(d.available)result.textContent='Signed '+d.availableVersion+' available; download begins when idle.';else if(d.checkMessage)result.textContent=d.checkMessage;}catch(e){}}refreshAuto();refreshStage();setInterval(refreshStage,2500);</script></body></html>";
 
 // User-requested local-controller access policy: no client IP, subnet,
 // LAN-origin, or host restrictions. The setup AP is intentionally open.
@@ -396,7 +399,7 @@ static esp_err_t denied(httpd_req_t *r){
 static esp_err_t health_get(httpd_req_t *r){
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.31-native-contabo-curtain");
+    cJSON_AddStringToObject(o,"version","2.0.32-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     return send_json(r,o);
@@ -466,7 +469,7 @@ static esp_err_t status_get(httpd_req_t *r){
     if(!local_only(r))return denied(r);
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.31-native-contabo-curtain");
+    cJSON_AddStringToObject(o,"version","2.0.32-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     cJSON_AddBoolToObject(o,"oracleConfigured",creds_ready);
@@ -1092,40 +1095,15 @@ static esp_err_t firmware_stage_get(httpd_req_t *req){
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
     jh2_ota_status(o);
+    jh2_bridge_ota_discovery_status(o);
     return send_json(req,o);
 }
-// Browser HTTP worker is intentionally never used for outbound HTTPS.
-// A long or failing Oracle/GitHub request must not hold the local controls.
-static volatile bool fw_check_busy=false;
-static volatile bool fw_check_available=false;
-static char fw_check_version[32]="";
-static char fw_check_error[170]="";
-static void firmware_check_task(void *unused){
-    (void)unused;
-    char version[32]={0},error[170]={0};
-    const bool available=jh2_bridge_signed_firmware(false,version,sizeof(version),error,sizeof(error));
-    snprintf(fw_check_version,sizeof(fw_check_version),"%s",version);
-    snprintf(fw_check_error,sizeof(fw_check_error),"%s",error);
-    fw_check_available=available;
-    fw_check_busy=false;
-    vTaskDelete(NULL);
-}
 static esp_err_t firmware_check(httpd_req_t *req){
-    bool queued=true;
-    if(!fw_check_busy && !jh2_ota_download_active() && !jh2_ota_staged_ready()){
-        fw_check_busy=true;
-        queued=xTaskCreate(firmware_check_task,"jh2-ota-check",10240,NULL,3,NULL)==pdPASS;
-        if(!queued){fw_check_busy=false;snprintf(fw_check_error,sizeof(fw_check_error),"OTA check worker unavailable");}
-    }
+    bool queued=jh2_bridge_request_ota_check();
     cJSON *j=cJSON_CreateObject();
     cJSON_AddBoolToObject(j,"ok",queued);
-    cJSON_AddBoolToObject(j,"checking",fw_check_busy);
-    cJSON_AddBoolToObject(j,"available",queued &&
-         (fw_check_busy || jh2_ota_download_active() || jh2_ota_staged_ready() || fw_check_available));
-    if(fw_check_version[0])cJSON_AddStringToObject(j,"version",fw_check_version);
-    if(!queued||(!fw_check_busy && !jh2_ota_download_active() &&
-                 !jh2_ota_staged_ready() && !fw_check_available))
-        cJSON_AddStringToObject(j,"message",fw_check_error[0]?fw_check_error:"No newer signed update");
+    jh2_bridge_ota_discovery_status(j);
+    if(!queued)cJSON_AddStringToObject(j,"message","Nano server link unavailable; reconnect before checking");
     return send_json(req,j);
 }
 static void update_reboot(void *unused){
@@ -1133,6 +1111,19 @@ static void update_reboot(void *unused){
     vTaskDelay(pdMS_TO_TICKS(1400));
     esp_restart();
     vTaskDelete(NULL);
+}
+static esp_err_t nano_reboot_post(httpd_req_t *req){
+    if(!local_only(req))return denied(req);
+    cJSON *j=cJSON_CreateObject();
+    if(jh2_ota_download_active()||jh2_asset_preparing()){
+        cJSON_AddBoolToObject(j,"ok",false);
+        cJSON_AddStringToObject(j,"message","Finish active download before rebooting");
+    }else{
+        bool queued=xTaskCreate(update_reboot,"jh2-nano-reboot",3072,NULL,3,NULL)==pdPASS;
+        cJSON_AddBoolToObject(j,"ok",queued);
+        cJSON_AddStringToObject(j,"message",queued?"Nano restart requested; settings retained":"Reboot worker unavailable");
+    }
+    return send_json(req,j);
 }
 static esp_err_t firmware_install(httpd_req_t *req){
     // Local install only activates a verified A/B slot. Do not block the
@@ -1387,6 +1378,7 @@ bool jh2_web_start(void){
         {.uri="/api/firmware/stage",.method=HTTP_GET,.handler=firmware_stage_get},
         {.uri="/api/firmware/auto",.method=HTTP_POST,.handler=firmware_auto_post},
         {.uri="/api/firmware/install",.method=HTTP_POST,.handler=firmware_install},
+        {.uri="/api/nano/reboot",.method=HTTP_POST,.handler=nano_reboot_post},
         {.uri="/jason-home-2/firmware",.method=HTTP_GET,.handler=html_get},
         {.uri="/jason-home-2/recovery",.method=HTTP_GET,.handler=html_get},
         {.uri="/api/factory-preview",.method=HTTP_GET,.handler=factory_preview_get},
@@ -1405,7 +1397,7 @@ bool jh2_web_start(void){
     };
     for(size_t i=0;i<sizeof(routes)/sizeof(routes[0]);i++)
         if(httpd_register_uri_handler(web_server,&routes[i])!=ESP_OK)return false;
-    ESP_LOGW(TAG,"2.0.31 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
+    ESP_LOGW(TAG,"2.0.32 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
     // After the AP is broadcasting and HTTP routes are registered, recover
     // old Oracle secrets and optional Wi-Fi profiles. Failure is nonfatal.
     fs_ready=mount_store();

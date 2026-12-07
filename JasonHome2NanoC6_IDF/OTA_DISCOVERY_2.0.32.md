@@ -1,0 +1,2 @@
+# Nano 2.0.32 OTA discovery
+Manual and automatic discovery run on the bridge task without stopping playback. Active binary transfers defer discovery; staging and automatic installation require idle playback. Manual local check exposes verified available version and status through existing stage polling. Reboot Nano is a separate confirmed POST, refuses active transfers, and preserves credentials and NVS. Playback tuning and packet format unchanged. Physical acceptance pending.
