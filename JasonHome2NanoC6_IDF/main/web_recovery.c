@@ -10,6 +10,7 @@
 #include "oracle_endpoint_parse.h"
 #include "native_recovery.h"
 #include "signed_ota.h"
+#include "asset_stream.h"
 #include "bridge.h"
 #include "native_ble.h"
 #include "native_commands.h"
