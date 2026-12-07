@@ -22,7 +22,7 @@
 
 extern const unsigned char tls_roots_pem_start[] asm("_binary_tls_roots_pem_start");
 static const char *TAG="JH2_IDF_STREAM";
-// One local persistent asset, in the existing 256KiB LittleFS partition.
+// Two bounded persistent asset slots in the existing 256KiB LittleFS partition.
 // Never touch /littlefs/secrets.json or OTA partitions.
 // Physical storage partition is 256 KiB. The only size ceiling is its
 // capacity; actual admission is checked against measured free LittleFS space.
@@ -32,6 +32,11 @@ static const char *TAG="JH2_IDF_STREAM";
 #define STAGE_PATH "/littlefs/curtain-local.tmp"
 #define DIGEST_PATH "/littlefs/curtain-local.sha"
 #define DIGEST_STAGE_PATH "/littlefs/curtain-local.sha.tmp"
+#define CACHE_SECOND_PATH "/littlefs/curtain-second.jhc1"
+#define DIGEST_SECOND_PATH "/littlefs/curtain-second.sha"
+static const char *const cache_paths[2]={CACHE_PATH,CACHE_SECOND_PATH};
+static const char *const digest_paths[2]={DIGEST_PATH,DIGEST_SECOND_PATH};
+static unsigned last_cache_slot=0;
 typedef struct {
     char endpoint[208],token[65],sha[65];
     uint32_t size,generation;
@@ -140,56 +145,59 @@ static bool file_digest_ok(const char *path,const char *sha,uint32_t expected){
     mbedtls_sha256_free(&ctx);
     fclose(f);return ok&&count==expected;
 }
-// Available capacity after replacing the prior single animation.
+// Available capacity after reclaiming only curtain cache slots if necessary.
 // Keep 8 KiB of free blocks for LittleFS metadata and internal housekeeping.
 uint32_t jh2_asset_local_available_bytes(void){
     size_t total=0,used=0;
     if(esp_littlefs_info("storage",&total,&used)!=ESP_OK||used>total)return 0;
     uint64_t available=total-used;
-    struct stat cached={0},digest={0};
-    if(stat(CACHE_PATH,&cached)==0&&cached.st_size>0)
-        available+=(uint64_t)cached.st_size;
-    if(stat(DIGEST_PATH,&digest)==0&&digest.st_size>0)
-        available+=(uint64_t)digest.st_size;
+    for(unsigned slot=0;slot<2;slot++){
+        struct stat cached={0},digest={0};
+        if(stat(cache_paths[slot],&cached)==0&&cached.st_size>0)
+            available+=(uint64_t)cached.st_size;
+        if(stat(digest_paths[slot],&digest)==0&&digest.st_size>0)
+            available+=(uint64_t)digest.st_size;
+    }
     if(available<=CACHE_RESERVED_BYTES)return 0;
     available-=CACHE_RESERVED_BYTES;
     return (uint32_t)(available>MAX_ASSET?MAX_ASSET:available);
 }
-static bool cache_asset_once(asset_job *job){
-    if(!job||job->size<8||job->size>MAX_ASSET)return false;
-    // Only a known verified on-device digest may bypass the one-time download.
-    FILE *meta=fopen(DIGEST_PATH,"rb");
-    if(meta){
+static bool cache_asset_once(asset_job *job,const char **selected_path){
+    if(!job||!selected_path||job->size<8||job->size>MAX_ASSET)return false;
+    *selected_path=NULL;
+    // Cache hits verify content and structure once; a SHA match alone is not enough.
+    for(unsigned slot=0;slot<2;slot++){
+        FILE *meta=fopen(digest_paths[slot],"rb");
+        if(!meta)continue;
         char cached[65]={0};
         bool same=fread(cached,1,64,meta)==64&&memcmp(cached,job->sha,64)==0;
         fclose(meta);
-        if(same&&file_digest_ok(CACHE_PATH,job->sha,job->size)){
-            ESP_LOGI(TAG,"Reusing locally verified curtain animation (%u bytes)",(unsigned)job->size);
+        bool first=false,repeat=false;
+        if(same&&file_digest_ok(cache_paths[slot],job->sha,job->size)&&
+           stream_local_once(job,cache_paths[slot],&first,&repeat,true,false)&&wanted(job->generation)){
+            last_cache_slot=slot;*selected_path=cache_paths[slot];
+            ESP_LOGI(TAG,"Verified cache hit slot=%u bytes=%u",slot,(unsigned)job->size);
             return true;
         }
     }
-    // Check usable capacity BEFORE removing the old animation.
-    // No 160 KiB policy cap: only actual free capacity after replacement.
-    if(job->size>jh2_asset_local_available_bytes()){
-        ESP_LOGE(TAG,"Not enough usable Nano local flash for %u bytes",
-            (unsigned)job->size);
-        return false;
-    }
-    // Only replace the one cached animation, not other LittleFS data.
+    if(!wanted(job->generation)||job->size>jh2_asset_local_available_bytes())return false;
     unlink(STAGE_PATH);unlink(DIGEST_STAGE_PATH);
+    unsigned slot=1U-last_cache_slot;
+    struct stat st={0};
+    if(stat(cache_paths[0],&st)!=0)slot=0;
+    else if(stat(cache_paths[1],&st)!=0)slot=1;
     size_t total=0,used=0;
     if(esp_littlefs_info("storage",&total,&used)!=ESP_OK||total<used)return false;
-    // Stage alongside the old verified file when there is room. Only evict
-    // early if the existing fixed partition cannot hold both assets.
+    // Reclaim the older slot first, preserving the last verified asset whenever possible.
     if(total-used<(size_t)job->size+CACHE_RESERVED_BYTES+128){
-        ESP_LOGW(TAG,"Cache replacement requires eviction; new asset will be verified before playback");
-        unlink(CACHE_PATH);unlink(DIGEST_PATH);
+        unlink(cache_paths[slot]);unlink(digest_paths[slot]);
     }
-    if(esp_littlefs_info("storage",&total,&used)!=ESP_OK||
-       total<used||total-used<(size_t)job->size+CACHE_RESERVED_BYTES){
-        ESP_LOGE(TAG,"LittleFS available capacity changed before transfer");
-        return false;
+    if(esp_littlefs_info("storage",&total,&used)!=ESP_OK||total<used)return false;
+    if(total-used<(size_t)job->size+CACHE_RESERVED_BYTES+128){
+        unlink(cache_paths[1U-slot]);unlink(digest_paths[1U-slot]);
     }
+    if(esp_littlefs_info("storage",&total,&used)!=ESP_OK||total<used||
+       total-used<(size_t)job->size+CACHE_RESERVED_BYTES)return false;
     FILE *f=fopen(STAGE_PATH,"wb");if(!f)return false;
     char url[370],authorization[75];bool ok=false;
     if(snprintf(url,sizeof(url),"%s/api/curtain-bridge/stream/%s",job->endpoint,job->sha)>=(int)sizeof(url)){
@@ -208,13 +216,16 @@ static bool cache_asset_once(asset_job *job){
         if(esp_http_client_fetch_headers(h)!=(int64_t)job->size||
            esp_http_client_get_status_code(h)!=200)break;
         if(mbedtls_sha256_starts(&sha,0)!=0)break;
-        uint8_t block[2048];uint32_t count=0;
+        uint8_t block[2048];uint32_t count=0;unsigned empty_reads=0;
         while(count<job->size&&wanted(job->generation)){
             size_t take=job->size-count;if(take>sizeof(block))take=sizeof(block);
             int n=esp_http_client_read(h,(char*)block,(int)take);
+            if(n==0&&empty_reads++<10&&!esp_http_client_is_complete_data_received(h)){
+                vTaskDelay(pdMS_TO_TICKS(20)+1);continue;
+            }
             if(n<=0||fwrite(block,1,(size_t)n,f)!=(size_t)n||
                 mbedtls_sha256_update(&sha,block,(size_t)n)!=0)break;
-            count+=(uint32_t)n;
+            empty_reads=0;count+=(uint32_t)n;
         }
         if(count!=job->size||!wanted(job->generation))break;
         stream_source stream={0};stream.sha=sha;
@@ -236,14 +247,13 @@ static bool cache_asset_once(asset_job *job){
         }
     }
     if(ok&&!wanted(job->generation))ok=false;
-    if(ok&&rename(STAGE_PATH,CACHE_PATH)!=0)ok=false;
-    if(ok&&rename(DIGEST_STAGE_PATH,DIGEST_PATH)!=0){
-        // Verified bytes are already committed. Remove stale metadata; the
-        // next request must re-download instead of trusting a wrong digest.
-        unlink(DIGEST_PATH);unlink(DIGEST_STAGE_PATH);
+    if(ok&&rename(STAGE_PATH,cache_paths[slot])!=0)ok=false;
+    if(ok&&rename(DIGEST_STAGE_PATH,digest_paths[slot])!=0){
+        unlink(digest_paths[slot]);unlink(DIGEST_STAGE_PATH);
         ESP_LOGW(TAG,"Verified cache committed without reusable digest metadata");
     }
     if(!ok){unlink(STAGE_PATH);unlink(DIGEST_STAGE_PATH);}
+    else{last_cache_slot=slot;*selected_path=cache_paths[slot];}
     return ok;
 }
 static bool local_exact(FILE *f,uint8_t *b,size_t len,uint32_t *position,uint32_t size){
@@ -253,6 +263,9 @@ static bool local_exact(FILE *f,uint8_t *b,size_t len,uint32_t *position,uint32_
 }
 static bool stream_local_once(asset_job *job,const char *path,bool *first_sent,bool *repeat,bool verify_only,bool continued_loop){
     FILE *file=fopen(path,"rb");if(!file)return false;
+    // Explicit bounded stdio read-ahead; libc owns/releases the buffer.
+    // If allocation fails, stdio falls back to its existing buffering.
+    (void)setvbuf(file,NULL,_IOFBF,4096);
     uint32_t position=0;bool ok=false;
     do{
         uint8_t header[8];
@@ -337,12 +350,19 @@ static void run_asset(void *param){
     asset_job job=*(asset_job*)param;free(param);
     bool applied=false,repeat=false,failed=false;
     // The entire asset is saved to the Nano once, verified, then preflight parsed.
-    bool cached=cache_asset_once(&job);
-    bool verified=cached&&stream_local_once(&job,CACHE_PATH,&applied,&repeat,true,false);
+    const char *local_path=NULL;
+    bool cached=cache_asset_once(&job,&local_path);
+    if(!cached&&wanted(job.generation)){
+        vTaskDelay(pdMS_TO_TICKS(150)+1);
+        if(wanted(job.generation))cached=cache_asset_once(&job,&local_path);
+    }
+    // Both freshly staged and reused files were SHA-256 and structurally
+    // verified in cache_asset_once. Do not repeat the full preflight scan.
+    bool verified=cached&&local_path!=NULL;
     asset_preparing=false;
     bool seamless_loop=false;
     if(verified){
-        FILE *info=fopen(CACHE_PATH,"rb");
+        FILE *info=fopen(local_path,"rb");
         if(info){uint8_t h[8];seamless_loop=fread(h,1,8,info)==8&&h[7]==1;fclose(info);}
     }
     if(!verified){
@@ -351,7 +371,7 @@ static void run_asset(void *param){
         unsigned cycle=0;
         while(wanted(job.generation)){
             bool current_repeat=false;
-            if(!stream_local_once(&job,CACHE_PATH,&applied,&current_repeat,false,cycle>0)){
+            if(!stream_local_once(&job,local_path,&applied,&current_repeat,false,cycle>0)){
                 failed=wanted(job.generation);break;
             }
             repeat=current_repeat;
