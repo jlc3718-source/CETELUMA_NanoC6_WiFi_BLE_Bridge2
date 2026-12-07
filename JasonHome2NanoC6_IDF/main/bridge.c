@@ -13,6 +13,7 @@
 #include "esp_bt.h"
 #include "nvs.h"
 #include "native_ble.h"
+#include "nano_tuning.h"
 
 #include "native_slot_guard.h"
 #include "signed_ota.h"
@@ -122,7 +123,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.29"
+#define NATIVE_FW_VERSION "2.0.30"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -628,12 +629,14 @@ static void ws_close(bool fallback){
     if(fallback){++ws_fallbacks;ws_retry_at=esp_timer_get_time()+60000000LL;}
 }
 static bool ws_ready(void){
+    const jh2_tuning tune=jh2_tuning_get();
+    if(!tune.wsEnabled){if(ws_client)ws_close(false);return false;}
     if(ws_client&&ws_endpoint_revision!=jh2_endpoint_revision())ws_close(false);
     if(ws_client&&(!esp_websocket_client_is_connected(ws_client)||ws_fault))ws_close(true);
     if(ws_client)return true;
     if(esp_timer_get_time()<ws_retry_at)return false;
-    if(jh2_asset_preparing()||esp_get_free_heap_size()<75000||
-       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<22000){
+    if(jh2_asset_preparing()||esp_get_free_heap_size()<tune.wsMinHeap||
+       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<tune.wsMinBlock){
         ws_retry_at=esp_timer_get_time()+30000000LL;return false;
     }
     // Release the alternative TLS session before allocating another.
@@ -1305,6 +1308,7 @@ static cJSON *sync_document(void){
     cJSON_AddStringToObject(status,"assetStorage","nano-local");
     cJSON_AddNumberToObject(status,"nanoAnimationSpeedPercent",jh2_asset_stream_get_speed());
     jh2_asset_diagnostics(status);
+    jh2_tuning_status(status);
     cJSON *curtain=cJSON_AddObjectToObject(status,"curtain");
     jh2_ble_status(curtain);
     cJSON *external=cJSON_AddObjectToObject(status,"eufyLocalBle");
@@ -1395,6 +1399,7 @@ static void oracle_task(void *ctx){
         oracle_link_status="Authenticated Nano-to-server sync confirmed.";
         const cJSON *rotation=cJSON_GetObjectItemCaseSensitive(reply,"credential");
         if(cJSON_IsObject(rotation)&&accept_rotated_credentials(rotation)&&ws_client)ws_close(false);
+        (void)jh2_tuning_apply(cJSON_GetObjectItemCaseSensitive(reply,"nanoTuning"));
         clear_sent_ack_batch((size_t)sent);
         committed_notice_cursor=final_notice;
         jh2_ble_mark_delivered(final_notice);

@@ -28,6 +28,7 @@
 #include "freertos/task.h"
 #include "effectlist.h"
 #include "native_ble.h"
+#include "nano_tuning.h"
 
 #include "asset_stream.h"
 #include "native_slot_guard.h"
@@ -921,16 +922,17 @@ bool jh2_ble_asset_packet(uint8_t channel,const uint8_t *bytes,size_t len){
     // Native SmartDawn doodle/image characteristic supports no-response
     // writes; periodically yield so the BLE controller can drain its HCI TX.
     const uint16_t conn=connection;
-    for(unsigned attempt=0;attempt<4;attempt++){
+    const jh2_tuning tuning=jh2_tuning_get();
+    for(unsigned attempt=0;attempt<tuning.retryCount;attempt++){
         if(connection!=conn)return false;
         int rc=ble_gattc_write_no_rsp_flat(conn,heart,bytes,(uint16_t)len);
         static unsigned since_yield=0;
         if(rc==0){
-            if((++since_yield%6)==0)vTaskDelay(1);
+            if((++since_yield%tuning.packetBurst)==0)vTaskDelay(pdMS_TO_TICKS(tuning.packetPauseMs)+1);
             return connection==conn;
         }
         if(rc!=BLE_HS_ENOMEM&&rc!=BLE_HS_EBUSY&&rc!=BLE_HS_EAGAIN)return false;
-        vTaskDelay(pdMS_TO_TICKS(20*(attempt+1))+1);
+        vTaskDelay(pdMS_TO_TICKS(tuning.retryDelayMs*(attempt+1))+1);
     }
     return false;
 }
@@ -1466,6 +1468,7 @@ void app_main(void){
         ESP_LOGE(TAG,"NVS_INIT_FAILED rc=%d; refusing destructive recovery",rc);
         return;
     }
+    jh2_tuning_load();
     failsafe_boot_begin();
     // Start web recovery immediately after NVS. Even a failed BLE mutex,
     // catalog parser task, or Oracle transport must NEVER strand OTA again.
@@ -1500,18 +1503,25 @@ void app_main(void){
         failsafe_confirm_after_60s();
         start_ble_after_home_wifi();
         ble_service_tick();
+        const jh2_tuning tune=jh2_tuning_get();
+        static uint32_t applied_tune_revision=0;
+        if(applied_tune_revision!=tune.revision&&!jh2_asset_stream_active()&&!raw_write_pending){
+            applied_tune_revision=tune.revision;
+            fast_ble_disabled=false;fast_ble_interval_tried=false;fast_ble_phy_tried=false;
+        }
         // Negotiate one parameter at a time after a healthy link, never during a frame write.
         if(!fast_ble_disabled&&connection!=BLE_HS_CONN_HANDLE_NONE&&finished&&!raw_write_pending&&!jh2_asset_stream_active()&&ble_connected_since_us){
             int64_t age=esp_timer_get_time()-ble_connected_since_us;
             if(!fast_ble_interval_tried&&age>=30000000LL){
                 fast_ble_interval_tried=true;
-                struct ble_gap_upd_params pacing={0};pacing.itvl_min=12;pacing.itvl_max=24;pacing.latency=0;pacing.supervision_timeout=400;
+                struct ble_gap_upd_params pacing={0};pacing.itvl_min=(uint16_t)tune.intervalMin;pacing.itvl_max=(uint16_t)tune.intervalMax;pacing.latency=0;pacing.supervision_timeout=400;
                 conn_update_request_rc=ble_gap_update_params(connection,&pacing);
                 ESP_LOGI(TAG,"JH2_BLE_INTERVAL_TRIAL rc=%d",conn_update_request_rc);
             }
             if(!fast_ble_phy_tried&&age>=60000000LL){
                 fast_ble_phy_tried=true;
-                phy_2m_request_rc=ble_gap_set_prefered_le_phy(connection,BLE_GAP_LE_PHY_2M_MASK,BLE_GAP_LE_PHY_2M_MASK,0);
+                const uint8_t phy=tune.phyMbps==2?BLE_GAP_LE_PHY_2M_MASK:BLE_GAP_LE_PHY_1M_MASK;
+                phy_2m_request_rc=ble_gap_set_prefered_le_phy(connection,phy,phy,0);
                 ESP_LOGI(TAG,"JH2_BLE_PHY_TRIAL rc=%d",phy_2m_request_rc);
             }
         }

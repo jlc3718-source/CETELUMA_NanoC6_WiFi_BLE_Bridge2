@@ -1,6 +1,7 @@
 #include "asset_stream.h"
 #include "cJSON.h"
 #include "native_ble.h"
+#include "nano_tuning.h"
 #include "native_slot_upload.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -308,7 +309,9 @@ static bool stream_local_once(asset_job *job,const char *path,bool *first_sent,b
             }
             // BLE transmission counts against frame dwell time. When overrun,
             // send the next frame without introducing an additional pause.
-            const int64_t deadline=frame_started_us+(int64_t)adjusted*1000;
+            const int64_t target=frame_started_us+(int64_t)adjusted*1000;
+            const int64_t recovery=esp_timer_get_time()+(int64_t)jh2_tuning_get().frameRecoveryMs*1000;
+            const int64_t deadline=target>recovery?target:recovery;
             while(!verify_only&&wanted(job->generation)){
                 const int64_t left=deadline-esp_timer_get_time();
                 if(left<=0)break;
