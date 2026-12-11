@@ -123,7 +123,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.33"
+#define NATIVE_FW_VERSION "2.0.34"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -640,7 +640,7 @@ static void ws_close(bool fallback){
 }
 static bool ws_ready(void){
     const jh2_tuning tune=jh2_tuning_get();
-    if(!tune.wsEnabled){if(ws_client)ws_close(false);return false;}
+    if(!tune.wsEnabled||jh2_ota_download_active()){if(ws_client)ws_close(false);return false;}
     if(ws_client&&ws_endpoint_revision!=jh2_endpoint_revision())ws_close(false);
     if(ws_client&&(!esp_websocket_client_is_connected(ws_client)||ws_fault))ws_close(true);
     if(ws_client)return true;
@@ -677,17 +677,11 @@ static bool ws_ready(void){
 }
 static cJSON *ws_sync(const char *data){
     if(!data||!ws_ready())return NULL;
-    cJSON *body=cJSON_Parse(data);
-    if(!body){ws_close(true);return NULL;}
-    if(++ws_report_id==0)++ws_report_id;
-    cJSON_AddStringToObject(body,"type","state");
-    cJSON_AddNumberToObject(body,"reportId",ws_report_id);
-    char *wire=cJSON_PrintBuffered(body,4096,0);cJSON_Delete(body);
-    if(!wire){ws_close(true);return NULL;}
-    int n=(int)strlen(wire);
+    // sync_document supplies the report envelope for both HTTPS and WSS.
+    // Reuse the single serialized document: no duplicate cJSON tree or wire buffer.
+    int n=(int)strlen(data);
     int64_t started=esp_timer_get_time();
-    int sent=n<=JH2_WS_LIMIT?esp_websocket_client_send_text(ws_client,wire,n,pdMS_TO_TICKS(4000)):-1;
-    free(wire);
+    int sent=n<=JH2_WS_LIMIT?esp_websocket_client_send_text(ws_client,data,n,pdMS_TO_TICKS(4000)):-1;
     if(sent==n){
         while(!ws_fault&&esp_timer_get_time()-started<5000000LL){
             char *p=NULL;
@@ -1151,6 +1145,27 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         append_ack(current,"failed","Nano curtain-only firmware: Eufy BLE unavailable",false);
     }else if(strcmp(action->valuestring,"status")==0||strcmp(action->valuestring,"nanoInfo")==0){
         append_ack(current,"applied","Native ESP-IDF connected to Oracle",false);
+    }else if(strcmp(action->valuestring,"curtainReboot")==0){
+        // Typed operation, never passed through the raw native-slot validator.
+        // Only restart the SmartDawn controller; no reset or settings erase.
+        jh2_native_sequence_stop();
+        bool idle=stop_image_stream_and_wait();
+        bool sent=idle&&jh2_native_curtain_reboot();
+        append_ack(current,sent?"applied":"failed",
+            sent?"SmartDawn reboot command transmitted; await Bluetooth reconnect":
+                 "SmartDawn reboot not acknowledged; no blind retry",sent);
+    }else if(strcmp(action->valuestring,"nanoReboot")==0){
+        // Select no new partition and retain all NVS/LittleFS settings.
+        // Restart only after this command receipt has reached the server.
+        if(jh2_ota_download_active()||jh2_ota_staged_ready()){
+            append_ack(current,"failed","Nano reboot deferred during signed OTA",false);
+        }else{
+            jh2_native_sequence_stop();
+            bool idle=stop_image_stream_and_wait();
+            append_ack(current,idle?"applied":"failed",idle?
+                "Nano reboot accepted; waiting for server receipt":"Nano animation did not stop safely",false);
+            if(idle)restart_after_ack=current;
+        }
     }else if(strcmp(action->valuestring,"nanoEnterRecovery")==0){
         // This command switches only to the trusted, existing factory
         // browser updater. It does not erase the display or flash partitions.
@@ -1345,6 +1360,9 @@ static cJSON *sync_document(void){
     if(!body)return NULL;
     cJSON_AddStringToObject(body,"bridgeId",bridge_id);
     cJSON_AddStringToObject(body,"bootId",boot_id);
+    if(++ws_report_id==0)++ws_report_id;
+    cJSON_AddStringToObject(body,"type","state");
+    cJSON_AddNumberToObject(body,"reportId",ws_report_id);
     cJSON *status=cJSON_AddObjectToObject(body,"status");
     cJSON_AddStringToObject(status,"firmware",NATIVE_FW_VERSION);
     cJSON_AddNumberToObject(status,"syncLatencyMs",sync_latency_ms);
