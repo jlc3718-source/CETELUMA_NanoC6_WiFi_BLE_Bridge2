@@ -857,7 +857,7 @@ bool jh2_web_start(void){
     jh2_endpoint_start();
     httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
     cfg.server_port=80;
-    cfg.max_uri_handlers=25;
+    cfg.max_uri_handlers=30; // 29 registered routes plus one spare.
     cfg.stack_size=7168;
     cfg.lru_purge_enable=true;
     cfg.max_open_sockets=5; // Single lightweight configuration page, bounded clients.

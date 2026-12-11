@@ -16,15 +16,6 @@ void jh2_asset_stream_stop(void);
 bool jh2_asset_stream_active(void);
 bool jh2_asset_preparing(void);
 void jh2_asset_diagnostics(cJSON *out);
-// Download and verify a bounded native file entirely in volatile RAM.
-// Caller owns *out and frees it after the continuous local BLE transfer.
-
-// Native SmartDawn staging. Download the WHOLE authenticated .eff to the
-// existing 256-KiB LittleFS partition, SHA-256 verify BEFORE controller erase,
-// then replay the file directly from local flash in 500-byte BLE packets.
-// No flash partition edits, no 512-KiB RAM allocation.
-#define JH2_NATIVE_LOCAL_LIMIT (256U*1024U)
-
 // Usable bytes for the next replacement animation (measured from LittleFS).
 uint32_t jh2_asset_local_available_bytes(void);
 

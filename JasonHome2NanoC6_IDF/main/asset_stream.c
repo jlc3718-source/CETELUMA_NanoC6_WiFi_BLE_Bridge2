@@ -105,23 +105,6 @@ typedef struct{
     mbedtls_sha256_context sha;
     uint32_t position,bytes;
 } stream_source;
-static bool read_exact(stream_source *s,uint8_t *buffer,size_t len,uint32_t gen){
-    if(!s||!buffer||!len || len>s->bytes-s->position)return false;
-    size_t done=0;int retries=0;
-    while(done<len&&wanted(gen)){
-        int n=esp_http_client_read(s->h,(char*)(buffer+done),(int)(len-done));
-        if(n<0)return false;
-        if(n==0){
-            if(++retries>40)return false;
-            vTaskDelay(pdMS_TO_TICKS(20));continue;
-        }
-        retries=0;done+=(size_t)n;
-    }
-    if(done!=len)return false;
-    if(mbedtls_sha256_update(&s->sha,buffer,len)!=0)return false;
-    s->position+=(uint32_t)len;
-    return true;
-}
 static bool digest_matches(stream_source *s,const char *hex){
     unsigned char actual[32];
     if(mbedtls_sha256_finish(&s->sha,actual)!=0)return false;

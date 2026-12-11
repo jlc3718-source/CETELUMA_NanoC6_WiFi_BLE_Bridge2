@@ -18,7 +18,6 @@
 #include "native_slot_guard.h"
 #include "signed_ota.h"
 #include "asset_stream.h"
-#include "native_slot_upload.h"
 #include "native_commands.h"
 #include "native_sequence.h"
 #include "web_recovery.h"
