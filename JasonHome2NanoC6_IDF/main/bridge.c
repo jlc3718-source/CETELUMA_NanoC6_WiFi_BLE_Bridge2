@@ -123,7 +123,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.34"
+#define NATIVE_FW_VERSION "2.0.35"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -821,6 +821,15 @@ static void discover_signed_ota(bool manual){
     ws_close(false);
     if(sync_http){esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;}
     free(response.data);response=(http_output){0};
+    // Measure after releasing the old transport, before starting another TLS handshake.
+    if(esp_get_free_heap_size()<105000 ||
+       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<32768){
+        portENTER_CRITICAL(&discovery_mux);
+        discovery.busy=false;
+        snprintf(discovery.message,sizeof(discovery.message),"Update check deferred: insufficient TLS memory headroom; retry when idle");
+        portEXIT_CRITICAL(&discovery_mux);
+        return;
+    }
     cJSON *manifest=https_json("/api/curtain/firmware-manifest",NULL);
     char version[32]={0},error[170]={0};
     bool available=manifest&&jh2_validate_signed_manifest(manifest,NATIVE_FW_VERSION,version,sizeof(version),error,sizeof(error));
@@ -1436,7 +1445,8 @@ static void oracle_task(void *ctx){
         if(!(xEventGroupWaitBits(wifi_group,WIFI_READY,pdFALSE,pdTRUE,pdMS_TO_TICKS(12000))&WIFI_READY)){
             vTaskDelay(pdMS_TO_TICKS(1200));continue;
         }
-        if(jh2_asset_preparing()){vTaskDelay(pdMS_TO_TICKS(100));continue;}
+        // A firmware download owns the network-memory budget just as asset preparation does.
+        if(jh2_asset_preparing()||jh2_ota_download_active()){vTaskDelay(pdMS_TO_TICKS(100));continue;}
         esp_http_client_handle_t returned=jh2_asset_take_http();
         if(returned){
             if(sync_http)esp_http_client_cleanup(sync_http);
@@ -1513,12 +1523,13 @@ static void oracle_task(void *ctx){
         // Periodic production OTA; never writes runtime in-place and never
         // interrupts an active animation, sequence, or pending command.
         const int64_t now_us=esp_timer_get_time();
-        // Discovery is independent of looping playback. Manual requests
-        // bypass timers; defer only during an active binary/TLS transfer.
+        // Avoid periodic TLS teardown/reconnect during an active light show.
+        // Explicit Check still works with the independent memory guard above.
         const bool manual_check=ota_check_requested();
+        const bool quiet_for_ota=!jh2_asset_stream_active()&&!jh2_native_sequence_running();
         if(restart_after_ack==0&&!jh2_asset_preparing()&&!jh2_ota_download_active()&&
-           (manual_check||(firmware_auto_update&&idle_commands&&now_us>=next_auto_ota_check_us))){
-            next_auto_ota_check_us=now_us+300000000LL;
+           (manual_check||(firmware_auto_update&&idle_commands&&quiet_for_ota&&now_us>=next_auto_ota_check_us))){
+            next_auto_ota_check_us=now_us+1800000000LL;
             discover_signed_ota(manual_check);
         }
         static int64_t next_stage_attempt_us=0;
@@ -1527,8 +1538,14 @@ static void oracle_task(void *ctx){
            !jh2_asset_stream_active()&&!jh2_native_sequence_running()&&
            !jh2_ota_download_active()&&!jh2_ota_staged_ready()&&now_us>=next_stage_attempt_us){
             next_stage_attempt_us=now_us+60000000LL;
+            // Release command TLS before the downloader creates its own connection.
+            ws_close(false);
+            if(sync_http){esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;}
+            free(response.data);response=(http_output){0};
             char active[MAX_ENDPOINT]={0},err[170]={0};effective_endpoint(active);
-            if(jh2_ota_stage_signed_via_oracle(discovered_manifest,NATIVE_FW_VERSION,active,bridge_token,err,sizeof(err)))
+            if(esp_get_free_heap_size()>=105000 &&
+               heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)>=32768 &&
+               jh2_ota_stage_signed_via_oracle(discovered_manifest,NATIVE_FW_VERSION,active,bridge_token,err,sizeof(err)))
                 manual_stage_requested=false;
         }
         // Only automatically activate an image AFTER HTTPS download, ECDSA
