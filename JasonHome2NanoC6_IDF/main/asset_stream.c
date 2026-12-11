@@ -2,6 +2,7 @@
 #include "cJSON.h"
 #include "native_ble.h"
 #include "nano_tuning.h"
+#include "playback_telemetry.h"
 #include "native_slot_upload.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -45,6 +46,8 @@ typedef struct {
     esp_http_client_handle_t borrowed_http;
 } asset_job;
 static volatile uint32_t generation=0;
+static jh2_playback_snapshot playback={0};
+static portMUX_TYPE playback_mux=portMUX_INITIALIZER_UNLOCKED;
 static volatile bool streaming=false, asset_preparing=false;
 static volatile uint16_t speed_percent=100; // 100%=stored timing; 200%=twice as fast
 static SemaphoreHandle_t job_lock=NULL;
@@ -69,6 +72,26 @@ void jh2_asset_diagnostics(cJSON *out){
     cJSON_AddNumberToObject(out,"assetCacheHits",cache_hits);
     cJSON_AddNumberToObject(out,"assetHttpReuses",asset_http_reuses);
     cJSON_AddNumberToObject(out,"assetDownloadRetries",asset_download_retries);
+    jh2_playback_snapshot snap;
+    portENTER_CRITICAL(&playback_mux);snap=playback;portEXIT_CRITICAL(&playback_mux);
+    cJSON *p=cJSON_AddObjectToObject(out,"assetPlayback");
+    if(p){
+        cJSON_AddStringToObject(p,"state",jh2_playback_state_name(snap.state));
+        cJSON_AddStringToObject(p,"sha256",snap.sha);
+        cJSON_AddNumberToObject(p,"commandId",(double)snap.command_id);
+        cJSON_AddNumberToObject(p,"generation",snap.generation);
+        cJSON_AddNumberToObject(p,"currentFrame",snap.frame);
+        cJSON_AddNumberToObject(p,"totalFrames",snap.total);
+        cJSON_AddNumberToObject(p,"completedLoops",snap.loops);
+        cJSON_AddNumberToObject(p,"framesSent",snap.frames_sent);
+        cJSON_AddNumberToObject(p,"failedFrames",snap.failed_frames);
+        cJSON_AddNumberToObject(p,"deadlineOverruns",snap.overruns);
+        cJSON_AddNumberToObject(p,"lastFrameBleMs",snap.last_ble_ms);
+        cJSON_AddNumberToObject(p,"actualFps",snap.fps_milli/1000.0);
+        const int64_t now_us=esp_timer_get_time();
+        cJSON_AddNumberToObject(p,"frameAgeMs",snap.last_frame_us>0?(double)((now_us-snap.last_frame_us)/1000):-1);
+        cJSON_AddNumberToObject(p,"nextExpectedMs",snap.next_expected_ms);
+    }
 }
 
 static bool hex64(const char *v){
@@ -336,6 +359,17 @@ static bool stream_local_once(asset_job *job,const char *path,bool *first_sent,b
             // The preceding final frame is identical to frame zero. On repeat,
             // skip both first-frame redraw and dwell: no visible seam or pause.
             if(!verify_only&&seamless&&continued_loop&&f==0)continue;
+            if(!verify_only){
+                const uint32_t sent_ms=(uint32_t)((esp_timer_get_time()-frame_started_us+999)/1000);
+                uint16_t current_rate=speed_percent;if(current_rate<25||current_rate>300)current_rate=100;
+                uint32_t dwell=(uint32_t)(((uint64_t)hold*100U+current_rate/2)/current_rate);
+                if(dwell<20)dwell=20;
+                const uint32_t recovery_ms=jh2_tuning_get().frameRecoveryMs;
+                const int64_t completed_us=esp_timer_get_time();
+                portENTER_CRITICAL(&playback_mux);
+                jh2_playback_frame(&playback,job->generation,f,frames,sent_ms,dwell,recovery_ms,completed_us);
+                portEXIT_CRITICAL(&playback_mux);
+            }
             if(!verify_only&&!*first_sent){
                 *first_sent=true;
                 job->ack(job->command_id,"applied",
@@ -414,11 +448,15 @@ static void run_asset(void *param){
             repeat=current_repeat;
             if(!repeat)break;
             cycle++;
+            portENTER_CRITICAL(&playback_mux);jh2_playback_loop(&playback,job.generation);portEXIT_CRITICAL(&playback_mux);
             if(!seamless_loop)for(int i=0;i<30&&wanted(job.generation);i++)
                 vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
     if(failed)++asset_failures;
+    portENTER_CRITICAL(&playback_mux);
+    jh2_playback_finish(&playback,job.generation,failed,applied);
+    portEXIT_CRITICAL(&playback_mux);
     if(failed)
         job.ack(job.command_id,"failed",
             cached?"Local Nano BLE playback failed; cached animation retained":
@@ -451,8 +489,13 @@ bool jh2_asset_stream_start(const char *endpoint,const char *token,const char *s
     job->size=size;job->command_id=command_id;job->ack=ack;job->borrowed_http=borrowed_http;
     job->generation=++generation;
     streaming=true;asset_preparing=true;
+    portENTER_CRITICAL(&playback_mux);
+    jh2_playback_begin(&playback,sha,command_id,job->generation);
+    portEXIT_CRITICAL(&playback_mux);
     if(xTaskCreate(run_asset,"jh2-native-asset",14336,job,3,NULL)!=pdPASS){
-        streaming=false;asset_preparing=false;free(job);xSemaphoreGive(job_lock);return false;
+        streaming=false;asset_preparing=false;
+        portENTER_CRITICAL(&playback_mux);jh2_playback_finish(&playback,job->generation,true,false);portEXIT_CRITICAL(&playback_mux);
+        free(job);xSemaphoreGive(job_lock);return false;
     }
     xSemaphoreGive(job_lock);
     return true;
@@ -463,7 +506,10 @@ bool jh2_asset_stream_set_speed(uint16_t percent){
     return true;
 }
 uint16_t jh2_asset_stream_get_speed(void){return speed_percent;}
-void jh2_asset_stream_stop(void){++generation;}
+void jh2_asset_stream_stop(void){
+    ++generation;
+    portENTER_CRITICAL(&playback_mux);jh2_playback_stop(&playback);portEXIT_CRITICAL(&playback_mux);
+}
 bool jh2_asset_stream_active(void){return streaming;}
 bool jh2_asset_preparing(void){return asset_preparing;}
 
