@@ -123,7 +123,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.35"
+#define NATIVE_FW_VERSION "2.0.36"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -751,41 +751,6 @@ static cJSON *https_json(const char *path,const char *request_text){
     free(out.data);
     return result;
 }
-// Small, read-only manufacturer thumbnail tunnel using the existing pinned
-// Oracle TLS CA and Nano bridge credentials. No credentials reach the phone.
-bool jh2_bridge_factory_preview(uint8_t effect,uint8_t **bytes,size_t *length){
-    if(bytes)*bytes=NULL;
-    if(length)*length=0;
-    if(!bytes||!length||effect>87||!jh2_bridge_ready())return false;
-    char active[MAX_ENDPOINT]={0};effective_endpoint(active);
-    char url[MAX_ENDPOINT+80];
-    const int n=snprintf(url,sizeof(url),"%s/api/curtain-bridge/preview/%u",
-                         active,(unsigned)effect);
-    if(n<1||(size_t)n>=sizeof(url))return false;
-    http_output out={0};
-    const esp_http_client_config_t cfg={
-        .url=url,.cert_pem=(const char *)tls_roots_pem_start,
-        .event_handler=receive_http,.user_data=&out,
-        .timeout_ms=11000,.buffer_size=2048,.buffer_size_tx=1024,.disable_auto_redirect=true,
-    };
-    esp_http_client_handle_t http=esp_http_client_init(&cfg);
-    if(!http)return false;
-    char auth[75];snprintf(auth,sizeof(auth),"Bearer %s",bridge_token);
-    esp_http_client_set_header(http,"Authorization",auth);
-    esp_http_client_set_header(http,"X-JH2-Bridge-Token",bridge_token);
-    esp_http_client_set_method(http,HTTP_METHOD_GET);
-    const esp_err_t rc=esp_http_client_perform(http);
-    const int status=esp_http_client_get_status_code(http);
-    const bool valid=rc==ESP_OK&&status==200&&!out.exceeded&&
-       out.data&&out.len>=64&&out.len<=16000&&
-       memcmp(out.data,"RIFF",4)==0&&memcmp(out.data+8,"WEBP",4)==0;
-    esp_http_client_cleanup(http);
-    if(valid){*bytes=(uint8_t *)out.data;*length=out.len;return true;}
-    free(out.data);
-    ESP_LOGW(TAG,"Factory preview unavailable id=%u status=%d",
-       (unsigned)effect,status);
-    return false;
-}
 typedef struct {bool requested,busy,available;char version[32],message[170];} ota_discovery_state;
 static ota_discovery_state discovery={.message="No signed update check performed"};
 static portMUX_TYPE discovery_mux=portMUX_INITIALIZER_UNLOCKED;
@@ -930,24 +895,6 @@ static bool stop_image_stream_and_wait(void){
 #define NATIVE_SLOT_READ_ONLY false
 #endif
 static jh2_slot_session native_slot_session={0};
-static char staged_native_sha[65]={0};
-static uint32_t staged_native_cid=0,staged_native_size=0;
-
-static bool slot_write_ram(void *context,const uint8_t *packet,size_t len){
-    (void)context;return jh2_ble_raw_write(JH2_SLOT_UPLOAD_UUID,packet,len,2000);
-}
-static bool slot_reply_ram(void *context,uint16_t opcode,uint8_t id,uint32_t parts,const char **error){
-    return jh2_ble_upload_reply((uint32_t*)context,opcode,id,parts,12000,error);
-}
-static void slot_pace_ram(void *context){(void)context;vTaskDelay(pdMS_TO_TICKS(25));}
-/* Native flash writes need controller processing time; the 25ms unthrottled
- * 1.1.70 transfer received controller final rejection code 251. Keep RAM test
- * uploader unchanged, pace registered files at 120ms plus true 2933 ACKs. */
-static void slot_pace_native(void *context){(void)context;vTaskDelay(pdMS_TO_TICKS(120));}
-static bool slot_progress_native(void *context,uint32_t parts,uint32_t minimum,
-                                 const char **error){
-    return jh2_ble_upload_progress((uint32_t*)context,parts,minimum,15000,error);
-}
 static void handle_command(const cJSON *row,const cJSON *assets){
     char active[MAX_ENDPOINT]={0};effective_endpoint(active);
     cJSON *id=cJSON_GetObjectItemCaseSensitive(row,"id");
@@ -1050,119 +997,21 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         bool started=idle&&bytes&&jh2_asset_stream_start(active,bridge_token,sha,bytes,current,asset_report,borrowed);
         if(!started&&borrowed)sync_http=borrowed;
         append_ack(current,started?"downloaded":"failed",
-           started?"Authenticated Oracle image stream started":
+           started?"Authenticated JH2 image stream started":
                     (!idle?"Previous image stream is still stopping":
-                     "Requested image digest missing from Oracle sync or BLE worker unavailable"),false);
+                     "Requested image digest missing from JH2 sync or BLE worker unavailable"),false);
 
-    }else if(strcmp(action->valuestring,"nativeSlotStage")==0){
-        cJSON *digest=cJSON_GetObjectItemCaseSensitive(payload,"sha256");
-        cJSON *target=cJSON_GetObjectItemCaseSensitive(payload,"cid");
-        const char *sha=cJSON_IsString(digest)?digest->valuestring:NULL;
-        uint32_t cid=cJSON_IsNumber(target)&&target->valuedouble>=1&&
-            target->valuedouble<=4294967295.0?(uint32_t)target->valuedouble:0;
-        uint32_t bytes=0;cJSON *entry=NULL;
-        cJSON_ArrayForEach(entry,assets){
-            cJSON *h=cJSON_GetObjectItemCaseSensitive(entry,"sha256");
-            cJSON *count=cJSON_GetObjectItemCaseSensitive(entry,"bytes");
-            cJSON *assigned=cJSON_GetObjectItemCaseSensitive(entry,"cid");
-            if(sha&&cJSON_IsString(h)&&!strcmp(sha,h->valuestring)&&
-               cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry,"native"))&&
-               cJSON_IsNumber(assigned)&&assigned->valuedouble==(double)cid&&
-               cJSON_IsNumber(count)&&count->valuedouble>=8192&&
-               count->valuedouble<=JH2_NATIVE_LOCAL_LIMIT){
-                bytes=(uint32_t)count->valuedouble;break;
-            }
-        }
-        // No controller erase or BLE upload occurs during staging. Any
-        // failure leaves the existing SmartDawn effect entirely untouched.
-        staged_native_sha[0]=0;staged_native_size=0;staged_native_cid=0;
-        bool ready=sha&&safe_hex64(sha)&&cid&&bytes&&!NATIVE_SLOT_READ_ONLY;
-        if(ready){jh2_native_sequence_stop();ready=stop_image_stream_and_wait();}
-        if(ready)ready=jh2_asset_stage_native(active,bridge_token,sha,bytes,cid);
-        if(ready){
-            memcpy(staged_native_sha,sha,64);staged_native_sha[64]=0;
-            staged_native_size=bytes;staged_native_cid=cid;
-        }
-        append_ack(current,ready?"applied":"failed",
-            ready?"Whole native .eff staged to Nano LittleFS and SHA-256/CID verified; old controller effect unchanged":
-                  "Native local stage rejected: invalid CID, insufficient flash or authenticated download failed",false);
-    }else if(strcmp(action->valuestring,"nativeSlotCommit")==0){
-        cJSON *digest=cJSON_GetObjectItemCaseSensitive(payload,"sha256");
-        cJSON *target=cJSON_GetObjectItemCaseSensitive(payload,"cid");
-        const char *sha=cJSON_IsString(digest)?digest->valuestring:NULL;
-        uint32_t cid=cJSON_IsNumber(target)&&target->valuedouble>=1&&
-            target->valuedouble<=4294967295.0?(uint32_t)target->valuedouble:0;
-        const char *error="No matching verified Nano-local native effect staged";
-        bool ready=sha&&safe_hex64(sha)&&cid&&staged_native_size&&
-                   cid==staged_native_cid&&!strcmp(sha,staged_native_sha)&&
-                   !NATIVE_SLOT_READ_ONLY;
-        if(ready){jh2_native_sequence_stop();ready=stop_image_stream_and_wait();}
-        if(ready)ready=jh2_asset_native_verified(sha,staged_native_size,cid);
-        if(ready){
-            unsigned matches=0;uint16_t slot=0;
-            bool known=jh2_ble_catalog_cid(cid,&matches,&slot);
-            if(known&&matches==0){
-                uint32_t cursor=jh2_ble_notice_cursor();
-                jh2_slot_io io={.context=&cursor,.write=slot_write_ram,
-                               .reply=slot_reply_ram,.pace=slot_pace_native,
-                                .progress=slot_progress_native};
-                ready=jh2_slot_transfer_file(jh2_native_local_path(),cid,(uint8_t)esp_random(),
-                    (uint32_t)(esp_timer_get_time()/1000),known,matches,slot,&io,&error);
-                jh2_ble_target_invalidate();
-            }else{
-                ready=false;error="Fresh complete SmartDawn catalog must show assigned CID empty";
-            }
-        }
-        // One-shot commit. Explicit new stage required before any retry to
-        // prevent accidental repeat writes after an uncertain BLE response.
-        staged_native_sha[0]=0;staged_native_size=0;staged_native_cid=0;
-        native_slot_session.active=false;
-        append_ack(current,ready?"applied":"failed",ready?
-            "Nano sent entire flash-cached native effect over BLE; controller final ACK received; verify catalog twice":
-            (error?error:"Local native upload did not complete"),ready);
-    }else if(strcmp(action->valuestring,"nativeSlotUpload")==0){
-        cJSON *requested=cJSON_GetObjectItemCaseSensitive(payload,"sha256");
-        const char *sha=cJSON_IsString(requested)?requested->valuestring:NULL;
-        uint32_t bytes=0;cJSON *entry=NULL;
-        cJSON_ArrayForEach(entry,assets){
-            cJSON *digest=cJSON_GetObjectItemCaseSensitive(entry,"sha256");
-            cJSON *count=cJSON_GetObjectItemCaseSensitive(entry,"bytes");
-            if(sha&&cJSON_IsString(digest)&&!strcmp(sha,digest->valuestring)&&
-               cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry,"native"))&&
-               cJSON_IsNumber(count)&&count->valuedouble>=4096&&count->valuedouble<=JH2_NATIVE_RAM_LIMIT){
-                bytes=(uint32_t)count->valuedouble;break;
-            }
-        }
-        const char *error="Native asset missing or cannot fit in volatile RAM";
-        unsigned matches=0;uint16_t slot=0;uint8_t *file=NULL;
-        bool good=bytes&&safe_hex64(sha)&&!NATIVE_SLOT_READ_ONLY;
-        if(good){jh2_native_sequence_stop();good=stop_image_stream_and_wait();}
-        if(good)good=jh2_asset_fetch_ram(active,bridge_token,sha,bytes,&file);
-        if(good){
-            bool known=jh2_ble_target_section(&matches,&slot);
-            uint32_t cursor=jh2_ble_notice_cursor();
-            jh2_slot_io io={.context=&cursor,.write=slot_write_ram,.reply=slot_reply_ram,.pace=slot_pace_ram};
-            good=jh2_slot_transfer(file,bytes,(uint8_t)esp_random(),
-                (uint32_t)(esp_timer_get_time()/1000),known,matches,slot,&io,&error);
-            jh2_ble_target_invalidate();
-        }
-        free(file);native_slot_session.active=false;
-        append_ack(current,good?"applied":"failed",good?
-            "Controller completed continuous native RAM upload; catalog verification required":
-            (error?error:"Native RAM upload failed"),good);
+    }else if(strcmp(action->valuestring,"nativeSlotStage")==0||
+             strcmp(action->valuestring,"nativeSlotCommit")==0||
+             strcmp(action->valuestring,"nativeSlotUpload")==0||
+             strcmp(action->valuestring,"nativeSlotWrite")==0){
+        append_ack(current,"failed","Native controller effect uploads retired; use JH2 cached animation playback",false);
     }else if(strcmp(action->valuestring,"eufyBleScan")==0||strcmp(action->valuestring,"eufyBle")==0){
         append_ack(current,"failed","Nano curtain-only firmware: Eufy BLE unavailable",false);
     }else if(strcmp(action->valuestring,"status")==0||strcmp(action->valuestring,"nanoInfo")==0){
-        append_ack(current,"applied","Native ESP-IDF connected to Oracle",false);
+        append_ack(current,"applied","Native ESP-IDF connected to JH2",false);
     }else if(strcmp(action->valuestring,"curtainReboot")==0){
-        // Typed operation, never passed through the raw native-slot validator.
-        // Only restart the SmartDawn controller; no reset or settings erase.
-        jh2_native_sequence_stop();
-        bool idle=stop_image_stream_and_wait();
-        bool sent=idle&&jh2_native_curtain_reboot();
-        append_ack(current,sent?"applied":"failed",
-            sent?"SmartDawn reboot command transmitted; await Bluetooth reconnect":
-                 "SmartDawn reboot not acknowledged; no blind retry",sent);
+        append_ack(current,"failed","Curtain power-cycle retired; only Nano restart is supported",false);
     }else if(strcmp(action->valuestring,"nanoReboot")==0){
         // Select no new partition and retain all NVS/LittleFS settings.
         // Restart only after this command receipt has reached the server.
@@ -1270,7 +1119,7 @@ static void handle_command(const cJSON *row,const cJSON *assets){
             idle?"Native sequence and image stream fully stopped":
                  "Native sequence stopped, but image stream is still stopping",false);
     }else if(strcmp(action->valuestring,"nanoResumeOracle")==0){
-        append_ack(current,"applied","Oracle scheduling resumed",false);
+        append_ack(current,"applied","JH2 scheduling resumed",false);
     }else if(strcmp(action->valuestring,"rawWrite")==0){
         cJSON *uuid=cJSON_GetObjectItemCaseSensitive(payload,"uuid");
         cJSON *data=cJSON_GetObjectItemCaseSensitive(payload,"data");
@@ -1303,7 +1152,9 @@ static void handle_command(const cJSON *row,const cJSON *assets){
                         jh2_ble_target_section(&matches,&slot);
                 }
                 jh2_slot_session next=native_slot_session;
-                if(jh2_slot_validate(&next,uuid->valuestring,bytes,n,
+                if(decoded_op==2909||decoded_op==2626||decoded_op==2599||strcmp(uuid->valuestring,JH2_SLOT_UPLOAD_UUID)==0){
+                    error="Retired native storage or curtain power-cycle command";
+                }else if(jh2_slot_validate(&next,uuid->valuestring,bytes,n,
                     (uint32_t)(esp_timer_get_time()/1000),known,matches,slot,
                     NATIVE_SLOT_READ_ONLY,&error)){
                     const uint16_t op=jh2_slot_command_opcode(bytes,n);
@@ -1321,40 +1172,6 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         }
         append_ack(current,delivered?"applied":"failed",
             delivered?"Validated native packet acknowledged by GATT":error,delivered);
-    }else if(strcmp(action->valuestring,"nativeSlotWrite")==0){
-        cJSON *packets=cJSON_GetObjectItemCaseSensitive(payload,"packets");
-        int count=cJSON_IsArray(packets)?cJSON_GetArraySize(packets):0;
-        bool valid=count>=1&&count<=8;
-        const char *error="Native slot batch requires 1..8 packets";
-        jh2_slot_session next=native_slot_session;
-        uint8_t bytes[508];size_t n=0;
-        // Validate the entire batch before transmitting its first packet.
-        for(int i=0;valid&&i<count;i++){
-            cJSON *item=cJSON_GetArrayItem(packets,i);
-            valid=cJSON_IsString(item)&&mbedtls_base64_decode(bytes,sizeof(bytes),&n,
-                (const unsigned char*)item->valuestring,strlen(item->valuestring))==0;
-            if(!valid){error="Invalid native slot packet encoding";break;}
-            if(n<9||((unsigned)bytes[5]*256+bytes[6])==((unsigned)bytes[1]*256+bytes[2])){
-                valid=false;error="UploadRequest must be acknowledged before file-data batches";break;
-            }
-            valid=jh2_slot_validate(&next,JH2_SLOT_UPLOAD_UUID,bytes,n,
-                (uint32_t)(esp_timer_get_time()/1000),false,0,0,NATIVE_SLOT_READ_ONLY,&error);
-        }
-        int sent=0;
-        for(int i=0;valid&&i<count;i++){
-            cJSON *item=cJSON_GetArrayItem(packets,i);
-            if(mbedtls_base64_decode(bytes,sizeof(bytes),&n,(const unsigned char*)item->valuestring,
-               strlen(item->valuestring))!=0||!jh2_ble_raw_write(JH2_SLOT_UPLOAD_UUID,bytes,n,12000)){
-                valid=false;error="Native slot batch GATT write failed; do not replay the batch";break;
-            }
-            ++sent;vTaskDelay(pdMS_TO_TICKS(25));
-        }
-        if(valid){native_slot_session=next;if(!next.active)jh2_ble_target_invalidate();}
-        else if(sent)native_slot_session.active=false;
-        char message[160];
-        if(valid)snprintf(message,sizeof(message),"Native slot batch: %d GATT packets acknowledged",sent);
-        else snprintf(message,sizeof(message),"%s (%d packets transmitted)",error?error:"Native slot rejected",sent);
-        append_ack(current,valid?"applied":"failed",message,valid);
     }else{
         append_ack(current,"failed","Native migration not yet accepted for display or upload commands",false);
     }
@@ -1590,7 +1407,7 @@ void jh2_bridge_start(void){
     jh2_load_auto_ota();
     if(!ack_lock)ack_lock=xSemaphoreCreateMutex();
     if(!ack_lock){bridge_start_requested=false;return;}
-    if(xTaskCreate(oracle_task,"jh2-idf-oracle",12288,NULL,4,NULL)!=pdPASS){
+    if(xTaskCreate(oracle_task,"jh2-server-bridge",10240,NULL,4,NULL)!=pdPASS){
         bridge_start_requested=false;
         ESP_LOGE(TAG,"Unable to start native Oracle task");
     }
@@ -1606,13 +1423,13 @@ static void oracle_link_task(void *ctx){
     if(!group || !(xEventGroupGetBits(group)&WIFI_READY)){
         oracle_link_status="Connect to home Wi-Fi first; setup AP remains available.";
     }else if(!load_saved_settings()){
-        oracle_link_status="No valid bridge token saved. Use the signed-in Oracle pairing page.";
+        oracle_link_status="No valid bridge token saved. Use the signed-in JH2 pairing page.";
     }else{
-        oracle_link_status="Starting authenticated sync against the signed Oracle endpoint...";
+        oracle_link_status="Starting authenticated sync against the signed JH2 endpoint...";
         jh2_bridge_start();
         success=bridge_active||bridge_start_requested;
         if(!success)
-            oracle_link_status="Oracle sync task could not start; check Nano status.";
+            oracle_link_status="JH2 sync task could not start; check Nano status.";
     }
     if(!success)oracle_link_verified=false;
     oracle_link_busy=false;
@@ -1621,7 +1438,7 @@ static void oracle_link_task(void *ctx){
 bool jh2_bridge_autolink_request(void){
     if(oracle_link_busy)return false;
     oracle_link_busy=true;
-    oracle_link_status="Preparing encrypted Oracle verification...";
+    oracle_link_status="Preparing encrypted JH2 verification...";
     if(xTaskCreate(oracle_link_task,"jh2-oracle-link",10240,NULL,3,NULL)!=pdPASS){
         oracle_link_busy=false;
         oracle_link_status="Cannot allocate Oracle link task. Wi-Fi remains available.";

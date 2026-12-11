@@ -387,8 +387,8 @@ bool jh2_ble_target_slot_seen(uint16_t slot){
 static const char *WRITE_UUID_TEXT="01020074-1972-1925-3022-077119514e44";
 static const char *HEART_UUID_TEXT="02020074-1972-1925-3022-077119514e44";
 static const char *UPLOAD_UUID_TEXT="27923001-2072-1925-3022-077119514e44";
-#define NOTICE_RING_SIZE 48
-#define CATALOG_RX_QUEUE_DEPTH 24
+#define NOTICE_RING_SIZE 32
+#define CATALOG_RX_QUEUE_DEPTH 12
 typedef struct{uint32_t id;uint16_t len;uint32_t received_ms;uint8_t b[520];} gatt_notice;
 static gatt_notice notices[NOTICE_RING_SIZE];
 // The NimBLE GAP callback must never parse protobuf or log a 400-byte

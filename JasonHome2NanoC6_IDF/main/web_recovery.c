@@ -64,319 +64,30 @@ static volatile int64_t sta_ip_since_us=0;
 static bool sntp_started=false,mdns_started=false;
 
 static const char *HOME_HTML=
-"<!doctype html>\n"
-"<html lang=\"en\"><head><meta charset=\"UTF-8\">\n"
-"<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
-"<title>Jason Home 2 Nano</title>\n"
-"<style>\n"
-":root{color-scheme:dark}*{box-sizing:border-box}\n"
-"body{font:16px system-ui,-apple-system,sans-serif;max-width:500px;margin:28px auto;padding:0 16px;background:#091624;color:#eef6ff}\n"
-"h1{font-size:1.65rem;margin-bottom:4px}h2{font-size:1.12rem;margin:0 0 15px}\n"
-"p{line-height:1.45}.muted{color:#b9cbdc}.panel{background:#14273b;border:1px solid #35506a;border-radius:16px;padding:20px;margin:16px 0}\n"
-".status{display:flex;justify-content:space-between;gap:12px;margin:12px 0}.status strong{text-align:right}\n"
-".good{color:#7be4b6}.bad{color:#ffbaac}\n"
-".actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}\n"
-"button,a.action{border:1px solid #48718a;border-radius:12px;padding:14px 10px;background:#1d4d65;color:white;font:inherit;text-align:center;text-decoration:none;cursor:pointer}\n"
-"button:disabled{opacity:.45;cursor:not-allowed}\n"
-"button.primary{background:#0d756b;border-color:#0c8d80}\n"
-"a.action{display:block;margin-top:10px}#bleResult,#result,#updateResult{min-height:23px;font-size:.91rem}\n"
-"</style></head><body>\n"
-"<h1>Jason Home 2</h1><p class=\"muted\">SmartDawn curtain controller</p>\n"
-"<a class=\"action\" href=\"/status\">View Nano Live Status</a><a class=\"action\" href=\"/settings/bluetooth\">Bluetooth · Full Scan / Remembered Reconnect</a><a class=\"action\" id=\"serverWebControl\" href=\"https://jasonhome.31.132.62.56.sslip.io/jason-home-2/\">Open Jason Home 2</a><p class=\"muted\"><small>Contabo manages animations, shows, and schedules. This local page controls the curtain.</small></p>\n"
-"<section class=\"panel\"><h2>Controller</h2>\n"
-"<div class=\"status\"><span>Firmware</span><strong id=\"version\">Checking...</strong></div>\n"
-"<div class=\"status\"><span>Bluetooth</span><strong id=\"ble\">Checking...</strong></div><div class=\"status\"><span>Contabo link</span><strong id=\"serverLink\">Checking...</strong></div><div class=\"status\"><span>Curtain power</span><strong id=\"physicalPower\">Unknown</strong></div>\n"
-"<div class=\"actions\"><button id=\"bleConnect\" class=\"primary\" onclick=\"bluetooth('connect')\" disabled>Connect Bluetooth</button>\n"
-"<button id=\"bleDisconnect\" onclick=\"bluetooth('disconnect')\" disabled>Disconnect Bluetooth</button></div>\n"
-"<p id=\"bleResult\" class=\"muted\" role=\"status\"></p>\n"
-"</section>\n"
-"<section class=\"panel\"><h2>Curtain power</h2>\n"
-"<div class=\"actions\"><button id=\"on\" class=\"primary\" onclick=\"power('powerOn')\" disabled>ON</button>\n"
-"<button id=\"off\" onclick=\"power('powerOff')\" disabled>OFF</button></div>\n"
-"<button id=\"curtainRebootMain\" onclick=\"curtainReboot()\" disabled>Curtain Reboot</button>\n"
-"<p id=\"curtainRebootMessage\" class=\"muted\" role=\"status\"></p>\n"
-"<p id=\"result\" class=\"muted\" role=\"status\"></p></section>\n"
-"<section class=\"panel\"><h2>Firmware updates</h2>\n"
-"<div class=\"actions\"><button id=\"check\" onclick=\"checkUpdate()\">Check OTA</button>\n"
-"<button id=\"install\" class=\"primary\" onclick=\"installUpdate()\" disabled>Install OTA</button></div>\n"
-"<label><input type='checkbox' id='autoUpdate' onchange='setAutoUpdate(this.checked)'> Enable automatic signed updates</label>\n"
-"<button onclick='rebootNano()'>Reboot Nano</button><p id='nanoRebootMessage' role='status'></p>\n"
-"<a class=\"action\" href=\"/firmware\">Firmware recovery &amp; diagnostics</a>\n"
-"<p id=\"updateResult\" class=\"muted\" role=\"status\">Check for updates downloads verified firmware to the inactive slot.</p><p id=\"otaProgress\" class=\"muted\">No signed download in progress.</p>\n"
-"<details class='panel'><summary>Recovery / rollback to 1.1.67</summary><p class='muted'>Download the verified 1.1.67 runtime BIN before updating. To roll back, open firmware recovery, start the manual uploader, and upload the saved BIN. Wi-Fi and pairing settings are preserved. This is not instant A/B rollback.</p><a class='action' href='https://github.com/jlc3718-source/CETELUMA_NanoC6_WiFi_BLE_Bridge2/releases/download/jason-home-2-nanoc6-v1.1.67/jh2-runtime-1.1.67.bin' target='_blank' rel='noopener noreferrer'>Download verified 1.1.67 backup</a><a class='action' href='/firmware'>Open Nano firmware recovery</a></details></section>\n"
+"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Jason Home 2 Nano</title><style>\n"
+"*{box-sizing:border-box}body{font:15px system-ui,sans-serif;background:#101820;color:#fff;margin:0 auto;padding:18px;max-width:570px}header{display:flex;align-items:center;gap:12px;margin-bottom:20px}h1{font-size:23px;margin:0}h2{font-size:14px;color:#67dcd0;letter-spacing:.08em;margin:0 0 14px}p{margin:8px 0}.muted,small{color:#98aab9}section{background:#1c2934;border-radius:13px;padding:16px;margin:14px 0}label{display:block;margin:8px 0}.row{display:flex;justify-content:space-between;gap:8px;align-items:center;margin:11px 0}.good{color:#70dca1}.bad{color:#efbd7c}.pill{margin-left:auto;padding:6px 10px;background:#245344;border-radius:20px;color:#b0f4d2;font-size:12px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}button,.btn{font:inherit;color:#b6e5e0;border:1px solid #526773;border-radius:8px;background:transparent;padding:11px;text-align:center;display:block;width:100%;text-decoration:none;cursor:pointer}.primary{background:#16796e;color:#fff;border:0;font-weight:650}.warn{color:#efbd7c;border-color:#805c36}button:disabled{opacity:.4;cursor:default}input:not([type=checkbox]),select{font:inherit;width:100%;padding:10px;background:#101820;border:1px solid #526773;border-radius:7px;color:white;margin:5px 0}input[type=checkbox]{accent-color:#218e70;width:20px;height:20px}hr{border:0;border-top:1px solid #344653;margin:14px 0}.metric{font-size:27px;font-weight:650;margin:3px 0}.wide{grid-column:1/-1}details{margin:10px 0}summary{cursor:pointer;color:#b6e5e0}#message{white-space:pre-wrap;overflow-wrap:anywhere}footer{text-align:center;color:#98aab9;font-size:12px}\n"
+"</style></head><body><header><div style=\"font-size:30px;color:#67dcd0\">&#9638;</div><div><h1>JASON HOME 2</h1><small>Nano C6 &middot; Configuration</small></div><span class=\"pill\" id=\"online\">Checking</span></header>\n"
+"<section><h2>CONNECTIONS</h2><div class=\"row\"><span>Wi-Fi</span><b id=\"wifi\">Checking</b></div><div class=\"row\"><span>JH2 &middot; Contabo</span><b id=\"server\">Checking</b></div><div class=\"row\"><span>SmartDawn curtain</span><b id=\"ble\">Checking</b></div><hr><div class=\"grid\"><button onclick=\"openPanel('wifiSetup')\">Wi-Fi setup</button><button onclick=\"openPanel('serverSetup')\">Server setup</button><button class=\"wide\" onclick=\"act('/api/ble/reconnect-last')\">Reconnect Bluetooth</button></div>\n"
+"<details id=\"wifiSetup\"><summary>Wi-Fi configuration</summary><p class=\"muted\" id=\"network\"></p><form method=\"POST\" action=\"/setup\"><label>Home Wi-Fi name<input name=\"ssid\" maxlength=\"32\" required></label><label>Password<input name=\"password\" type=\"password\" maxlength=\"63\" autocomplete=\"new-password\"></label><input type=\"hidden\" name=\"oracleEndpoint\" value=\"\"><input type=\"hidden\" name=\"oracleBridgeId\" value=\"\"><input type=\"hidden\" name=\"oracleBridgeToken\" value=\"\"><button class=\"primary\">Save Wi-Fi &amp; restart</button></form></details>\n"
+"<details id=\"serverSetup\"><summary>Server configuration</summary><button onclick=\"act('/api/server/autolink')\">Connect automatically</button><form method=\"POST\" action=\"/settings/server\"><input type=\"hidden\" name=\"ssid\" value=\"\"><input type=\"hidden\" name=\"password\" value=\"\"><label>JH2 HTTPS base URL<input name=\"oracleEndpoint\" maxlength=\"175\" placeholder=\"https://server/jason-home-2\"></label><label>Bridge ID<input name=\"oracleBridgeId\" maxlength=\"63\"></label><label>Bridge token<input type=\"password\" name=\"oracleBridgeToken\" maxlength=\"64\" autocomplete=\"off\"></label><small>Blank fields retain existing settings. Saved secrets are never displayed.</small><button class=\"primary\">Save server &amp; restart</button></form></details>\n"
+"<details id=\"btSetup\"><summary>Bluetooth setup</summary><button onclick=\"act('/api/ble/scan')\">Scan for controllers</button><label>Select controller<select id=\"controllers\"><option value=\"\">No devices reported</option></select></label><button onclick=\"selectController()\">Connect selected controller</button></details></section>\n"
+"<section><h2>SYSTEM HEALTH</h2><div class=\"grid\"><div><small>Free RAM</small><div class=\"metric\" id=\"free\">--</div></div><div><small>Minimum RAM</small><div class=\"metric\" id=\"minimum\">--</div></div></div><hr><div class=\"row\"><span class=\"muted\">Crash resets</span><b id=\"crashes\">--</b></div><div class=\"row\"><span class=\"muted\">System warnings</span><b id=\"warnings\">Checking</b></div><div class=\"row\"><span class=\"muted\">Uptime</span><span id=\"uptime\">--</span></div><div class=\"row\"><span class=\"muted\">Animation cache available</span><span id=\"cache\">--</span></div></section>\n"
+"<section><h2>FIRMWARE</h2><div class=\"row\"><span>Installed version</span><b id=\"version\">--</b></div><label class=\"row\"><span class=\"muted\">Automatic updates</span><input type=\"checkbox\" id=\"auto\" onchange=\"setAuto()\"></label><div class=\"row\"><span class=\"muted\">Check interval</span><span>30 minutes (when idle)</span></div><button class=\"primary\" id=\"check\" onclick=\"checkUpdate()\">Check for firmware update</button><p class=\"muted\" id=\"ota\">Checking status...</p><button id=\"install\" disabled onclick=\"installUpdate()\">Install verified update</button></section>\n"
+"<section><h2>MAINTENANCE</h2><button onclick=\"if(confirm('Reboot Nano? Settings are retained.'))act('/api/nano/reboot')\">Reboot Nano</button><p></p><button class=\"warn\" onclick=\"if(confirm('Enter independent factory recovery? The Nano will reboot.'))act('/firmware/recovery')\">Firmware recovery</button><p id=\"message\" role=\"status\" class=\"muted\"></p></section><a class=\"btn primary\" id=\"home\" href=\"/\">Open Jason Home 2 &#8599;</a><footer><p>Local configuration &middot; Curtain bridge</p></footer>\n"
 "<script>\n"
-"const $=id=>document.getElementById(id);\n"
-"let nanoStatusRefreshing=false;\n"
-"let autoPreferenceSaving=false;\n"
-"async function refresh(){\n"
-"  if(nanoStatusRefreshing)return;\n"
-"  nanoStatusRefreshing=true;\n"
-"  try{\n"
-"    const r=await fetch('/api/status',{cache:'no-store'});\n"
-"    if(!r.ok)throw Error('Controller status unavailable');\n"
-"    const d=await r.json(),c=d.curtain||{},connected=!!c.connected;\n"
-"    if(!autoPreferenceSaving)$('autoUpdate').checked=d.signedAutoUpdate===true;\n"
-"    if(d.serverWebUrl && d.serverWebUrl.startsWith('https://'))\n"
-"       $('serverWebControl').href=d.serverWebUrl;\n"
-"    $('version').textContent=d.version||'Unknown';\n"
-"    $('serverLink').textContent=d.serverConnected?'Connected':'Not connected';$('serverLink').className=d.serverConnected?'good':'bad';\n"
-"    const p=d.controllerPower||{};const fresh=connected&&typeof p.on==='boolean'&&Number.isFinite(p.ageMs)&&p.ageMs<90000;$('physicalPower').textContent=fresh?(p.on?'ON':'OFF'):'Unknown / last report stale';\n"
-"    const paused=c.nativeReconnectPaused===true;\n"
-"    $('ble').textContent=connected?'Connected':paused?'Disconnected (paused)':'Disconnected / searching';\n"
-"    $('ble').className=connected?'good':'bad';\n"
-"    $('bleConnect').disabled=connected;\n"
-"    $('bleDisconnect').disabled=paused;\n"
-"    $('curtainRebootMain').disabled=!connected;\n"
-"    $('on').disabled=$('off').disabled=!connected;\n"
-"  }catch(e){\n"
-"    $('version').textContent='Unavailable';\n"
-"    $('serverLink').textContent='Unavailable';$('serverLink').className='bad';$('physicalPower').textContent='Unknown';\n"
-"    $('ble').textContent='Disconnected';\n"
-"    $('ble').className='bad';\n"
-"    $('bleConnect').disabled=$('bleDisconnect').disabled=true;\n"
-"    $('on').disabled=$('off').disabled=true;\n"
-"    $('curtainRebootMain').disabled=true;\n"
-"  }finally{nanoStatusRefreshing=false;}\n"
-"}\n"
-"async function curtainReboot(){\n"
-" if(!confirm('Reboot the SmartDawn curtain controller? The curtain will briefly disconnect from Bluetooth. The Nano will NOT restart.'))return;\n"
-" const b=$('curtainRebootMain');b.disabled=true;\n"
-" $('curtainRebootMessage').textContent='Sending manufacturer reboot request to SmartDawn...';\n"
-" try{\n"
-"  const r=await fetch('/api/ble/local',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({action:'curtainReboot'})});\n"
-"  const d=await r.json();\n"
-"  if(!r.ok||!d.ok||!d.gattAccepted)throw Error(d.message||'Bluetooth reboot request failed');\n"
-"  $('curtainRebootMessage').textContent='SmartDawn reboot command accepted by GATT. Reconnection may take a moment; actual reboot not yet verified.';\n"
-" }catch(e){$('curtainRebootMessage').textContent=e.message;}\n"
-" await refresh();\n"
-"}\n"
-"async function bluetooth(action){\n"
-"  $('bleConnect').disabled=$('bleDisconnect').disabled=true;\n"
-"  $('bleResult').textContent=action==='connect'?'Looking for saved SmartDawn controller...':'Disconnecting Bluetooth...';\n"
-"  try{\n"
-"    const r=await fetch('/api/ble/'+action,{method:'POST'});\n"
-"    const d=await r.json();\n"
-"    if(!r.ok||!d.ok)throw Error(d.message||'Bluetooth request rejected');\n"
-"    $('bleResult').textContent=d.message||'Request accepted; checking Bluetooth status';\n"
-"  }catch(e){$('bleResult').textContent=e.message;}\n"
-"  await refresh();\n"
-"}\n"
-"async function power(action){\n"
-"  $('on').disabled=$('off').disabled=true;\n"
-"  $('result').textContent='Sending command...';\n"
-"  try{\n"
-"    const r=await fetch('/api/ble/local',{method:'POST',\n"
-"      headers:{'Content-Type':'application/x-www-form-urlencoded'},\n"
-"      body:new URLSearchParams({action})});\n"
-"    const d=await r.json();\n"
-"    if(!r.ok||!d.ok||!d.gattAccepted)throw Error(d.message||'Controller did not accept command');\n"
-"    $('result').textContent=action==='powerOn'?'ON command accepted':'OFF command accepted';\n"
-"  }catch(e){$('result').textContent=e.message}\n"
-"  await refresh();\n"
-"}\n"
-"async function refreshOta(){\n"
-" try{\n"
-"  const r=await fetch('/api/firmware/stage',{cache:'no-store'}),d=await r.json();\n"
-"  const current=d.downloadedBytes||0;\n  if(d.checking)$('updateResult').textContent='Checking signed firmware...';else if(d.available)$('updateResult').textContent='Signed '+d.availableVersion+' available; download begins when idle.';else if(d.checkMessage)$('updateResult').textContent=d.checkMessage;\n"
-"  $('otaProgress').textContent=d.state==='downloading'?\n"
-"     'Downloading signed firmware: '+(current/1024).toFixed(0)+' KB received':\n"
-"     d.state==='ready'?'Verified '+d.version+' downloaded to inactive slot. Ready to install.':\n"
-"     d.state==='failed'?'Download failed: '+(d.message||'Unknown error'):\n"
-"     d.state==='installing'?'Verified image selected; restarting...':'No download in progress.';\n"
-"  $('install').disabled=d.installReady!==true;\n"
-"  if(d.installReady)$('install').textContent='Install '+d.version;\n"
-" }catch(e){$('otaProgress').textContent='OTA status unavailable: '+e.message}\n"
-"}\n"
-"async function rebootNano(){if(!confirm('Reboot the Nano now? Wi-Fi and settings are preserved.'))return;const o=document.getElementById('nanoRebootMessage');try{const r=await fetch('/api/nano/reboot',{method:'POST'}),d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Reboot failed');o.textContent=d.message;}catch(e){o.textContent=e.message;}}\n"
-"async function checkUpdate(){\n"
-" $('install').disabled=true;$('updateResult').textContent='Contacting signed firmware feed...';\n"
-" try{\n"
-"  const r=await fetch('/api/firmware/check',{cache:'no-store'}),d=await r.json();\n"
-"  if(!r.ok||!d.ok)throw Error(d.message||'Check request failed');\n"
-"  $('updateResult').textContent='Checking signed firmware now...';\n"
-" }catch(e){$('updateResult').textContent=e.message}\n"
-" await refreshOta();\n"
-"}\n"
-"async function installUpdate(){\n"
-" if($('install').disabled||!confirm('Boot the downloaded, verified A/B firmware? Automatic signed updates will turn ON after this manual install.'))return;\n"
-" $('install').disabled=true;$('updateResult').textContent='Selecting verified firmware for reboot...';\n"
-" try{\n"
-"  const r=await fetch('/api/firmware/install',{method:'POST'}),d=await r.json();\n"
-"  if(!r.ok||!d.ok)throw Error(d.message||'Install request failed');\n"
-"  $('updateResult').textContent='Verified firmware selected; rebooting. Automatic signed OTA preference saved.';\n"
-" }catch(e){$('updateResult').textContent=e.message;await refreshOta()}\n"
-"}\n"
-"\n"
-"async function setAutoUpdate(enabled){\n"
-" if(autoPreferenceSaving)return;\n"
-" autoPreferenceSaving=true;\n"
-" const control=$('autoUpdate');\n"
-" control.disabled=true;\n"
-" $('updateResult').textContent='Saving signed OTA preference...';\n"
-" try{\n"
-"  const r=await fetch('/api/firmware/auto',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'enabled='+(enabled?1:0)});\n"
-"  const d=await r.json();\n"
-"  if(!r.ok||!d.ok||d.enabled!==enabled)throw Error(d.message||'Preference save or confirmation failed');\n"
-"  const verify=await fetch('/api/status',{cache:'no-store'}),confirmed=await verify.json();\n"
-"  if(!verify.ok||confirmed.signedAutoUpdate!==enabled)throw Error('NVS setting not yet confirmed; retry');\n"
-"  control.checked=enabled;\n"
-"  $('updateResult').textContent=enabled?'Automatic signed OTA enabled and saved':'Automatic signed OTA disabled and saved';\n"
-" }catch(e){\n"
-"  $('updateResult').textContent='Setting was not saved: '+e.message;\n"
-" }finally{\n"
-"  autoPreferenceSaving=false;control.disabled=false;\n"
-"  await refresh();\n"
-" }\n"
-"}\n"
-"refresh();refreshOta();setInterval(refresh,3500);setInterval(refreshOta,2500);\n"
-"</script></body></html>\n"
-"\n"
-"\n";
-
-// Independent local Nano diagnostic UI; never passes through Oracle.
-static const char *STATUS_HTML =
-"<!doctype html>\n"
-"<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
-"<title>Nano C6 - Direct Curtain Status</title>\n"
-"<style>\n"
-":root{color-scheme:dark}*{box-sizing:border-box}body{font:16px system-ui,-apple-system,sans-serif;background:#091624;color:#eef6ff;margin:0 auto;padding:20px;max-width:660px}\n"
-"h1{font-size:1.55rem;margin:0 0 5px}h2{font-size:1rem;margin:0 0 12px;color:#bfd3e8}\n"
-"p{line-height:1.5}.muted{color:#afc3d8}.panel{background:#14273b;border:1px solid #34506d;border-radius:16px;padding:18px;margin:14px 0}\n"
-".big{font-size:1.8rem;font-weight:700}.row{display:flex;justify-content:space-between;gap:12px;margin:10px 0}.row strong{text-align:right;overflow-wrap:anywhere}\n"
-".good{color:#7be4b6}.bad{color:#ffb2a6}.warn{color:#e4c489}\n"
-"a{color:#7be4b6}small{color:#bdcbd9}code{font-size:.85rem}button{font:inherit;border:1px solid #4b7a91;border-radius:10px;padding:10px 15px;background:#1b4761;color:white;cursor:pointer}\n"
-"</style></head><body>\n"
-"<h1>Nano C6 - Live Curtain Status</h1>\n"
-"<p class=\"muted\">Direct Nano Wi-Fi to Bluetooth data. This page reads direct Nano and Bluetooth status without contacting the server.</p>\n"
-"<div class=\"panel\"><h2>Actual power report</h2><div id=\"power\" class=\"big warn\">Checking...</div>\n"
-"<div id=\"powerDetail\" class=\"muted\">Waiting for controller data</div></div>\n"
-"<div class=\"panel\"><h2>What the curtain is displaying</h2><div id=\"effect\" class=\"big\">Checking...</div>\n"
-"<p id=\"effectDetail\" class=\"muted\"></p><div class=\"row\"><span>Last identified</span><strong id=\"lastEffect\">Unknown</strong></div></div>\n"
-"<div class=\"panel\"><h2>Bluetooth diagnostics</h2>\n"
-"<div class=\"row\"><span>Connection</span><strong id=\"ble\">Checking...</strong></div>\n"
-"<div class=\"row\"><span>Firmware</span><strong id=\"firmware\">...</strong></div>\n"
-"<div class=\"row\"><span>Power opcode 2103 received</span><strong id=\"rx2103\">...</strong></div>\n"
-"<div class=\"row\"><span>Power opcode 2105 received</span><strong id=\"rx2105\">...</strong></div>\n"
-"<div class=\"row\"><span>Playback opcode 2630 received</span><strong id=\"rx2630\">...</strong></div>\n"
-"<div class=\"row\"><span>Other notifications received</span><strong id=\"total\">...</strong></div>\n"
-"<div class=\"row\"><span>Notification drops</span><strong id=\"drops\">...</strong></div>\n"
-"<div class=\"row\"><span>Last checked</span><strong id=\"checked\">...</strong></div></div>\n"
-"<p><button type=\"button\" onclick=\"refresh()\">Refresh now</button> &nbsp; <a href=\"/settings/nano\">Nano controls</a> &nbsp; <a href=\"/api/status\">Raw JSON</a></p>\n"
-"<p class=\"muted\"><small>Auto-refreshes every 3 seconds. Counts apply to the current Nano Bluetooth session. UNKNOWN means there is no fresh controller confirmation; it does not mean OFF. This page is available on the local Wi-Fi network only if the router keeps Nano port 80 private.</small></p>\n"
-"<script>\n"
-"'use strict';\n"
-"const el=id=>document.getElementById(id);\n"
-"const set=(id,value)=>{el(id).textContent=String(value)};\n"
-"const age=value=>Number.isFinite(Number(value))&&Number(value)>=0?Math.round(Number(value)/1000)+'s ago':'age unknown';\n"
-"function labelEffect(p){\n"
-" if(!p||p.state==='unknown')return 'Not reported';\n"
-" const kind=p.mode||'Effect',title=p.title||'';\n"
-" const slot=Number.isInteger(p.slot)?'slot '+p.slot:'';\n"
-" const cid=Number.isInteger(p.cid)?'CID '+p.cid:'';\n"
-" return [title||kind,slot,cid].filter(Boolean).join(' / ');\n"
-"}\n"
-"let busy=false;\n"
-"async function refresh(){\n"
-" if(busy)return;busy=true;\n"
-" try{\n"
-"  const res=await fetch('/api/status',{cache:'no-store'});\n"
-"  if(!res.ok)throw Error('HTTP '+res.status);\n"
-"  const d=await res.json(),c=d.curtain||{},p=d.controllerPower||{},x=d.controllerPlayback||{},last=d.controllerLastIdentified||{};\n"
-"  const connected=c.connected===true;\n"
-"  set('firmware',d.version||'Unknown');set('ble',connected?'Connected':c.nativeReconnectPaused?'Disconnected (paused)':'Disconnected / searching');\n"
-"  el('ble').className=connected?'good':'bad';\n"
-"  const seconds=Number(p.ageMs);\n"
-"  const fresh=connected&&typeof p.on==='boolean'&&Number.isFinite(seconds)&&seconds>=0&&seconds<=60000&&[2103,2105].includes(Number(p.opcode));\n"
-"  set('power',fresh?(p.on?'ON - CONFIRMED':'OFF - CONFIRMED'):'UNKNOWN / STALE');\n"
-"  el('power').className='big '+(fresh?'good':'warn');\n"
-"  set('powerDetail',typeof p.on==='boolean'?'Last real report: '+(p.on?'ON':'OFF')+', opcode '+p.opcode+', '+age(p.ageMs)+(fresh?'':' (not current)'):'No 2103/2105 power report received in this session');\n"
-"  const current=connected&&x.state==='current'&&Number(x.ageMs)<=30000;\n"
-"  set('effect',current?labelEffect(x):'Current display not verified');\n"
-"  set('effectDetail',x.noticeId?'Last playback notification: '+age(x.ageMs)+', type '+(x.type?? 'unknown')+(current?' (recent)':' (stale)'):'No playback notification yet');\n"
-"  set('lastEffect',last.noticeId?labelEffect(last)+' ('+age(last.ageMs)+')':'Unknown');\n"
-"  set('rx2103',c.nativeRawPower2103Seen?? 'N/A');set('rx2105',c.nativeRawPower2105Seen?? 'N/A');\n"
-"  set('rx2630',c.nativeRawPlayback2630Seen?? 'N/A');\n"
-"  set('total',c.nativeNotificationsSeen?? 'N/A');set('drops',c.nativeNoticeDrops?? 'N/A');\n"
-"  set('checked',new Date().toLocaleTimeString());\n"
-" }catch(e){set('power','NANO NOT REACHABLE');el('power').className='big bad';set('powerDetail',String(e.message||e));set('ble','Unavailable');set('checked',new Date().toLocaleTimeString())}\n"
-" finally{busy=false}\n"
-"}\n"
-"refresh();setInterval(refresh,3000);\n"
-"</script></body></html>\n"
-;
-
-static const char *BLE_HTML=
-"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Nano Bluetooth - Jason Home 2</title><style>body{font:16px system-ui;background:#081321;color:#eff8ff;max-width:700px;margin:0 auto;padding:20px}section{background:#14273b;border:1px solid #375874;padding:18px;margin:12px 0;border-radius:14px}button{padding:11px;background:#16776f;color:#fff;border:1px solid #6ad4c3;border-radius:9px;font:inherit;cursor:pointer;margin:3px}button:disabled{opacity:.4}a{color:#78dfc7}.device{padding:12px 0;border-bottom:1px solid #446579;display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap}.muted{color:#b3c6d9}code{font-size:.86rem}</style></head><body><h1>Bluetooth · SmartDawn</h1><p>Scan for nearby devices, select a controller, and keep it as your remembered connection. A disconnect will reconnect to the same selection unless you press Disconnect.</p><section><h2>Connection</h2><div id=\"current\" class=\"muted\">Loading Bluetooth status...</div><p><button id=\"reconnect\" onclick=\"act('reconnect-last')\">Reconnect Last Device</button><button id=\"scan\" onclick=\"act('scan')\">Full Scan · 15 seconds</button><button onclick=\"act('disconnect')\">Disconnect / Pause</button></p><div id=\"notice\" role=\"status\"></div></section><section><h2>Nearby Bluetooth devices</h2><div id=\"devices\" class=\"muted\">No scan results yet. Press Full Scan.</div></section><p><a href=\"/settings/nano\">Nano settings</a> · <a href=\"/status\">Diagnostics</a></p><script>\n"
-"let busy=false;\n"
-"async function api(path,options){const r=await fetch(path,options||{cache:'no-store'}),d=await r.json();if(!r.ok||d.ok===false)throw Error(d.message||'Request failed');return d}\n"
-"async function act(name,mac){if(busy)return;busy=true;document.getElementById('notice').textContent=name==='scan'?'Scanning advertisements for 15 seconds...':'Sending '+name+' request...';try{const o={method:'POST'};if(name==='select'){o.headers={'Content-Type':'application/x-www-form-urlencoded'};o.body=new URLSearchParams({mac})}const d=await api('/api/ble/'+name,o);document.getElementById('notice').textContent=d.message||'Request accepted';}catch(e){document.getElementById('notice').textContent=e.message}finally{busy=false;refresh()}}\n"
-"async function refresh(){try{const d=await api('/api/status'),b=d.curtain||{},list=b.nativeDiscoveredDevices||[],selected=b.nativeSelectedControllerMac||'None';document.getElementById('current').textContent=(b.connected?'Connected':'Disconnected')+' · '+(b.nativeBleStackReady?'Bluetooth ready':'Bluetooth starting / waiting for home Wi-Fi')+' · Last selected: '+selected+(b.nativeReconnectPaused?' · Reconnect paused':'')+(b.nativeRetryInSeconds>0?' · Retry in '+b.nativeRetryInSeconds+' seconds':'')+(b.nativeBleFullScanActive?' · Scanning...':'');document.getElementById('reconnect').disabled=!b.nativeRememberedDevice||!b.nativeBleStackReady;document.getElementById('scan').disabled=!b.nativeBleStackReady;const box=document.getElementById('devices');box.replaceChildren();if(!list.length){box.textContent='No nearby devices recorded. Use Full Scan.';return}for(const item of list){const line=document.createElement('div');line.className='device';const desc=document.createElement('div');const title=document.createElement('strong');title.textContent=item.name||'Unnamed Bluetooth device';const subtitle=document.createElement('div');subtitle.className='muted';subtitle.textContent=(item.mac||'')+' · '+String(item.rssi ?? '?')+' dBm'+(item.selected?' · Remembered':'');desc.append(title,subtitle);const btn=document.createElement('button');btn.textContent=item.selected?'Reconnect':'Select & Connect';btn.onclick=()=>act('select',item.mac);line.append(desc,btn);box.append(line)}}catch(e){document.getElementById('current').textContent='Nano unavailable: '+e.message}}\n"
-"refresh();setInterval(refresh,2000);\n"
+"const $=id=>document.getElementById(id);const show=(id,v)=>{$(id).textContent=v};const fmt=n=>typeof n==='number'?(n/1024).toFixed(1)+' KiB':'--';let busy=false,stageBusy=false;\n"
+"function state(id,ok){show(id,ok?'Connected':'Disconnected');$(id).className=ok?'good':'bad'}\n"
+"function openPanel(id){$(id).open=true;$(id).scrollIntoView({block:'nearest'})}\n"
+"async function request(path,method='GET',body){const r=await fetch(path,{method,cache:'no-store',headers:body?{'Content-Type':'application/x-www-form-urlencoded'}:{},body});const d=await r.json();if(!r.ok||d.ok===false)throw Error(d.message||'Request failed');return d}\n"
+"async function act(path,body){try{let d=await request(path,'POST',body);show('message',d.message||'Request accepted');return d}catch(e){show('message',e.message)}}\n"
+"async function refresh(){if(busy||document.hidden)return;busy=true;try{let d=await request('/api/status'),c=d.curtain||{};show('online','Online');state('wifi',d.wifi);state('server',d.serverConnected);state('ble',c.connected);show('network',(d.homeWifiSSID||'Not configured')+' '+(d.homeIp||''));show('version',(d.version||'').split('-')[0]);show('free',fmt(d.freeHeapBytes));show('minimum',fmt(d.minimumFreeHeapBytes));show('crashes',d.consecutiveCrashResets??'--');let warn=[];if(!d.serverConnected)warn.push('Server disconnected');if(!c.connected)warn.push('Bluetooth disconnected');if(d.minimumFreeHeapBytes<8192||d.freeHeapBytes<40000)warn.push('Low RAM');if(d.consecutiveCrashResets>0)warn.push('Crash reset');show('warnings',warn.join('; ')||'None');$('warnings').className=warn.length?'bad':'good';show('uptime',Math.floor((d.runtimeUptimeSeconds||0)/60)+' min');show('cache',fmt(c.nanoLocalCacheAvailableBytes));if(document.activeElement!==$('auto'))$('auto').checked=!!d.signedAutoUpdate;if(d.serverWebUrl&&d.serverWebUrl.startsWith('https://'))$('home').href=d.serverWebUrl;let list=$('controllers');if(document.activeElement!==list&&$('btSetup').open){let old=list.value;list.replaceChildren(new Option('Choose controller',''));for(let x of c.nativeDiscoveredDevices||[])list.add(new Option((x.name||'Controller')+' '+x.mac,x.mac));if([...list.options].some(o=>o.value===old))list.value=old;}}catch(e){show('online','Offline')}finally{busy=false}}\n"
+"async function stage(){if(stageBusy||document.hidden)return;stageBusy=true;try{let d=await request('/api/firmware/stage');$('install').disabled=d.installReady!==true;$('check').disabled=!!d.checking||d.state==='downloading';show('ota',d.installReady?'Verified update ready to install':d.checking?'Checking signed firmware...':d.state==='downloading'?'Downloading '+(d.downloadedBytes||0)+' bytes':d.message||d.checkMessage||d.state||'No update available')}catch(e){show('ota','Firmware status unavailable')}finally{stageBusy=false}}\n"
+"async function checkUpdate(){try{await request('/api/firmware/check');show('ota','Checking signed firmware...');$('check').disabled=true}catch(e){show('ota',e.message)}stage()}\n"
+"async function installUpdate(){if(confirm('Install signed firmware and reboot Nano?'))await act('/api/firmware/install')}\n"
+"async function setAuto(){await act('/api/firmware/auto','enabled='+($('auto').checked?'1':'0'));refresh()}\n"
+"function selectController(){let mac=$('controllers').value;if(mac)act('/api/ble/select','mac='+encodeURIComponent(mac))}\n"
+"refresh();stage();setInterval(refresh,5000);setInterval(stage,3000);\n"
 "</script></body></html>\n";
-static const char *SETUP_HTML=
-"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Jason Home 2 Wi-Fi setup</title><style>body{font:16px system-ui;margin:18px auto;max-width:570px;padding:18px;background:#081321;color:#eef5ff}a{color:#71ded2}input,button{display:block;box-sizing:border-box;width:100%;padding:12px;margin:10px 0;border-radius:9px}button{background:#69dec6;border:0;font-weight:700}section{border:1px solid #355b74;padding:16px;border-radius:12px;margin:14px 0}</style></head><body><h1>Jason Home 2 - Wi-Fi</h1><p>Setup access point: <b>JH2-Nano-Fresh</b> (no password). Set up your 2.4 GHz home Wi-Fi first. The server connection starts automatically.</p><section><form action=\"/setup\" method=\"POST\"><label>Home Wi-Fi name<input name=\"ssid\" maxlength=\"32\" required></label><label>Home Wi-Fi password<input type=\"password\" name=\"password\" maxlength=\"63\"></label><input type=\"hidden\" name=\"oracleEndpoint\" value=\"\"><input type=\"hidden\" name=\"oracleBridgeId\" value=\"\"><input type=\"hidden\" name=\"oracleBridgeToken\" value=\"\"><button type=\"submit\">Save Wi-Fi &amp; restart</button></form></section><p><a href=\"/settings/server\">Server pairing recovery</a> &nbsp; <a href=\"/api/status\">Diagnostics</a> &nbsp; <a href=\"/firmware\">Firmware recovery</a></p><small>Setup AP and local page do not require a server, Bluetooth or filesystem initialization.</small></body></html>\n";
-static const char *ORACLE_HTML=
-"<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Server pairing recovery</title><style>body{font:16px system-ui;margin:18px auto;max-width:570px;padding:18px;background:#081321;color:#eef5ff}a{color:#71ded2}input,button{display:block;box-sizing:border-box;width:100%;padding:12px;margin:10px 0;border-radius:9px}button{background:#69dec6;border:0;font-weight:700}section{border:1px solid #355b74;padding:16px;border-radius:12px;margin:14px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#14273b;padding:12px;border-radius:9px}</style></head><body><h1>Server pairing recovery</h1><p>Connect home Wi-Fi first. The Nano uses its existing private bridge pairing to connect to Jason Home 2. No administrator API key is needed.</p><section><h2>Automatic server reconnect</h2><button type=\"button\" onclick=\"link()\">Connect Automatically</button><pre id=\"status\" role=\"status\">Checking...</pre></section><section><h2>Manual bridge settings</h2><form method=\"POST\" action=\"/settings/server\"><input type=\"hidden\" name=\"ssid\" value=\"\"><input type=\"hidden\" name=\"password\" value=\"\"><label>Server HTTPS base URL<input name=\"oracleEndpoint\" maxlength=\"175\" placeholder=\"https://server/jason-home-2\"></label><label>Bridge ID<input name=\"oracleBridgeId\" maxlength=\"63\"></label><label>Bridge token<input name=\"oracleBridgeToken\" maxlength=\"64\" type=\"password\" autocomplete=\"off\"></label><button type=\"submit\">Save recovery settings &amp; restart</button></form><small>Blank fields retain existing values. Saved tokens are never displayed.</small></section><p>If a key is missing or invalid, re-pair or rotate it from the signed-in Jason Home 2 control page; the administrator API key is never copied to the Nano.</p><p><a href=\"/setup?edit=1\">Wi-Fi settings</a> &nbsp; <a href=\"/status\">Nano status</a> &nbsp; <a href=\"/firmware\">Firmware recovery</a></p><script>async function refresh(){try{let r=await fetch('/api/server/link-status',{cache:'no-store'}),d=await r.json();document.getElementById('status').textContent=(d.state||'Waiting')+'\\nHome Wi-Fi: '+(d.wifiConnected?'Connected':'Not connected')+'\\nBridge authentication: '+(d.verified?'Verified':'Unverified')+'\\nBridge service: '+(d.bridgeRunning?'Running':'Not running');}catch(e){document.getElementById('status').textContent='Nano not responding: '+e.message}}async function link(){document.getElementById('status').textContent='Connecting to Jason Home 2...';try{const r=await fetch('/api/server/autolink',{method:'POST'}),d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Link request failed');}catch(e){document.getElementById('status').textContent=e.message;return}await refresh()}refresh();setInterval(refresh,2500);</script></body></html>\n";
-static const char *FIRMWARE_HTML=
-"<!doctype html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>"
-"<meta charset='UTF-8'><title>Jason Home 2 Firmware</title>"
-"<style>body{font:16px system-ui;max-width:560px;padding:16px;margin:24px auto;background:#081321;color:white}"
-"button{padding:14px;border-radius:10px;background:#69dec6;border:0;font-weight:bold;width:100%}"
-"a{color:#71ded2}small{color:#c1d5e5}</style></head><body><h1>Firmware recovery</h1>"
-"<p>The original permanent updater is preserved in the factory partition. "
-"The updater verifies the product identity, image, and runtime size before installing.</p>"
-"<section style='margin:18px 0;padding:15px;border:1px solid #355b74;border-radius:12px;background:#14273b'>"
-"<h2>Curtain Reboot</h2>"
-"<p>Restart the SmartDawn curtain controller only. This will NOT restart the Nano or erase effects.</p>"
-"<button id='curtainRebootFirmware' onclick='curtainReboot()'>Curtain Reboot</button>"
-"<p id='curtainRebootMessage' role='status' style='color:#c1d5e5'></p></section>"
-"<p>Update online through Jason Home 2. No BIN download or file upload required.</p>"
-"<button onclick='checkUpdate()'>Check for updates</button>"
-"<button id='install' onclick='installUpdate()' disabled>Install verified update and restart</button>"
-"<button onclick='rebootNano()'>Reboot Nano</button><p id='nanoRebootMessage' role='status'></p>\n"
-"<label><input type='checkbox' id='otaAuto' onchange='setAutoUpdate(this.checked)'> Automatically install newer signed firmware</label>"
-"<p id='autoState' role='status'>Reading signed OTA preference...</p>"
-"<p id='result' role='status'>Manual signed check and recovery remain available.</p>"
-"<details><summary>Manual recovery (backup method)</summary>"
-"<p><b>Use the runtime-only BIN, not a 4 MB full-flash image.</b></p>"
-"<button onclick='go()'>Open manual firmware upload mode</button></details>"
-"<p id='state'></p><p><a href='/settings/nano'>Nano settings</a> &nbsp; <a href='/setup?edit=1'>Edit settings</a></p>"
-"<small>The Nano reboots into its original updater. If your home connection drops, "
-"join open JH2-Nano-Fresh Wi-Fi and open http://192.168.4.1/firmware .</small>"
-"<script>async function go(){const s=document.getElementById('state');s.textContent='Selecting factory updater...';"
-"try{const r=await fetch('/firmware/recovery',{method:'POST'});if(!r.ok)throw Error(await r.text());"
-"s.textContent='Restarting to factory upload mode. Reconnect to http://192.168.4.1/firmware or use the home IP /firmware.';"
-"}catch(e){s.textContent=e.message}}"
-"const result=document.getElementById('result'),btn=document.getElementById('install');"
-"async function refreshAuto(){try{const r=await fetch('/api/status',{cache:'no-store'});const d=await r.json();document.getElementById('otaAuto').checked=d.signedAutoUpdate===true;document.getElementById('autoState').textContent=d.signedAutoUpdate?'Automatic signed updates ON':'Automatic signed updates OFF';}catch(e){document.getElementById('autoState').textContent='Cannot read update setting';}}"
-"async function setAutoUpdate(enabled){try{const r=await fetch('/api/firmware/auto',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'enabled='+(enabled?1:0)});const d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Save failed');}catch(e){result.textContent=e.message;}await refreshAuto();}"
-"async function rebootNano(){if(!confirm('Reboot the Nano now? Wi-Fi and settings are preserved.'))return;const o=document.getElementById('nanoRebootMessage');try{const r=await fetch('/api/nano/reboot',{method:'POST'}),d=await r.json();if(!r.ok||!d.ok)throw Error(d.message||'Reboot failed');o.textContent=d.message;}catch(e){o.textContent=e.message;}}\n"
-"async function checkUpdate(){btn.disabled=true;result.textContent='Checking signed firmware via Jason Home 2...';"
-"try{const r=await fetch('/api/firmware/check',{cache:'no-store'}),d=await r.json();"
-"if(!r.ok||!d.ok)throw Error(d.message||'Check request failed');"
-"btn.disabled=true;"
-"result.textContent='Checking signed firmware now...';"
-"}catch(e){result.textContent=e.message;}}"
-"async function installUpdate(){if(btn.disabled)return;"
-"if(!confirm('Install newer signed firmware from Contabo and restart the Nano now?'))return;"
-"btn.disabled=true;result.textContent='Checking signature and scheduling permanent updater...';"
-"try{const r=await fetch('/api/firmware/install',{method:'POST'}),d=await r.json();"
-"if(!r.ok||!d.ok)throw Error(d.message||'Installation could not be scheduled');"
-"result.textContent='Verified update '+d.version+' queued. The Nano will download, verify SHA-256, and reboot; reconnect here after restart.';"
-"}catch(e){result.textContent=e.message;}}"
-"async function curtainReboot(){"
-" if(!confirm('Restart SmartDawn curtain only? Bluetooth will disconnect temporarily; the Nano remains running.'))return;"
-" const b=document.getElementById('curtainRebootFirmware'),o=document.getElementById('curtainRebootMessage');"
-" b.disabled=true;o.textContent='Sending SmartDawn reboot command...';"
-" try{"
-"  const r=await fetch('/api/ble/local',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({action:'curtainReboot'})});"
-"  const d=await r.json();"
-"  if(!r.ok||!d.ok||!d.gattAccepted)throw Error(d.message||'Controller reboot GATT request not accepted');"
-"  o.textContent='Controller reboot command accepted. Bluetooth reconnection may take a moment; actual restart not yet verified.';"
-" }catch(e){o.textContent=e.message;}"
-" setTimeout(()=>{b.disabled=false},60000);"
-"}"
-"async function refreshStage(){try{const r=await fetch('/api/firmware/stage',{cache:'no-store'}),d=await r.json();btn.disabled=d.installReady!==true;if(d.checking)result.textContent='Checking signed firmware...';else if(d.state==='downloading')result.textContent='Downloading '+Math.round((d.downloadedBytes||0)/1024)+' KiB';else if(d.installReady)result.textContent='Verified '+d.version+' ready to install';else if(d.available)result.textContent='Signed '+d.availableVersion+' available; download begins when idle.';else if(d.checkMessage)result.textContent=d.checkMessage;}catch(e){}}refreshAuto();refreshStage();setInterval(refreshStage,2500);</script></body></html>";
 
 // User-requested local-controller access policy: no client IP, subnet,
 // LAN-origin, or host restrictions. The setup AP is intentionally open.
@@ -400,77 +111,16 @@ static esp_err_t denied(httpd_req_t *r){
 static esp_err_t health_get(httpd_req_t *r){
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.35-native-contabo-curtain");
+    cJSON_AddStringToObject(o,"version","2.0.36-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     return send_json(r,o);
-}
-// Factory image downloads must never block the Nano's single HTTP task.
-// Use a bounded, one-at-a-time authenticated TLS worker with a WebP cache.
-static SemaphoreHandle_t preview_lock=NULL;
-static uint8_t *preview_image=NULL;
-static size_t preview_length=0;
-static int preview_effect=-1,preview_failed_effect=-1;
-static int64_t preview_failed_us=0;
-static bool preview_fetching=false;
-static void preview_fetch_task(void *arg){
-    const uint8_t effect=(uint8_t)((uintptr_t)arg-1U);
-    uint8_t *incoming=NULL;size_t n=0;
-    const bool ok=jh2_bridge_factory_preview(effect,&incoming,&n);
-    if(preview_lock&&xSemaphoreTake(preview_lock,portMAX_DELAY)==pdTRUE){
-        if(ok&&incoming){
-            free(preview_image);preview_image=incoming;preview_length=n;
-            preview_effect=(int)effect;incoming=NULL;preview_failed_effect=-1;
-        }else{
-            preview_failed_effect=(int)effect;preview_failed_us=esp_timer_get_time();
-        }
-        preview_fetching=false;
-        xSemaphoreGive(preview_lock);
-    }
-    free(incoming);
-    vTaskDelete(NULL);
-}
-static esp_err_t factory_preview_get(httpd_req_t *r){
-    if(!local_only(r))return denied(r);
-    char query[48]={0},value[5]={0};
-    if(httpd_req_get_url_query_str(r,query,sizeof(query))!=ESP_OK||
-       httpd_query_key_value(query,"effect",value,sizeof(value))!=ESP_OK||
-       !value[0])return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Effect required");
-    for(const char *p=value;*p;p++)
-        if(!isdigit((unsigned char)*p))
-            return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Invalid effect");
-    const long effect=strtol(value,NULL,10);
-    if(effect<0||effect>87)return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Invalid effect");
-    if(!preview_lock||xSemaphoreTake(preview_lock,pdMS_TO_TICKS(80))!=pdTRUE)
-        return httpd_resp_send_err(r,HTTPD_500_INTERNAL_SERVER_ERROR,"Preview cache unavailable");
-    if(preview_effect==(int)effect&&preview_image&&preview_length){
-        httpd_resp_set_type(r,"image/webp");
-        httpd_resp_set_hdr(r,"Cache-Control","private, max-age=600");
-        const esp_err_t result=httpd_resp_send(r,(const char *)preview_image,(ssize_t)preview_length);
-        xSemaphoreGive(preview_lock);
-        return result;
-    }
-    const int64_t t=esp_timer_get_time();
-    if(!preview_fetching&&(preview_failed_effect!=(int)effect||
-                           t-preview_failed_us>12000000LL)){
-        preview_fetching=true;
-        if(xTaskCreate(preview_fetch_task,"jh2-thumb",8192,
-                       (void *)(uintptr_t)((unsigned)effect+1U),
-                       tskIDLE_PRIORITY+1,NULL)!=pdPASS){
-            preview_fetching=false;preview_failed_effect=(int)effect;preview_failed_us=t;
-        }
-    }
-    xSemaphoreGive(preview_lock);
-    httpd_resp_set_status(r,"202 Accepted");
-    httpd_resp_set_type(r,"text/plain");
-    httpd_resp_set_hdr(r,"Cache-Control","no-store");
-    return httpd_resp_sendstr(r,"Factory preview loading");
 }
 static esp_err_t status_get(httpd_req_t *r){
     if(!local_only(r))return denied(r);
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.35-native-contabo-curtain");
+    cJSON_AddStringToObject(o,"version","2.0.36-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     cJSON_AddBoolToObject(o,"oracleConfigured",creds_ready);
@@ -538,7 +188,7 @@ static esp_err_t ble_control_post(httpd_req_t *r){
     }else if(strcmp(r->uri,"/api/bridge/resume")==0){
         if(!jh2_bridge_ready())jh2_bridge_start();
         ok=jh2_bridge_ready();message=ok?"Server receiver active; commands arrive by sync":"Server receiver unavailable; review saved key";
-    }else if(strcmp(r->uri,"/api/ble/select")==0 || strcmp(r->uri,"/api/ble/play928")==0){
+    }else if(strcmp(r->uri,"/api/ble/select")==0){
         if(r->content_len<=0 || r->content_len>100){cJSON_Delete(o);return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Invalid request body");}
         char form[101]={0};int used=0;
         while(used<r->content_len){
@@ -546,135 +196,13 @@ static esp_err_t ble_control_post(httpd_req_t *r){
             if(n<=0){cJSON_Delete(o);return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Body unavailable");}
             used+=n;
         }
-        if(strcmp(r->uri,"/api/ble/select")==0){
-            char mac[18]={0};
-            ok=form_value(form,"mac",mac,sizeof(mac))&&jh2_ble_select_target(mac);
-            message=ok?"Controller selected; reconnecting and retaining MAC":"MAC not found in BLE scan";
-        }else{
-            char num[8]={0};char *end=NULL;
-            bool parsed=form_value(form,"slot",num,sizeof(num))&&num[0];
-            unsigned long slot=parsed?strtoul(num,&end,10):999;
-            ok=parsed&&end&&*end==0&&slot<=255&&jh2_ble_target_slot_seen((uint16_t)slot)&&
-               jh2_native_play(83928,(uint32_t)slot);
-            message=ok?"Playback requested for observed CID 83928 slot":"Slot unverified or BLE command failed";
-        }
+        char mac[18]={0};
+        ok=form_value(form,"mac",mac,sizeof(mac))&&jh2_ble_select_target(mac);
+        message=ok?"Controller selected; reconnecting and retaining MAC":"MAC not found in BLE scan";
     }
     cJSON_AddBoolToObject(o,"ok",ok);
     cJSON_AddStringToObject(o,"message",message);
     return send_json(r,o);
-}
-
-// The local Nano console deliberately bypasses Oracle to separate a Nano/BLE
-// defect from APK -> Oracle and Oracle -> Nano transport failures.
-static uint32_t local_trace_serial=0;
-static int64_t last_curtain_reboot_us=0;
-static esp_err_t local_probe_post(httpd_req_t *r){
-    if(!local_only(r))return denied(r);
-    if(r->content_len<=0 || r->content_len>256)
-        return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Invalid local command size");
-    char form[257]={0};int used=0;
-    while(used<r->content_len){
-        int n=httpd_req_recv(r,form+used,r->content_len-used);
-        if(n<=0)return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Request body interrupted");
-        used+=n;
-    }
-    char action[24]={0},num[24]={0},extra[24]={0};
-    if(!form_value(form,"action",action,sizeof(action)))
-        return httpd_resp_send_err(r,HTTPD_400_BAD_REQUEST,"Missing action");
-    cJSON *before=cJSON_CreateObject();
-    jh2_ble_status(before);
-    const cJSON *was=cJSON_GetObjectItemCaseSensitive(before,"connected");
-    const bool connected=cJSON_IsTrue(was);
-    const cJSON *oldn=cJSON_GetObjectItemCaseSensitive(before,"nativeNotificationsSeen");
-    const double notice_before=cJSON_IsNumber(oldn)?oldn->valuedouble:0;
-    bool ok=false,transmitted=false;const char *message="Unsupported local action";
-    if(strcmp(action,"status")==0){ok=true;message="Nano diagnostics read";}
-    else if(!connected){message="Nano Bluetooth disconnected: no GATT command sent";}
-    else if(strcmp(action,"read205")==0 || strcmp(action,"read167")==0 ||
-            strcmp(action,"read2904")==0){
-        const int opcode=strcmp(action,"read205")==0?205:
-                         strcmp(action,"read167")==0?167:2904;
-        // Reuse the known factory manufacturer framing and shared command counter.
-        // The previous fixed 0x0a 0x01 packet had mismatched sequence/tx fields.
-        ok=jh2_native_read((uint16_t)opcode);
-        transmitted=ok;message=ok?"Read-only GATT request accepted":"GATT read request rejected";
-        if(ok && opcode==2904)vTaskDelay(pdMS_TO_TICKS(700));
-    }else if(strcmp(action,"powerOn")==0||strcmp(action,"powerOff")==0){
-        ok=jh2_native_power(strcmp(action,"powerOn")==0);transmitted=ok;
-        message=ok?"Power GATT command accepted":"Power GATT command failed";
-    }else if(strcmp(action,"brightness")==0 || strcmp(action,"speed")==0 ||
-             strcmp(action,"layout")==0 || strcmp(action,"effect")==0){
-        bool parsed=form_value(form,"value",num,sizeof(num));
-        char *end=NULL;long value=parsed?strtol(num,&end,10):-1;
-        parsed=parsed&&num[0]&&end&&*end==0;
-        if(parsed && strcmp(action,"brightness")==0 && value>=0&&value<=100)
-            ok=jh2_native_brightness((int)value);
-        else if(parsed && strcmp(action,"speed")==0 && value>=0&&value<=255)
-            ok=jh2_native_speed((int)value);
-        else if(parsed && strcmp(action,"layout")==0 && (value==0||value==4||value==5||value==6))
-            ok=jh2_native_layout((int)value);
-        else if(parsed && strcmp(action,"effect")==0 && value>=0&&value<=87)
-            ok=jh2_native_effect((int)value);
-        transmitted=ok;message=ok?"Controller GATT command accepted":"Invalid value or GATT failure";
-    }else if(strcmp(action,"nativePlay")==0){
-        bool parsed=form_value(form,"slot",num,sizeof(num));
-        char *end=NULL;long slot=parsed?strtol(num,&end,10):-1;
-        if(parsed&&num[0]&&end&&*end==0&&slot>=0&&slot<=255 &&
-           jh2_ble_target_slot_seen((uint16_t)slot))
-            ok=jh2_native_play(83928,(uint32_t)slot);
-        transmitted=ok;message=ok?"Verified CID 83928 playback requested":"Slot not verified or GATT failed";
-    }else if(strcmp(action,"curtainReboot")==0){
-        const int64_t time_us=esp_timer_get_time();
-        // Reboot SmartDawn (APK M_REBOOT 2599), not the ESP32-C6;
-        // prevent accidental repeated commands while controller reconnects.
-        if(last_curtain_reboot_us>0 &&
-           time_us-last_curtain_reboot_us<60000000LL){
-            message="Curtain Reboot already sent; wait 60 seconds before retry";
-        }else{
-            ok=jh2_native_curtain_reboot();
-            transmitted=ok;
-            if(ok)last_curtain_reboot_us=time_us;
-            message=ok?"SmartDawn reboot opcode 2599 accepted by GATT; reboot not yet confirmed":
-                       "SmartDawn GATT reboot request rejected";
-        }
-    }else if(strcmp(action,"solid")==0){
-        bool hasColor=form_value(form,"rgb",num,sizeof(num));
-        bool hasBrightness=form_value(form,"value",extra,sizeof(extra));
-        char *end=NULL;unsigned long rgb=hasColor?strtoul(num,&end,16):0;
-        bool valid=hasColor&&num[0]&&end&&*end==0&&rgb<=0xffffff;
-        char *be=NULL;long level=hasBrightness?strtol(extra,&be,10):100;
-        valid=valid&&(!hasBrightness||(extra[0]&&be&&*be==0))&&level>=0&&level<=100;
-        if(valid)ok=jh2_native_solid((uint32_t)rgb,(int)level);
-        transmitted=ok;message=ok?"Solid GATT command accepted":"Invalid color or GATT failure";
-    }else if(strcmp(action,"sequenceStop")==0){
-        jh2_native_sequence_stop();ok=true;
-        message="Native sequence stopped locally";
-    }else if(strcmp(action,"upload")==0 || strcmp(action,"erase")==0 ||
-             strcmp(action,"restore")==0){
-        message="Blocked: CID 83928 has historical duplicate owners; require backed-up original and verified unique target before modifying";
-    }
-    cJSON *after=cJSON_CreateObject();
-    jh2_ble_status(after);
-    const cJSON *next=cJSON_GetObjectItemCaseSensitive(after,"nativeNotificationsSeen");
-    double notice_after=cJSON_IsNumber(next)?next->valuedouble:0;
-    cJSON *out=cJSON_CreateObject();
-    cJSON_AddBoolToObject(out,"ok",ok);
-    cJSON_AddStringToObject(out,"message",message);
-    char trace[48];snprintf(trace,sizeof(trace),"nano-%lu-%lu",
-        (unsigned long)(esp_timer_get_time()/1000000),(unsigned long)++local_trace_serial);
-    cJSON_AddStringToObject(out,"traceId",trace);
-    cJSON_AddStringToObject(out,"source","nano-local");
-    cJSON_AddStringToObject(out,"action",action);
-    cJSON_AddBoolToObject(out,"nanoReceived",true);
-    cJSON_AddBoolToObject(out,"bleConnected",connected);
-    cJSON_AddBoolToObject(out,"gattAccepted",transmitted);
-    cJSON_AddNumberToObject(out,"notificationBefore",notice_before);
-    cJSON_AddNumberToObject(out,"notificationAfter",notice_after);
-    cJSON_AddNumberToObject(out,"notificationDelta",notice_after-notice_before);
-    cJSON_AddStringToObject(out,"physicalPlayback","unverified");
-    cJSON_AddItemToObject(out,"curtain",after);
-    cJSON_Delete(before);
-    return send_json(r,out);
 }
 
 // Exact user-selected public launch route. Match the HTTP Host name rather
@@ -732,29 +260,9 @@ static esp_err_t html_get(httpd_req_t *r){
     // the Nano's NVS Wi-Fi profile has not loaded.
     if(is_jason_public_launch(r))return launch_oracle(r);
     if(!local_only(r))return denied(r);
-    const bool firmware=strstr(r->uri,"firmware")||strstr(r->uri,"recovery");
-    const bool explicit_setup=strncmp(r->uri,"/setup",6)==0;
-    char query[80]={0},edit[8]={0};
-    const bool editing=explicit_setup &&
-        httpd_req_get_url_query_str(r,query,sizeof(query))==ESP_OK &&
-        httpd_query_key_value(query,"edit",edit,sizeof(edit))==ESP_OK &&
-        strcmp(edit,"1")==0;
-    const bool programmed=saved_ssid[0]!=0;
-    if(explicit_setup && programmed && creds_ready && !editing){
-        httpd_resp_set_status(r,"302 Found");
-        httpd_resp_set_hdr(r,"Location","/");
-        return httpd_resp_send(r,NULL,0);
-    }
-    // Preserve the user's prior LAN-root behavior, without affecting AP
-    // provisioning and explicit /settings/* /firmware /status routes.
     if(strcmp(r->uri,"/")==0 && home_lan_request(r))
         return launch_oracle(r);
-    const bool status_page=strcmp(r->uri,"/status")==0;
-    const bool nano_settings=strcmp(r->uri,"/settings/nano")==0;
-    const bool oracle_settings=strcmp(r->uri,"/settings/server")==0 || strcmp(r->uri,"/settings/oracle")==0;
-    const bool bluetooth_settings=strcmp(r->uri,"/settings/bluetooth")==0;
-    const char *page=bluetooth_settings?BLE_HTML:oracle_settings?ORACLE_HTML:nano_settings?HOME_HTML:status_page?STATUS_HTML:firmware?FIRMWARE_HTML:
-        (explicit_setup||(!programmed)?SETUP_HTML:HOME_HTML);
+    const char *page=HOME_HTML;
     httpd_resp_set_type(r,"text/html; charset=utf-8");
     httpd_resp_set_hdr(r,"Cache-Control","no-store");
     return httpd_resp_send(r,page,HTTPD_RESP_USE_STRLEN);
@@ -1347,14 +855,12 @@ bool jh2_web_start(void){
     read_saved();
     if(!start_net()){ESP_LOGE(TAG,"Wi-Fi/AP setup failed");return false;}
     jh2_endpoint_start();
-    if(!preview_lock)preview_lock=xSemaphoreCreateMutex();
-    if(!preview_lock){ESP_LOGE(TAG,"Preview mutex allocation failed");return false;}
     httpd_config_t cfg=HTTPD_DEFAULT_CONFIG();
     cfg.server_port=80;
-    cfg.max_uri_handlers=36;
+    cfg.max_uri_handlers=25;
     cfg.stack_size=7168;
     cfg.lru_purge_enable=true;
-    cfg.max_open_sockets=7; // Browser polling must not evict a pending control response.
+    cfg.max_open_sockets=5; // Single lightweight configuration page, bounded clients.
     cfg.recv_wait_timeout=5;
     cfg.send_wait_timeout=5;
     if(httpd_start(&web_server,&cfg)!=ESP_OK)return false;
@@ -1363,14 +869,10 @@ bool jh2_web_start(void){
         {.uri="/setup",.method=HTTP_GET,.handler=html_get},
         {.uri="/settings/nano",.method=HTTP_GET,.handler=html_get},
         {.uri="/settings/server",.method=HTTP_GET,.handler=html_get},
-        {.uri="/settings/oracle",.method=HTTP_GET,.handler=html_get},
         {.uri="/settings/bluetooth",.method=HTTP_GET,.handler=html_get},
         {.uri="/settings/server",.method=HTTP_POST,.handler=setup_post},
-        {.uri="/settings/oracle",.method=HTTP_POST,.handler=setup_post},
         {.uri="/api/server/link-status",.method=HTTP_GET,.handler=oracle_link_status_get},
-        {.uri="/api/oracle/link-status",.method=HTTP_GET,.handler=oracle_link_status_get},
         {.uri="/api/server/autolink",.method=HTTP_POST,.handler=oracle_autolink_post},
-        {.uri="/api/oracle/autolink",.method=HTTP_POST,.handler=oracle_autolink_post},
         {.uri="/setup",.method=HTTP_POST,.handler=setup_post},
         {.uri="/firmware",.method=HTTP_GET,.handler=html_get},
         {.uri="/recovery",.method=HTTP_GET,.handler=html_get},
@@ -1382,7 +884,6 @@ bool jh2_web_start(void){
         {.uri="/api/nano/reboot",.method=HTTP_POST,.handler=nano_reboot_post},
         {.uri="/jason-home-2/firmware",.method=HTTP_GET,.handler=html_get},
         {.uri="/jason-home-2/recovery",.method=HTTP_GET,.handler=html_get},
-        {.uri="/api/factory-preview",.method=HTTP_GET,.handler=factory_preview_get},
         {.uri="/status",.method=HTTP_GET,.handler=html_get},
         {.uri="/api/status",.method=HTTP_GET,.handler=status_get},
         {.uri="/api/curtain/status",.method=HTTP_GET,.handler=status_get},
@@ -1392,13 +893,11 @@ bool jh2_web_start(void){
         {.uri="/api/ble/scan",.method=HTTP_POST,.handler=ble_control_post},
         {.uri="/api/ble/select",.method=HTTP_POST,.handler=ble_control_post},
         {.uri="/api/ble/disconnect",.method=HTTP_POST,.handler=ble_control_post},
-        {.uri="/api/ble/play928",.method=HTTP_POST,.handler=ble_control_post},
-        {.uri="/api/bridge/resume",.method=HTTP_POST,.handler=ble_control_post},
-        {.uri="/api/ble/local",.method=HTTP_POST,.handler=local_probe_post}
+        {.uri="/api/bridge/resume",.method=HTTP_POST,.handler=ble_control_post}
     };
     for(size_t i=0;i<sizeof(routes)/sizeof(routes[0]);i++)
         if(httpd_register_uri_handler(web_server,&routes[i])!=ESP_OK)return false;
-    ESP_LOGW(TAG,"2.0.35 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
+    ESP_LOGW(TAG,"2.0.36 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
     // After the AP is broadcasting and HTTP routes are registered, recover
     // old Oracle secrets and optional Wi-Fi profiles. Failure is nonfatal.
     fs_ready=mount_store();
