@@ -20,6 +20,7 @@
 #include "mbedtls/sha256.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "stack_watermark.h"
 #include "freertos/semphr.h"
 
 extern const unsigned char tls_roots_pem_start[] asm("_binary_tls_roots_pem_start");
@@ -404,6 +405,8 @@ static bool stream_local_once(asset_job *job,const char *path,bool *first_sent,b
 }
 static void run_asset(void *param){
     asset_job job=*(asset_job*)param;free(param);
+    const jh2_stack_task stack_id=job.cache_only?JH2_STACK_CACHE:JH2_STACK_DOWNLOAD;
+    asset_stack_free=uxTaskGetStackHighWaterMark(NULL);
     bool applied=false,repeat=false,failed=false;
     // The entire asset is saved to the Nano once, verified, then preflight parsed.
     const char *local_path=NULL;
@@ -418,6 +421,7 @@ static void run_asset(void *param){
     // Both freshly staged and reused files were SHA-256 and structurally
     // verified in cache_asset_once. Do not repeat the full preflight scan.
     bool verified=cached&&local_path!=NULL;
+    jh2_stack_mark(stack_id);
     xSemaphoreTake(job_lock,portMAX_DELAY);
     returned_http=job.borrowed_http;job.borrowed_http=NULL;
     asset_preparing=false;
@@ -439,6 +443,7 @@ static void run_asset(void *param){
             repeat=current_repeat;
             if(!repeat)break;
             cycle++;
+            jh2_stack_mark(stack_id);
             portENTER_CRITICAL(&playback_mux);jh2_playback_loop(&playback,job.generation);portEXIT_CRITICAL(&playback_mux);
             if(!seamless_loop)for(int i=0;i<30&&wanted(job.generation);i++)
                 vTaskDelay(pdMS_TO_TICKS(20));
@@ -454,6 +459,7 @@ static void run_asset(void *param){
                    (job.cache_only?"Cached asset verification failed; reselect to download safely":"Nano local storage/download verification failed or low TLS headroom; no frame sent"),false);
     if(!applied&&!failed&&wanted(job.generation))
         job.ack(job.command_id,"failed","Cached animation had no displayed frames",false);
+    jh2_stack_mark(stack_id);
     if(job_lock&&xSemaphoreTake(job_lock,pdMS_TO_TICKS(1000))==pdTRUE){
         streaming=false;xSemaphoreGive(job_lock);
     }else streaming=false;
@@ -483,7 +489,7 @@ bool jh2_asset_stream_start(const char *endpoint,const char *token,const char *s
     portENTER_CRITICAL(&playback_mux);
     jh2_playback_begin(&playback,sha,command_id,job->generation);
     portEXIT_CRITICAL(&playback_mux);
-    if(xTaskCreate(run_asset,"jh2-native-asset",12288,job,3,NULL)!=pdPASS){
+    if(xTaskCreate(run_asset,"jh2-native-asset",cache_only?9216:12288,job,3,NULL)!=pdPASS){
         streaming=false;asset_preparing=false;
         portENTER_CRITICAL(&playback_mux);jh2_playback_finish(&playback,job->generation,true,false);portEXIT_CRITICAL(&playback_mux);
         free(job);xSemaphoreGive(job_lock);return false;
