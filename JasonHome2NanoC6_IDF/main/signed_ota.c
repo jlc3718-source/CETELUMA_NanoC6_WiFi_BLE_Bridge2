@@ -14,6 +14,7 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "stack_watermark.h"
 #include "mbedtls/pk.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/sha256.h"
@@ -251,6 +252,7 @@ static void ota_fetch_task(void *arg){
         }
         ESP_LOGW(OTA_TAG,"SIGNED_DOWNLOAD_START source=%s size=%u",source,(unsigned)candidate->bytes);
         rc=esp_http_client_perform(client);
+        jh2_stack_mark(JH2_STACK_OTA);
         const int status=esp_http_client_get_status_code(client);
         ota_last_http_status=status;
         ota_last_esp_error=(int)rc;
@@ -273,6 +275,7 @@ static void ota_fetch_task(void *arg){
                 ESP_LOGW(OTA_TAG,"SIGNED_OTA_STAGED source=%s version=%s bytes=%u inactive=%s",
                          source,candidate->version,(unsigned)ctx.downloaded,inactive->label);
                 free(candidate);
+                jh2_stack_mark(JH2_STACK_OTA);
                 vTaskDelete(NULL);
                 return;
             }
@@ -299,6 +302,7 @@ failure:
     ota_staged_partition=NULL;
     ota_state=OTA_FAILED;
     free(candidate);
+    jh2_stack_mark(JH2_STACK_OTA);
     vTaskDelete(NULL);
 }
 bool jh2_ota_stage_signed_via_oracle(const cJSON *manifest,const char *current_version,
