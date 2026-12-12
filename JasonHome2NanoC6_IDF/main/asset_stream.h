@@ -9,7 +9,8 @@ typedef void (*jh2_asset_ack_fn)(uint64_t id,const char *state,const char *messa
 // command identity before starting a transfer.
 bool jh2_asset_stream_start(const char *oracle_endpoint,const char *bridge_token,
                             const char *sha256,uint32_t size,uint64_t command_id,
-                            jh2_asset_ack_fn callback,esp_http_client_handle_t borrowed_http);
+                            jh2_asset_ack_fn callback,esp_http_client_handle_t borrowed_http,bool cache_only);
+bool jh2_asset_cache_candidate(const char *sha256,uint32_t size);
 // Transfer ownership back to the bridge after preparation, never during TLS I/O.
 esp_http_client_handle_t jh2_asset_take_http(void);
 void jh2_asset_stream_stop(void);
