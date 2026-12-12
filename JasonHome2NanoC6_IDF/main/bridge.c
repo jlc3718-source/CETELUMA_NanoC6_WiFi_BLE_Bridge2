@@ -47,6 +47,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "stack_watermark.h"
 #include "freertos/event_groups.h"
 
 extern const unsigned char tls_roots_pem_start[] asm("_binary_tls_roots_pem_start");
@@ -122,7 +123,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.37"
+#define NATIVE_FW_VERSION "2.0.38"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -1221,6 +1222,8 @@ static cJSON *sync_document(void){
     cJSON_AddNumberToObject(status,"wssBeforeBytes",wss_before);
     cJSON_AddNumberToObject(status,"wssAfterBootMinimumBytes",wss_after_min);
     cJSON_AddNumberToObject(status,"bridgeStackFreeBytes",uxTaskGetStackHighWaterMark(NULL));
+    jh2_stack_mark(JH2_STACK_BRIDGE);
+    jh2_stack_report(status);
     radio_status(status);
     coex_status(status);
     cJSON_AddNumberToObject(status,"uptimeSeconds",(double)(esp_timer_get_time()/1000000));
@@ -1436,7 +1439,7 @@ void jh2_bridge_start(void){
     jh2_load_auto_ota();
     if(!ack_lock)ack_lock=xSemaphoreCreateMutex();
     if(!ack_lock){bridge_start_requested=false;return;}
-    if(xTaskCreate(oracle_task,"jh2-server-bridge",10240,NULL,4,NULL)!=pdPASS){
+    if(xTaskCreate(oracle_task,"jh2-server-bridge",8192,NULL,4,NULL)!=pdPASS){
         bridge_start_requested=false;
         ESP_LOGE(TAG,"Unable to start native Oracle task");
     }
@@ -1462,6 +1465,7 @@ static void oracle_link_task(void *ctx){
     }
     if(!success)oracle_link_verified=false;
     oracle_link_busy=false;
+    jh2_stack_mark(JH2_STACK_LINK);
     vTaskDelete(NULL);
 }
 bool jh2_bridge_autolink_request(void){
