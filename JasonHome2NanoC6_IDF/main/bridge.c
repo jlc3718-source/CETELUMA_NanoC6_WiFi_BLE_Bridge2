@@ -123,7 +123,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.38"
+#define NATIVE_FW_VERSION "2.0.39"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -1286,7 +1286,6 @@ static void oracle_task(void *ctx){
     initial_boot_id();
     bridge_active=true;
     uint32_t retry_ms=1000;
-    int64_t next_auto_ota_check_us=esp_timer_get_time()+45000000LL;
     while(true){
         if(!(xEventGroupWaitBits(wifi_group,WIFI_READY,pdFALSE,pdTRUE,pdMS_TO_TICKS(12000))&WIFI_READY)){
             vTaskDelay(pdMS_TO_TICKS(1200));continue;
@@ -1369,24 +1368,20 @@ static void oracle_task(void *ctx){
         }
         const bool idle_commands=!cJSON_IsArray(commands)||cJSON_GetArraySize(commands)==0;
         cJSON_Delete(reply);
-        // Periodic production OTA; never writes runtime in-place and never
-        // interrupts an active animation, sequence, or pending command.
+        // Publication-triggered OTA: Contabo pushes nanoFirmwareCheck.
+        // No periodic manifest TLS teardown or 30-minute discovery timer.
         const int64_t now_us=esp_timer_get_time();
-        // Avoid periodic TLS teardown/reconnect during an active light show.
-        // Explicit Check still works with the independent memory guard above.
         const bool manual_check=ota_check_requested();
-        const bool quiet_for_ota=!jh2_asset_stream_active()&&!jh2_native_sequence_running();
-        if(restart_after_ack==0&&!jh2_asset_preparing()&&!jh2_ota_download_active()&&
-           (manual_check||(firmware_auto_update&&idle_commands&&quiet_for_ota&&now_us>=next_auto_ota_check_us))){
-            next_auto_ota_check_us=now_us+1800000000LL;
-            discover_signed_ota(manual_check);
+        if(restart_after_ack==0&&!jh2_asset_preparing()&&!jh2_ota_download_active()&&manual_check){
+            jh2_native_sequence_stop();
+            if(stop_image_stream_and_wait())discover_signed_ota(true);
         }
         static int64_t next_stage_attempt_us=0;
         if(discovered_manifest&&(firmware_auto_update||manual_stage_requested)&&
            idle_commands&&ack_count==0&&restart_after_ack==0&&
            !jh2_asset_stream_active()&&!jh2_native_sequence_running()&&
            !jh2_ota_download_active()&&!jh2_ota_staged_ready()&&now_us>=next_stage_attempt_us){
-            next_stage_attempt_us=now_us+60000000LL;
+            next_stage_attempt_us=now_us+5000000LL;
             // Release command TLS before the downloader creates its own connection.
             ws_close(false);
             if(sync_http){esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;}
@@ -1401,7 +1396,7 @@ static void oracle_task(void *ctx){
         // signature, SHA-256 and ESP-IDF image validation all succeeded.
         if(firmware_auto_update&&idle_commands&&ack_count==0&&restart_after_ack==0&&
            !jh2_asset_stream_active()&&!jh2_native_sequence_running()&&
-           now_us>=300000000LL && jh2_ota_staged_ready()){
+           now_us>=60000000LL && jh2_ota_staged_ready()){
             char install_error[140]={0};
             if(jh2_ota_install_staged(install_error,sizeof(install_error))){
                 ESP_LOGW(TAG,"Signed A/B update selected; rebooting into rollback-protected candidate");
