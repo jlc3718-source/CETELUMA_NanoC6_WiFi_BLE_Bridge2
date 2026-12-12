@@ -1458,7 +1458,7 @@ static void start_ble_after_home_wifi(void){
     bool ble_available=discovered_lock&&notice_lock&&raw_write_lock&&raw_write_event;
     if(ble_available){
         catalog_queue=xQueueCreate(CATALOG_RX_QUEUE_DEPTH,sizeof(gatt_notice));
-        if(!catalog_queue || xTaskCreate(catalog_worker,"jh2-catalog-rx",8192,NULL,3,NULL)!=pdPASS){
+        if(!catalog_queue || xTaskCreate(catalog_worker,"jh2-catalog-rx",7168,NULL,3,NULL)!=pdPASS){
             ble_available=false;
             ESP_LOGE(TAG,"BLE catalog worker unavailable; retaining configured Wi-Fi and Oracle");
         }
