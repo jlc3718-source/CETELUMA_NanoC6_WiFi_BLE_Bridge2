@@ -123,7 +123,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.39"
+#define NATIVE_FW_VERSION "2.0.40"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -1434,7 +1434,7 @@ void jh2_bridge_start(void){
     jh2_load_auto_ota();
     if(!ack_lock)ack_lock=xSemaphoreCreateMutex();
     if(!ack_lock){bridge_start_requested=false;return;}
-    if(xTaskCreate(oracle_task,"jh2-server-bridge",8192,NULL,4,NULL)!=pdPASS){
+    if(xTaskCreate(oracle_task,"jh2-server-bridge",7168,NULL,4,NULL)!=pdPASS){
         bridge_start_requested=false;
         ESP_LOGE(TAG,"Unable to start native Oracle task");
     }
@@ -1467,7 +1467,7 @@ bool jh2_bridge_autolink_request(void){
     if(oracle_link_busy)return false;
     oracle_link_busy=true;
     oracle_link_status="Preparing encrypted JH2 verification...";
-    if(xTaskCreate(oracle_link_task,"jh2-oracle-link",10240,NULL,3,NULL)!=pdPASS){
+    if(xTaskCreate(oracle_link_task,"jh2-oracle-link",6144,NULL,3,NULL)!=pdPASS){
         oracle_link_busy=false;
         oracle_link_status="Cannot allocate Oracle link task. Wi-Fi remains available.";
         return false;
