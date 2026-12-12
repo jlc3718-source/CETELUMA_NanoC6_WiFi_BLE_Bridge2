@@ -489,7 +489,7 @@ bool jh2_asset_stream_start(const char *endpoint,const char *token,const char *s
     portENTER_CRITICAL(&playback_mux);
     jh2_playback_begin(&playback,sha,command_id,job->generation);
     portEXIT_CRITICAL(&playback_mux);
-    if(xTaskCreate(run_asset,"jh2-native-asset",cache_only?9216:12288,job,3,NULL)!=pdPASS){
+    if(xTaskCreate(run_asset,"jh2-native-asset",cache_only?8192:10240,job,3,NULL)!=pdPASS){
         streaming=false;asset_preparing=false;
         portENTER_CRITICAL(&playback_mux);jh2_playback_finish(&playback,job->generation,true,false);portEXIT_CRITICAL(&playback_mux);
         free(job);xSemaphoreGive(job_lock);return false;
