@@ -31,6 +31,7 @@
 #include "lwip/apps/sntp.h"
 #include "cJSON.h"
 #include "freertos/task.h"
+#include "stack_watermark.h"
 #include "freertos/semphr.h"
 #include "freertos/event_groups.h"
 #include <ctype.h>
@@ -111,16 +112,18 @@ static esp_err_t denied(httpd_req_t *r){
 static esp_err_t health_get(httpd_req_t *r){
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.37-native-contabo-curtain");
+    cJSON_AddStringToObject(o,"version","2.0.38-native-contabo-curtain");
+    jh2_stack_report(o);
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     return send_json(r,o);
 }
 static esp_err_t status_get(httpd_req_t *r){
     if(!local_only(r))return denied(r);
+    jh2_stack_mark(JH2_STACK_HTTP);
     cJSON *o=cJSON_CreateObject();
     cJSON_AddBoolToObject(o,"ok",true);
-    cJSON_AddStringToObject(o,"version","2.0.37-native-contabo-curtain");
+    cJSON_AddStringToObject(o,"version","2.0.38-native-contabo-curtain");
     cJSON_AddBoolToObject(o,"webRecoveryAvailable",true);
     jh2_runtime_boot_diagnostics(o);
     cJSON_AddBoolToObject(o,"oracleConfigured",creds_ready);
@@ -772,6 +775,7 @@ static bool start_setup_ap(void){
 static void setup_ap_guard_task(void *arg){
     (void)arg;
     for(;;){
+        jh2_stack_mark(JH2_STACK_SETUP_AP);
         vTaskDelay(pdMS_TO_TICKS(5000));
         if(!saved_ssid[0] || !net_event)continue;
         const bool home_ok=(xEventGroupGetBits(net_event)&WEB_WIFI_READY)!=0;
@@ -797,6 +801,7 @@ static void setup_ap_guard_task(void *arg){
 static void wifi_retry_task(void *arg){
     (void)arg;
     for(;;){
+        jh2_stack_mark(JH2_STACK_WIFI_RETRY);
         vTaskDelay(pdMS_TO_TICKS(15000));
         if(!saved_ssid[0] || !net_event ||
            (xEventGroupGetBits(net_event)&WEB_WIFI_READY))continue;
@@ -897,7 +902,7 @@ bool jh2_web_start(void){
     };
     for(size_t i=0;i<sizeof(routes)/sizeof(routes[0]);i++)
         if(httpd_register_uri_handler(web_server,&routes[i])!=ESP_OK)return false;
-    ESP_LOGW(TAG,"2.0.37 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
+    ESP_LOGW(TAG,"2.0.38 OPEN SETUP WIFI AND HTTP READY; server sync starts asynchronously");
     // After the AP is broadcasting and HTTP routes are registered, recover
     // old Oracle secrets and optional Wi-Fi profiles. Failure is nonfatal.
     fs_ready=mount_store();
