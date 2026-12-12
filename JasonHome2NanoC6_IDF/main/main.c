@@ -26,6 +26,7 @@
 #include "os/os_mbuf.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "stack_watermark.h"
 #include "effectlist.h"
 #include "native_ble.h"
 #include "nano_tuning.h"
@@ -1188,6 +1189,7 @@ static void catalog_worker(void *unused){
     (void)unused;
     gatt_notice item;
     while(true){
+        jh2_stack_mark(JH2_STACK_CATALOG);
         if(xQueueReceive(catalog_queue,&item,portMAX_DELAY)!=pdTRUE)continue;
         if(connection==BLE_HS_CONN_HANDLE_NONE)continue;
         const uint8_t *ddp=item.b+4;
@@ -1480,6 +1482,27 @@ static void start_ble_after_home_wifi(void){
 
 /* Radio TX control reads the existing connection handle; never reconnects BLE. */
 uint16_t jh2_ble_connection_handle(void){return connection;}
+// Boot-lifetime minima retained across task exits. Each slot has one task writer.
+static volatile uint32_t stack_min[JH2_STACK_COUNT]={
+    UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,
+    UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX
+};
+void jh2_stack_mark(jh2_stack_task task){
+    uint32_t bytes=(uint32_t)uxTaskGetStackHighWaterMark(NULL);
+    if(bytes<stack_min[task])stack_min[task]=bytes;
+}
+void jh2_stack_report(cJSON *status){
+    static const char *const names[JH2_STACK_COUNT]={
+        "bridge","cachedAsset","downloadAsset","catalog","main",
+        "http","wifiRetry","setupAp","link","ota"
+    };
+    cJSON *o=cJSON_AddObjectToObject(status,"taskStackMinimumFreeBytes");
+    if(!o)return;
+    for(unsigned i=0;i<JH2_STACK_COUNT;i++){
+        uint32_t n=stack_min[i];
+        if(n!=UINT32_MAX)cJSON_AddNumberToObject(o,names[i],n);
+    }
+}
 void app_main(void){
     // Deliberately NEVER erase NVS; production Wi-Fi and pairing data survive.
     esp_err_t rc=nvs_flash_init();
@@ -1518,6 +1541,7 @@ void app_main(void){
     ESP_LOGW(TAG,"Oracle disabled at build-time; local Wi-Fi + BLE still run");
 #endif
     while(true){
+        jh2_stack_mark(JH2_STACK_MAIN);
         vTaskDelay(pdMS_TO_TICKS(1000));
         failsafe_confirm_after_60s();
         start_ble_after_home_wifi();
