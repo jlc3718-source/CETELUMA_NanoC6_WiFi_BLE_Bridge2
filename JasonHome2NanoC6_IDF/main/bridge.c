@@ -122,7 +122,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.36"
+#define NATIVE_FW_VERSION "2.0.37"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -528,6 +528,8 @@ static bool wifi_setup(void){
 // eliminating repeated handshakes. No binary asset/SmartDawn BLE changes.
 static uint32_t sync_latency_ms=0;
 static esp_http_client_handle_t sync_http=NULL;
+static uint32_t tls_guard_deferrals=0,https_connects=0,wss_connects=0,cache_transport_preserved=0,asset_transport_releases=0;
+static uint32_t https_before=0,https_after_min=0,wss_before=0,wss_after_min=0;
 static http_output response={0};
 static char connected_url[MAX_ENDPOINT+80]={0};
 static esp_err_t receive_sync_http(esp_http_client_event_t *event){
@@ -548,6 +550,11 @@ static cJSON *https_json_sync(const char *request_text){
     }
     bool new_connection=sync_http==NULL;
     if(!sync_http){
+        free(response.data);response=(http_output){0};
+        if(esp_get_free_heap_size()<95000||heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<32768){
+            ++tls_guard_deferrals;return NULL;
+        }
+        ++https_connects;
         // Keep the response buffer too, avoiding repeated 2–8KiB allocations.
         esp_http_client_config_t cfg={
             .url=url,.cert_pem=(const char *)tls_roots_pem_start,
@@ -574,7 +581,9 @@ static cJSON *https_json_sync(const char *request_text){
     esp_http_client_set_method(sync_http,HTTP_METHOD_POST);
     esp_http_client_set_post_field(sync_http,request_text,(int)strlen(request_text));
     const int64_t start_us=esp_timer_get_time();
+    https_before=esp_get_free_heap_size();
     esp_err_t rc=esp_http_client_perform(sync_http);
+    https_after_min=esp_get_minimum_free_heap_size();
     sync_latency_ms=(uint32_t)((esp_timer_get_time()-start_us)/1000);
     int code=esp_http_client_get_status_code(sync_http);
     cJSON *result=NULL;
@@ -651,6 +660,10 @@ static bool ws_ready(void){
     // Release the alternative TLS session before allocating another.
     if(sync_http){esp_http_client_cleanup(sync_http);sync_http=NULL;connected_url[0]=0;}
     free(response.data);response=(http_output){0};
+    if(esp_get_free_heap_size()<100000||heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<32768){
+        ++tls_guard_deferrals;ws_retry_at=esp_timer_get_time()+30000000LL;return false;
+    }
+    ++wss_connects;wss_before=esp_get_free_heap_size();
     if(!ws_inbox)ws_inbox=xQueueCreate(4,sizeof(char *));
     if(!ws_inbox){ws_retry_at=esp_timer_get_time()+60000000LL;return false;}
     char active[MAX_ENDPOINT]={0};effective_endpoint(active);
@@ -670,6 +683,7 @@ static bool ws_ready(void){
     int64_t deadline=esp_timer_get_time()+4500000LL;
     while(!ws_fault&&!esp_websocket_client_is_connected(ws_client)&&esp_timer_get_time()<deadline)
         vTaskDelay(pdMS_TO_TICKS(50));
+    wss_after_min=esp_get_minimum_free_heap_size();
     if(ws_fault||!esp_websocket_client_is_connected(ws_client)){ws_close(true);return false;}
     ESP_LOGI(TAG,"JH2_WSS_CONNECTED");
     return true;
@@ -980,7 +994,11 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         bool idle=stop_image_stream_and_wait();
         // The asset worker owns the sole TLS connection during cache preparation.
         esp_http_client_handle_t borrowed=NULL;
-        if(idle&&bytes){
+        const bool cache_only=idle&&bytes&&jh2_asset_cache_candidate(sha,bytes);
+        if(cache_only){
+            ++cache_transport_preserved;
+        }else if(idle&&bytes){
+            ++asset_transport_releases;
             ws_close(false);
             // Borrow only the existing same-endpoint HTTPS sync connection.
             // The bridge does no sync during asset_preparing.
@@ -993,7 +1011,7 @@ static void handle_command(const cJSON *row,const cJSON *assets){
             }
             free(response.data);response=(http_output){0};
         }
-        bool started=idle&&bytes&&jh2_asset_stream_start(active,bridge_token,sha,bytes,current,asset_report,borrowed);
+        bool started=idle&&bytes&&jh2_asset_stream_start(active,bridge_token,sha,bytes,current,asset_report,borrowed,cache_only);
         if(!started&&borrowed)sync_http=borrowed;
         append_ack(current,started?"downloaded":"failed",
            started?"Authenticated JH2 image stream started":
@@ -1193,6 +1211,15 @@ static cJSON *sync_document(void){
     cJSON_AddNumberToObject(status,"syncLatencyMs",sync_latency_ms);
     cJSON_AddStringToObject(status,"commandTransport",ws_live()?"websocket":"https");
     cJSON_AddNumberToObject(status,"websocketFallbacks",ws_fallbacks);
+    cJSON_AddNumberToObject(status,"tlsGuardDeferrals",tls_guard_deferrals);
+    cJSON_AddNumberToObject(status,"httpsConnects",https_connects);
+    cJSON_AddNumberToObject(status,"wssConnects",wss_connects);
+    cJSON_AddNumberToObject(status,"cacheTransportPreserved",cache_transport_preserved);
+    cJSON_AddNumberToObject(status,"assetTransportReleases",asset_transport_releases);
+    cJSON_AddNumberToObject(status,"httpsBeforeBytes",https_before);
+    cJSON_AddNumberToObject(status,"httpsAfterBootMinimumBytes",https_after_min);
+    cJSON_AddNumberToObject(status,"wssBeforeBytes",wss_before);
+    cJSON_AddNumberToObject(status,"wssAfterBootMinimumBytes",wss_after_min);
     cJSON_AddNumberToObject(status,"bridgeStackFreeBytes",uxTaskGetStackHighWaterMark(NULL));
     radio_status(status);
     coex_status(status);
@@ -1268,6 +1295,9 @@ static void oracle_task(void *ctx){
             if(sync_http)esp_http_client_cleanup(sync_http);
             sync_http=returned;
         }
+        // Establish WSS before allocating the report JSON tree, if eligible.
+        // Existing sockets are retained during cached animation switches.
+        (void)ws_ready();
         cJSON *body=sync_document();
         if(!body){vTaskDelay(pdMS_TO_TICKS(1500));continue;}
         int sent=cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(body,"acks"));
