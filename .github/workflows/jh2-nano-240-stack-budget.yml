@@ -1,0 +1,145 @@
+name: JH2 Nano 2.0.40 Measured Stack Budget Candidate
+
+on:
+  push:
+    branches:
+      - codex/jh2-nano-2.0.40-stack-budget-20261211
+    paths:
+      - "JasonHome2NanoC6_IDF/**"
+      - ".github/workflows/jh2-nano-240-stack-budget.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jh2-nano-240-stack-budget-candidate
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and sign prerelease candidate only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Host playback telemetry tests
+        run: gcc -std=c11 -Wall -Wextra -Werror -o /tmp/playback-test JasonHome2NanoC6_IDF/tests/playback_telemetry_test.c && /tmp/playback-test
+      - name: Build ESP32-C6 runtime with authenticated curtain bridge
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.1
+          target: esp32c6
+          path: JasonHome2NanoC6_IDF
+          command: idf.py build
+      - name: Verify target endpoint and production bridge flags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, urllib.request
+          from pathlib import Path
+          sdk = Path("JasonHome2NanoC6_IDF/build/config/sdkconfig.h").read_text()
+          assert "#define CONFIG_JH2_NATIVE_ENABLE_ORACLE 1" in sdk
+          assert "#define CONFIG_JH2_NATIVE_BROWSER_OTA_COMPAT 1" in sdk
+          marker = Path("JasonHome2NanoC6_IDF/main/web_recovery.c").read_text()
+          bridge = Path("JasonHome2NanoC6_IDF/main/bridge.c").read_text()
+          assert '2.0.40-native-contabo-curtain' in marker
+          assert '#define CONFIG_BT_NIMBLE_MAX_CONNECTIONS 1' in sdk
+          component = Path('JasonHome2NanoC6_IDF/main/CMakeLists.txt').read_text()
+          assert 'eufy_ble.c' not in component and 'eufy_e10.c' not in component and 'hci_rx_diag.c' not in component
+          assert 'nativeCatalogAdditionalEntries' in Path('JasonHome2NanoC6_IDF/main/main.c').read_text()
+          assert 'https_json("/api/curtain-bridge/bootstrap"' not in bridge
+          assert 'https_json("/api/curtain-bridge/sync",data)' in bridge
+          assert 'jh2_native_curtain_reboot()' not in bridge
+          assert 'jh2_bridge_factory_preview(' not in bridge
+          assert 'native_slot_upload.c' not in component
+          asset = Path("JasonHome2NanoC6_IDF/main/asset_stream.c").read_text()
+          assert 'jh2_asset_cache_candidate(sha,bytes)' in bridge
+          assert 'if(cache_only)' in bridge and 'else if(idle&&bytes)' in bridge
+          assert 'if(job->cache_only)' in asset and 'if(!cached&&!job.cache_only' in asset
+          assert 'assetTlsDeferrals' in asset and 'cacheTransportPreserved' in bridge
+          assert '#define CONFIG_ESP_MAIN_TASK_STACK_SIZE 8192' in sdk
+          assert 'xTaskCreate(oracle_task,"jh2-server-bridge",7168' in bridge
+          assert 'xTaskCreate(oracle_link_task,"jh2-oracle-link",6144' in bridge
+          assert 'cache_only?8192:10240' in asset
+          assert 'xTaskCreate(catalog_worker,"jh2-catalog-rx",7168' in Path("JasonHome2NanoC6_IDF/main/main.c").read_text()
+          assert 'cfg.stack_size=7168' in marker
+          assert 'xTaskCreate(wifi_retry_task,"jh2-wifi-retry",3072' in marker
+          assert 'xTaskCreate(setup_ap_guard_task,"jh2-setup-ap",3072' in marker
+          assert 'jh2_stack_report(status)' in bridge
+          assert 'next_auto_ota_check_us' not in bridge
+          assert 'discover_signed_ota(true)' in bridge
+          assert 'next_stage_attempt_us=now_us+5000000LL' in bridge
+          assert 'jh2_stack_mark(stack_id)' in asset
+          assert 'taskStackMinimumFreeBytes' in Path("JasonHome2NanoC6_IDF/main/main.c").read_text()
+          assert 'esp_get_free_heap_size()<95000' in bridge
+          assert 'Retired native storage or curtain power-cycle command' in bridge
+          web = Path("JasonHome2NanoC6_IDF/main/web_recovery.c").read_text()
+          assert 'preview_fetch_task' not in web and 'local_probe_post' not in web
+          assert 'JASON HOME 2' in web and 'Check for firmware update' in web
+          main = Path("JasonHome2NanoC6_IDF/main/main.c").read_text()
+          assert '#define NOTICE_RING_SIZE 32' in main and '#define CATALOG_RX_QUEUE_DEPTH 12' in main
+          assert 'nativeCatalogAdditionalEntries' in main
+          assert 'manual_check' in bridge and 'if(stop_image_stream_and_wait())discover_signed_ota(true)' in bridge
+          assert 'jh2_asset_preparing()||jh2_ota_download_active()' in bridge
+          assert 'esp_get_free_heap_size()<105000' in bridge
+          assert '1800000000LL' not in bridge
+          assert 'strcmp(action->valuestring,"nanoReboot")' in bridge
+          assert 'cJSON_Parse(data)' not in bridge[bridge.index('static cJSON *ws_sync('):bridge.index('static bool ws_live(')]
+          image = Path("JasonHome2NanoC6_IDF/build/jh2_native_ble_probe.bin").read_bytes()
+          assert 0x120000 < len(image) <= 0x160000 and image[0] == 0xe9
+          import base64, os, subprocess, tempfile
+          current = json.loads(subprocess.check_output(["gh", "api", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/contents/oracle-endpoint.json?ref=jh2-nanoc6-ota"]))
+          manifest = json.loads(base64.b64decode(current["content"]))
+          with tempfile.TemporaryDirectory() as tmp:
+              message = Path(tmp) / "payload"
+              signature = Path(tmp) / "signature"
+              message.write_bytes(manifest["payload"].encode())
+              signature.write_bytes(base64.b64decode(manifest["signature"], validate=True))
+              subprocess.run(["openssl", "dgst", "-sha256", "-verify", "JasonHome2NanoC6_IDF/main/ota_public.pem", "-signature", str(signature), str(message)], check=True)
+          assert "endpoint=https://jasonhome.31.132.62.56.sslip.io/jason-home-2\n" in manifest["payload"]
+          print("BRIDGE_CONFIG_AND_SIGNED_ENDPOINT_INPUTS_VERIFIED", len(image))
+          print("Firmware bytes saved vs 2.0.35:",1427424-len(image))
+          PY
+      - name: Prepare signed firmware package
+        env:
+          OTA_SIGNING_KEY_B64: ${{ secrets.ANDERSON_OTA_SIGNING_KEY_B64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$OTA_SIGNING_KEY_B64"
+          mkdir -p signed-package
+          cp JasonHome2NanoC6_IDF/build/jh2_native_ble_probe.bin signed-package/jh2-runtime-2.0.40.bin
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          image = Path("signed-package/jh2-runtime-2.0.40.bin").read_bytes()
+          release = {
+              "product": "jason-home-2-nanoc6",
+              "version": "2.0.40",
+              "commit": os.environ["GITHUB_SHA"],
+              "files": {
+                  "jh2-runtime-2.0.40.bin": {
+                      "bytes": len(image),
+                      "sha256": hashlib.sha256(image).hexdigest()
+                  }
+              }
+          }
+          Path("signed-package/release.json").write_text(json.dumps(release, indent=2) + "\n")
+          PY
+          key="$RUNNER_TEMP/jh2-ota-signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$OTA_SIGNING_KEY_B64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          python3 JasonHome2NanoC6/tools/sign_manifest.py --key "$key" --release signed-package/release.json --output signed-package/latest.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JH2-2.0.40-SIGNED-STACK-BUDGET-CANDIDATE
+          path: signed-package/
+          if-no-files-found: error
+          retention-days: 14
