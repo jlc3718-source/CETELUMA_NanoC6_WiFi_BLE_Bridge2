@@ -14,6 +14,7 @@
 #include "esp_http_client.h"
 #include "esp_littlefs.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include <unistd.h>
 #include <sys/stat.h>
 #include "mbedtls/sha256.h"
@@ -44,6 +45,7 @@ typedef struct {
     uint64_t command_id;
     jh2_asset_ack_fn ack;
     esp_http_client_handle_t borrowed_http;
+    bool cache_only;
 } asset_job;
 static volatile uint32_t generation=0;
 static jh2_playback_snapshot playback={0};
@@ -53,6 +55,7 @@ static volatile uint16_t speed_percent=100; // 100%=stored timing; 200%=twice as
 static SemaphoreHandle_t job_lock=NULL;
 static esp_http_client_handle_t returned_http=NULL;
 static volatile uint32_t cache_hits=0,asset_http_reuses=0,asset_download_retries=0;
+static volatile uint32_t cache_only_jobs=0,cache_only_invalid=0,asset_tls_deferrals=0,asset_tls_before=0,asset_tls_after_min=0;
 // The bridge relinquishes its HTTPS handle while preparing an asset. It
 // retrieves it only after the worker releases ownership under job_lock.
 esp_http_client_handle_t jh2_asset_take_http(void){
@@ -70,6 +73,11 @@ void jh2_asset_diagnostics(cJSON *out){
     cJSON_AddNumberToObject(out,"assetFailures",asset_failures);
     cJSON_AddBoolToObject(out,"assetPreparing",asset_preparing);
     cJSON_AddNumberToObject(out,"assetCacheHits",cache_hits);
+    cJSON_AddNumberToObject(out,"cacheOnlyJobs",cache_only_jobs);
+    cJSON_AddNumberToObject(out,"cacheOnlyInvalid",cache_only_invalid);
+    cJSON_AddNumberToObject(out,"assetTlsDeferrals",asset_tls_deferrals);
+    cJSON_AddNumberToObject(out,"assetTlsBeforeBytes",asset_tls_before);
+    cJSON_AddNumberToObject(out,"assetTlsAfterBootMinimumBytes",asset_tls_after_min);
     cJSON_AddNumberToObject(out,"assetHttpReuses",asset_http_reuses);
     cJSON_AddNumberToObject(out,"assetDownloadRetries",asset_download_retries);
     jh2_playback_snapshot snap;
@@ -154,6 +162,20 @@ uint32_t jh2_asset_local_available_bytes(void){
     available-=CACHE_RESERVED_BYTES;
     return (uint32_t)(available>MAX_ASSET?MAX_ASSET:available);
 }
+// Called only after the old player stops. This is a cheap metadata/size hint,
+ // not a trust decision. The worker still verifies SHA and packet structure.
+bool jh2_asset_cache_candidate(const char *sha,uint32_t size){
+    if(!sha||!hex64(sha)||size<8||size>MAX_ASSET||streaming)return false;
+    for(unsigned slot=0;slot<2;slot++){
+        struct stat st={0};
+        if(stat(cache_paths[slot],&st)!=0||st.st_size!=(off_t)size)continue;
+        FILE *f=fopen(digest_paths[slot],"rb");if(!f)continue;
+        char digest[65]={0};
+        bool same=fread(digest,1,64,f)==64&&memcmp(digest,sha,64)==0;
+        fclose(f);if(same)return true;
+    }
+    return false;
+}
 static bool cache_asset_once(asset_job *job,const char **selected_path){
     if(!job||!selected_path||job->size<8||job->size>MAX_ASSET)return false;
     *selected_path=NULL;
@@ -171,8 +193,18 @@ static bool cache_asset_once(asset_job *job,const char **selected_path){
             ESP_LOGI(TAG,"Verified cache hit slot=%u bytes=%u",slot,(unsigned)job->size);
             return true;
         }
+        // Invalid cache entries cannot trigger a surprise TLS handshake.
+        // Retire the invalid digest only if verification was not cancelled.
+        if(same&&wanted(job->generation))unlink(digest_paths[slot]);
     }
+    if(job->cache_only){if(wanted(job->generation))++cache_only_invalid;return false;}
     if(!wanted(job->generation)||job->size>jh2_asset_local_available_bytes())return false;
+    // A fresh asset TLS connection is allowed only after the command transport
+    // has relinquished ownership and the worker has sufficient heap headroom.
+    if(!job->borrowed_http&&(esp_get_free_heap_size()<90000||
+       heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)<32768)){
+        ++asset_tls_deferrals;return false;
+    }
     unlink(STAGE_PATH);unlink(DIGEST_STAGE_PATH);
     unsigned slot=1U-last_cache_slot;
     struct stat st={0};
@@ -214,6 +246,7 @@ static bool cache_asset_once(asset_job *job,const char **selected_path){
     esp_http_client_set_header(h,"Authorization",authorization);
     esp_http_client_set_header(h,"X-JH2-Bridge-Token",job->token);
     mbedtls_sha256_context sha;mbedtls_sha256_init(&sha);
+    asset_tls_before=esp_get_free_heap_size();
     do{
         if(esp_http_client_open(h,0)!=ESP_OK)break;
         if(esp_http_client_fetch_headers(h)!=(int64_t)job->size||
@@ -236,6 +269,7 @@ static bool cache_asset_once(asset_job *job,const char **selected_path){
         if(fflush(f)!=0)break;
         ok=true;
     }while(0);
+    asset_tls_after_min=esp_get_minimum_free_heap_size();
     mbedtls_sha256_free(&sha);
     // Only return a borrowed client after consuming the complete response.
     // A failed request discards the socket; the bounded retry uses fresh TLS.
@@ -373,8 +407,10 @@ static void run_asset(void *param){
     bool applied=false,repeat=false,failed=false;
     // The entire asset is saved to the Nano once, verified, then preflight parsed.
     const char *local_path=NULL;
+    if(job.cache_only)++cache_only_jobs;
+    else vTaskDelay(pdMS_TO_TICKS(100)+1); // release the bridge reply tree before TLS
     bool cached=cache_asset_once(&job,&local_path);
-    if(!cached&&wanted(job.generation)){
+    if(!cached&&!job.cache_only&&wanted(job.generation)){
         ++asset_download_retries;
         vTaskDelay(pdMS_TO_TICKS(150)+1);
         if(wanted(job.generation))cached=cache_asset_once(&job,&local_path);
@@ -415,7 +451,7 @@ static void run_asset(void *param){
     if(failed)
         job.ack(job.command_id,"failed",
             cached?"Local Nano BLE playback failed; cached animation retained":
-                   "Nano local storage/download verification failed; no frame sent",false);
+                   (job.cache_only?"Cached asset verification failed; reselect to download safely":"Nano local storage/download verification failed or low TLS headroom; no frame sent"),false);
     if(!applied&&!failed&&wanted(job.generation))
         job.ack(job.command_id,"failed","Cached animation had no displayed frames",false);
     if(job_lock&&xSemaphoreTake(job_lock,pdMS_TO_TICKS(1000))==pdTRUE){
@@ -427,7 +463,7 @@ static void run_asset(void *param){
 }
 bool jh2_asset_stream_start(const char *endpoint,const char *token,const char *sha,
                             uint32_t size,uint64_t command_id,jh2_asset_ack_fn ack,
-                            esp_http_client_handle_t borrowed_http){
+                            esp_http_client_handle_t borrowed_http,bool cache_only){
     if(!endpoint||!token||!sha||!ack||!hex64(sha)||!hex64(token)
        ||size<8||size>MAX_ASSET||strlen(endpoint)>=208)return false;
     if(strncmp(endpoint,"https://",8)!=0)return false;
@@ -441,7 +477,7 @@ bool jh2_asset_stream_start(const char *endpoint,const char *token,const char *s
     strcpy(job->endpoint,endpoint);
     strcpy(job->token,token);
     strcpy(job->sha,sha);
-    job->size=size;job->command_id=command_id;job->ack=ack;job->borrowed_http=borrowed_http;
+    job->size=size;job->command_id=command_id;job->ack=ack;job->borrowed_http=borrowed_http;job->cache_only=cache_only;
     job->generation=++generation;
     streaming=true;asset_preparing=true;
     portENTER_CRITICAL(&playback_mux);
