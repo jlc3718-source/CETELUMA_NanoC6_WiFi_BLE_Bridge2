@@ -79,10 +79,10 @@ jobs:
           main = Path("JasonHome2NanoC6_IDF/main/main.c").read_text()
           assert '#define NOTICE_RING_SIZE 32' in main and '#define CATALOG_RX_QUEUE_DEPTH 12' in main
           assert 'nativeCatalogAdditionalEntries' in main
-          assert 'quiet_for_ota&&now_us>=next_auto_ota_check_us' in bridge
+          assert 'manual_check' in bridge and 'if(stop_image_stream_and_wait())discover_signed_ota(true)' in bridge
           assert 'jh2_asset_preparing()||jh2_ota_download_active()' in bridge
           assert 'esp_get_free_heap_size()<105000' in bridge
-          assert 'next_auto_ota_check_us=now_us+1800000000LL' in bridge
+          assert '1800000000LL' not in bridge
           assert 'strcmp(action->valuestring,"nanoReboot")' in bridge
           assert 'cJSON_Parse(data)' not in bridge[bridge.index('static cJSON *ws_sync('):bridge.index('static bool ws_live(')]
           image = Path("JasonHome2NanoC6_IDF/build/jh2_native_ble_probe.bin").read_bytes()
