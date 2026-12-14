@@ -22,6 +22,7 @@
 #include "native_sequence.h"
 #include "web_recovery.h"
 #include "native_recovery.h"
+#include "offline_schedule.h"
 #include "esp_ota_ops.h"
 #include "mbedtls/base64.h"
 #include <ctype.h>
@@ -123,7 +124,7 @@ static ack_record acks[MAX_ACKS]={0};
 static size_t ack_count=0;
 static uint64_t last_command=0;
 static uint64_t restart_after_ack=0;
-#define NATIVE_FW_VERSION "2.0.40"
+#define NATIVE_FW_VERSION "2.0.41"
 /* Actual ESP32-C6 RF controls. Values are hardware read back, not web targets.
  * Never change Wi-Fi association or disconnect a BLE connection here.
  * Retained targets are reapplied after Wi-Fi/Bluetooth become ready.
@@ -903,6 +904,110 @@ static bool stop_image_stream_and_wait(void){
         vTaskDelay(pdMS_TO_TICKS(100));
     return !jh2_asset_stream_active();
 }
+// Keep a tiny persistent copy of the authenticated JH3 OFF schedule.
+// This runs in the existing bridge task, including Wi-Fi and HTTPS failures.
+static jh2_offline_schedule offline_schedule={0};
+static uint32_t offline_handled=0,offline_contact_epoch=0;
+static bool offline_persisted=false;
+static int64_t offline_contact_us=0,offline_retry_us=0;
+static uint32_t offline_clock_epoch=0;
+static int64_t offline_clock_us=0;
+static uint32_t offline_clock(void){
+    if(offline_clock_epoch){
+        return offline_clock_epoch+(uint32_t)((esp_timer_get_time()-offline_clock_us)/1000000LL);
+    }
+    time_t t=time(NULL);return t>=1700000000 && (uint64_t)t<=UINT32_MAX?(uint32_t)t:0;
+}
+static void offline_load(void){
+    nvs_handle_t n;
+    if(nvs_open("jh2-offline",NVS_READONLY,&n)!=ESP_OK)return;
+    size_t size=sizeof(offline_schedule);
+    if(nvs_get_blob(n,"schedule",&offline_schedule,&size)!=ESP_OK ||
+       size!=sizeof(offline_schedule)||offline_schedule.schema!=1||
+       offline_schedule.count>JH2_OFFLINE_WINDOWS)memset(&offline_schedule,0,sizeof(offline_schedule));
+    (void)nvs_get_u32(n,"handled",&offline_handled);
+    nvs_close(n);
+    offline_persisted=offline_schedule.schema==1;
+    offline_contact_epoch=offline_schedule.received_at;
+}
+static bool offline_save(const jh2_offline_schedule *s){
+    nvs_handle_t n;if(nvs_open("jh2-offline",NVS_READWRITE,&n)!=ESP_OK)return false;
+    esp_err_t e=nvs_set_blob(n,"schedule",s,sizeof(*s));
+    if(e==ESP_OK)e=nvs_commit(n);
+    nvs_close(n);
+    return e==ESP_OK;
+}
+static void offline_mark(uint32_t end){
+    if(end<=offline_handled)return;
+    offline_handled=end;
+    nvs_handle_t n;
+    if(nvs_open("jh2-offline",NVS_READWRITE,&n)==ESP_OK){
+        if(nvs_set_u32(n,"handled",end)==ESP_OK)(void)nvs_commit(n);
+        nvs_close(n);
+    }
+}
+static bool offline_uint(const cJSON *v,uint32_t *out){
+    if(!cJSON_IsNumber(v)||v->valuedouble<0||v->valuedouble>UINT32_MAX)return false;
+    *out=(uint32_t)v->valuedouble;return (double)*out==v->valuedouble;
+}
+static void offline_receive(const cJSON *reply){
+    const cJSON *clock=cJSON_GetObjectItemCaseSensitive(reply,"serverTime");
+    if(!cJSON_IsNumber(clock)||clock->valuedouble<1700000000000.0||
+       clock->valuedouble>4294967295000.0)return;
+    const uint32_t epoch=(uint32_t)(clock->valuedouble/1000.0);
+    const cJSON *obj=cJSON_GetObjectItemCaseSensitive(reply,"offlineSchedule");
+    if(!cJSON_IsObject(obj))return;
+    jh2_offline_schedule next={0};
+    if(!offline_uint(cJSON_GetObjectItemCaseSensitive(obj,"schema"),&next.schema)||next.schema!=1||
+       !offline_uint(cJSON_GetObjectItemCaseSensitive(obj,"revision"),&next.revision)||
+       !offline_uint(cJSON_GetObjectItemCaseSensitive(obj,"holdUntil"),&next.hold_until))return;
+    const cJSON *windows=cJSON_GetObjectItemCaseSensitive(obj,"windows");
+    if(!cJSON_IsArray(windows)||cJSON_GetArraySize(windows)>JH2_OFFLINE_WINDOWS)return;
+    next.count=(uint32_t)cJSON_GetArraySize(windows);
+    for(uint32_t i=0;i<next.count;i++){
+        const cJSON *row=cJSON_GetArrayItem(windows,(int)i);
+        if(!cJSON_IsArray(row)||cJSON_GetArraySize(row)!=2||
+           !offline_uint(cJSON_GetArrayItem(row,0),&next.window[i].start)||
+           !offline_uint(cJSON_GetArrayItem(row,1),&next.window[i].end)||
+           next.window[i].start>=next.window[i].end||
+           (i&&next.window[i].start<next.window[i-1].end))return;
+    }
+    offline_clock_epoch=epoch;offline_clock_us=esp_timer_get_time();
+    offline_contact_epoch=epoch;offline_contact_us=offline_clock_us;
+    if(!offline_persisted||offline_schedule.schema!=1||offline_schedule.revision!=next.revision){
+        next.received_at=epoch;
+        offline_persisted=offline_save(&next);
+        offline_schedule=next;offline_retry_us=0;
+        if(offline_persisted){
+            ESP_LOGI(TAG,"JH3_OFFLINE_SCHEDULE_SAVED revision=%lu windows=%lu",
+                (unsigned long)next.revision,(unsigned long)next.count);
+        }else{
+            // Current RAM copy still wins over a stale schedule; retry persistence on next sync.
+            // The current RAM copy is valid even if NVS is temporarily unavailable.
+            ESP_LOGW(TAG,"JH3_OFFLINE_SCHEDULE_PERSIST_FAILED");
+        }
+    }
+}
+static void offline_tick(void){
+#if !CONFIG_JH2_NATIVE_READONLY_ACCEPTANCE
+    const int64_t us=esp_timer_get_time();
+    if(us-offline_contact_us<30000000LL||us<offline_retry_us||jh2_ota_download_active())return;
+    const uint32_t due=jh2_offline_due(&offline_schedule,offline_clock(),offline_contact_epoch,offline_handled);
+    if(!due)return;
+    offline_retry_us=us+15000000LL;
+    jh2_native_sequence_stop();
+    if(stop_image_stream_and_wait()&&jh2_native_power(false)){
+        offline_mark(due);
+        ESP_LOGW(TAG,"JH3_OFFLINE_OFF_DELIVERED cutoff=%lu",(unsigned long)due);
+    }else ESP_LOGW(TAG,"JH3_OFFLINE_OFF_RETRY cutoff=%lu",(unsigned long)due);
+#endif
+}
+static void offline_server_off(void){
+    const uint32_t now=offline_clock();
+    const uint32_t due=jh2_offline_due(&offline_schedule,now,
+        now>86400U?now-86400U:now,offline_handled);
+    if(due)offline_mark(due);
+}
 #if CONFIG_JH2_NATIVE_READONLY_ACCEPTANCE
 #define NATIVE_SLOT_READ_ONLY true
 #else
@@ -1098,7 +1203,7 @@ static void handle_command(const cJSON *row,const cJSON *assets){
         if(!jh2_asset_stream_active()){
             if(strcmp(name,"power")==0){
                 cJSON *on=cJSON_GetObjectItemCaseSensitive(payload,"on");
-                if(cJSON_IsBool(on))delivered=jh2_native_power(cJSON_IsTrue(on));
+                if(cJSON_IsBool(on)){delivered=jh2_native_power(cJSON_IsTrue(on));if(delivered&&cJSON_IsFalse(on))offline_server_off();}
             }else if(strcmp(name,"brightness")==0){
                 if(cJSON_IsNumber(value))delivered=jh2_native_brightness(value->valueint);
             }else if(strcmp(name,"speed")==0){
@@ -1209,6 +1314,11 @@ static cJSON *sync_document(void){
     cJSON_AddNumberToObject(body,"reportId",ws_report_id);
     cJSON *status=cJSON_AddObjectToObject(body,"status");
     cJSON_AddStringToObject(status,"firmware",NATIVE_FW_VERSION);
+    cJSON_AddNumberToObject(status,"offlineScheduleRevision",offline_schedule.schema==1?offline_schedule.revision:0);
+    cJSON_AddNumberToObject(status,"offlineScheduleWindows",offline_schedule.count);
+    cJSON_AddBoolToObject(status,"offlineScheduleSaved",offline_persisted);
+    cJSON_AddNumberToObject(status,"offlineScheduleLastOff",offline_handled);
+    cJSON_AddBoolToObject(status,"offlineScheduleClockValid",offline_clock()!=0);
     cJSON_AddNumberToObject(status,"syncLatencyMs",sync_latency_ms);
     cJSON_AddStringToObject(status,"commandTransport",ws_live()?"websocket":"https");
     cJSON_AddNumberToObject(status,"websocketFallbacks",ws_fallbacks);
@@ -1284,9 +1394,11 @@ static void oracle_task(void *ctx){
         vTaskDelete(NULL);return;
     }
     initial_boot_id();
+    offline_load();
     bridge_active=true;
     uint32_t retry_ms=1000;
     while(true){
+        offline_tick();
         if(!(xEventGroupWaitBits(wifi_group,WIFI_READY,pdFALSE,pdTRUE,pdMS_TO_TICKS(12000))&WIFI_READY)){
             vTaskDelay(pdMS_TO_TICKS(1200));continue;
         }
@@ -1340,6 +1452,7 @@ static void oracle_task(void *ctx){
             continue;
         }
         retry_ms=1000;
+        offline_receive(reply);
         oracle_link_verified=true;
         oracle_link_status="Authenticated Nano-to-server sync confirmed.";
         const cJSON *rotation=cJSON_GetObjectItemCaseSensitive(reply,"credential");
@@ -1417,6 +1530,7 @@ static void oracle_task(void *ctx){
                 char *p=NULL;
                 if(xQueueReceive(ws_inbox,&p,pdMS_TO_TICKS(100))==pdTRUE){
                     cJSON *push=cJSON_Parse(p);free(p);
+                    if(!cJSON_GetObjectItemCaseSensitive(push,"reportId"))offline_receive(push);
                     cJSON *rows=cJSON_GetObjectItemCaseSensitive(push,"commands");
                     if(!cJSON_GetObjectItemCaseSensitive(push,"reportId")&&cJSON_GetArraySize(rows)>0){
                         handle_command(cJSON_GetArrayItem(rows,0),cJSON_GetObjectItemCaseSensitive(push,"assets"));
